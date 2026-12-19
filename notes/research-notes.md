@@ -48,7 +48,7 @@
 - 只用 harness 代码和请求大小就预测出哪些设置会让脚本完成（62 个结果对 60 个）；
 - 独立佐证：6011 份 issue 里 2452 份被判为"循环相关"，占比从 2025 Q1 到 2026 Q3 **翻了一倍多**。
 
-→ 影响：[ADR-0014](../20-design/decisions/0014-context-edit-scheduling.md) 的活锁检测。
+→ 影响：[ADR-0014](../docs/20-design/decisions/0014-context-edit-scheduling.md) 的活锁检测。
 
 ### 3. 策略钩子崩溃时最容易"失败即放行"
 
@@ -78,7 +78,7 @@
   而手调固定策略最多差 13.5%；
 - SWE-bench Verified 五次预注册实测：解题数与急切遮蔽相差 ≤ 2 分，急切遮蔽多付 1.6–2.3 倍输入成本。
 
-→ 影响：[ADR-0014](../20-design/decisions/0014-context-edit-scheduling.md)。
+→ 影响：[ADR-0014](../docs/20-design/decisions/0014-context-edit-scheduling.md)。
 
 ### 上下文腐烂的原因是"竞争"，不是"长度"
 
@@ -199,7 +199,7 @@
   **批准具体值不扩大已有授权规则**；
 - AgentDojo 上仅明确约束就拦下 185 次攻击中的 84 次（无需人参与）。
 
-→ 影响：已吸收进 [能力边界](../20-design/boundary.md)。
+→ 影响：已吸收进 [能力边界](../docs/20-design/boundary.md)。
 
 ### 进程沙箱能保证什么、不能保证什么
 

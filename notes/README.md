@@ -21,4 +21,8 @@
 
 | 文档 | 生命周期 |
 |---|---|
+| [m0-plan.md](m0-plan.md) | M0 阶段结束时删除（结论回写 `docs/30-guide/testing.md`） |
 | [research-notes.md](research-notes.md) | 结论已回写进 ADR-0004/0006/0014 与边界文档；**M1 开工前可删** |
+
+M0 开工后还会新增 `m0-experiments.md`（实验记录）和 `m0_demo.py`（临时演示脚本），
+都在 M0 结束时删除。
