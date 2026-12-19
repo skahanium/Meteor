@@ -88,6 +88,14 @@ class ContextAssembler(Protocol):
 
 模型看到的消息序列永远是从日志**投影**出来的，不直接维护（原则 2）。
 
+### 4. 前端：核心只发事件
+
+前端是**事件的消费者**，不读核心内部状态，也不调用核心内部函数（见 [ADR-0011](decisions/0011-frontend-architecture.md)）。
+事件流要满足三条：每个事件带 `agent_id` / `parent_id`；事件自描述；
+有一份"当前状态"快照（供前端启动和重连时拿到全貌）。
+
+路线：M1 做 REPL + JSON 模式，M7 换 Textual TUI，Web 暂不做。
+
 ## 四、一次完整的数据流
 
 以"用户问了一句话"为例，数据怎么在层之间流动：
@@ -177,4 +185,5 @@ docs/               文档
 | [context-assembly.md](context-assembly.md) | 上下文装配的详细设计（待写，M1/M4 补） |
 | [tools.md](tools.md) | 工具管道与自造工具的规则（待写，M1 补） |
 | [multi-agent.md](multi-agent.md) | 多智能体详细设计（待写，M7 补） |
+| [decoupling.md](decoupling.md) | 解耦地图：哪里解耦、哪里故意不解耦 |
 | [decisions/](decisions/README.md) | 所有架构决策记录（ADR） |
