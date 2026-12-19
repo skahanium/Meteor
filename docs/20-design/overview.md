@@ -20,7 +20,7 @@
 | [architecture.svg](architecture.svg) | 五层结构、调用向下 / 事件向上 | 本节 |
 | [loop.svg](loop.svg) | 一个智能体的主循环与四个钩子点 | [第四节](#四一次完整的数据流) |
 | [multi-agent-tree.svg](multi-agent-tree.svg) | 委派、继承、合并 | [第五节](#五多智能体怎么嵌进来) |
-| [boundary.svg](boundary.svg) | 三个圈 + 三层防线 | [能力边界](boundary.md) |
+| [boundary.svg](boundary.svg) | 三个层次 + 拦截三级与恢复 | [能力边界](boundary.md) |
 
 图是用手写的 SVG（纯文本，可 diff、可 review）。改了架构就改图——
 图和文字不一致，同样视为 bug。

@@ -58,8 +58,8 @@ ADR 是一篇短文档，记录一个**长期影响代码结构的决定**：
 | [0003](0003-python-and-dependencies.md) | Python + 零 AI 框架，但用成熟的基础库 | 已定稿 |
 | [0004](0004-multi-agent-first-class.md) | 多智能体是一等公民（含委派成本、并发写目录） | 已定稿 |
 | [0005](0005-self-built-tools.md) | 自造工具的四个层级与边界 | 已定稿 |
-| [0006](0006-trust-boundary.md) | 边界内完全信任模型（含提示注入、策略失效语义） | 已定稿 |
-| [0007](0007-sandbox-stages.md) | 沙箱分三阶段，workspace-write 为默认 | 已定稿 |
+| [0006](0006-trust-boundary.md) | 边界内完全信任模型（含提示注入、判定失效语义） | 已定稿 |
+| [0007](0007-sandbox-stages.md) | 拦截按"谁来强制"分三级，workspace-write 为默认 | 已定稿 |
 | [0008](0008-log-is-source-of-truth.md) | 日志是唯一事实来源，上下文是投影 | 已定稿 |
 | [0009](0009-docs-first.md) | 文档驱动开发 | 已定稿 |
 | [0011](0011-frontend-architecture.md) | 前端架构：核心只发事件，REPL 先行、TUI 后补 | 已定稿 |

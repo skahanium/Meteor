@@ -1,55 +1,49 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 620" width="880" height="620" role="img" aria-labelledby="t d">
-  <title id="t">能力边界与三层防线</title>
-  <desc id="d">左边是模型能做的事的三个层次：边界内完全信任，边界外默认拒绝需一次性批准，宪法层永远禁止。右边是三层防线：策略、沙箱、可逆性，各有能防与不能防的东西。</desc>
-  <rect width="880" height="620" fill="#ffffff"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 700" width="900" height="700" role="img" aria-labelledby="t d">
+  <title id="t">能力边界：三个层次与四道机制</title>
+  <desc id="d">上半部分是边界的三个层次：边界内完全信任，边界外默认拒绝可一次性批准，宪法层永远禁止。下半部分是执行边界的四道机制：收窄、判定与审批与沙箱、恢复、记账。前两道拦截，第三道恢复，第四道只记录不拦截。</desc>
+  <rect width="900" height="700" fill="#ffffff"/>
   <g font-family="-apple-system,'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC','Segoe UI',sans-serif">
-    <text x="440" y="36" text-anchor="middle" font-size="22" font-weight="600" fill="#1f2328">能力边界与三层防线</text>
-    <text x="440" y="60" text-anchor="middle" font-size="13" fill="#57606a">边界内完全信任 · 边界外一次性批准 · 宪法层永远禁止</text>
 
-    <text x="40" y="92" font-size="12.5" fill="#57606a">模型能做的事，分三层：</text>
+    <text x="450" y="34" text-anchor="middle" font-size="22" font-weight="600" fill="#1f2328">能力边界：三个层次与四道机制</text>
 
-    <rect x="40" y="104" width="400" height="296" rx="10" fill="#fff8c5" stroke="#d4a72c" stroke-width="1.5"/>
-    <text x="60" y="132" font-size="14.5" font-weight="600" fill="#9a6700">边界外　默认拒绝</text>
-    <text x="60" y="154" font-size="12" fill="#57606a">越界需人一次性批准具体值 · 不记住选择</text>
-    <text x="60" y="178" font-size="12" fill="#1f2328">工作区之外的路径 · 凭证 · 其他主机</text>
-    <text x="60" y="198" font-size="12" fill="#1f2328">外部不可逆动作（push / 发消息 / 发布）</text>
+    <text x="40" y="70" font-size="13" font-weight="600" fill="#57606a">模型能做的事，分三层</text>
 
-    <rect x="66" y="216" width="348" height="164" rx="10" fill="#dafbe1" stroke="#4ac26b" stroke-width="1.5"/>
-    <text x="86" y="244" font-size="14.5" font-weight="600" fill="#1a7f37">边界内　完全信任</text>
-    <text x="86" y="266" font-size="12" fill="#57606a">零询问 · 不预设工作流 · 不塞提醒</text>
-    <text x="86" y="290" font-size="12" fill="#1f2328">读写工作区 + 临时目录 · 执行进程</text>
-    <text x="86" y="310" font-size="12" fill="#1f2328">连你配置的模型端点 · 读自己的状态</text>
-    <text x="86" y="334" font-size="12" fill="#57606a">环境变量经过筛选，不含任何密钥</text>
-    <text x="86" y="358" font-size="12" fill="#57606a">资源在预算内（轮数 / token / 成本）</text>
+    <rect x="40" y="84" width="820" height="70" rx="8" fill="#dafbe1" stroke="#4ac26b" stroke-width="1.5"/>
+    <text x="60" y="112" font-size="14.5" font-weight="600" fill="#1a7f37">边界内</text>
+    <text x="140" y="112" font-size="13" fill="#57606a">完全信任 · 零询问</text>
+    <text x="60" y="138" font-size="12.5" fill="#1f2328">读写工作区 + 临时目录 · 执行进程（环境变量不含密钥）· 连你配置的模型端点 · 读自己的状态</text>
 
-    <rect x="40" y="420" width="400" height="124" rx="10" fill="#ffebe9" stroke="#cf222e" stroke-width="1.5" stroke-dasharray="6 4"/>
-    <text x="60" y="448" font-size="14.5" font-weight="600" fill="#cf222e">宪法层　永远禁止</text>
-    <text x="60" y="470" font-size="12" fill="#57606a">即使人批准也不做</text>
-    <text x="60" y="494" font-size="12" fill="#1f2328">策略 · 审批记录 · 会话日志 · 凭证 · harness 源码</text>
-    <text x="60" y="516" font-size="12" fill="#57606a">放在工作区之外，模型永远碰不到</text>
+    <rect x="40" y="166" width="820" height="70" rx="8" fill="#fff8c5" stroke="#d4a72c" stroke-width="1.5"/>
+    <text x="60" y="194" font-size="14.5" font-weight="600" fill="#9a6700">边界外</text>
+    <text x="140" y="194" font-size="13" fill="#57606a">默认拒绝 · 越界需人一次性批准</text>
+    <text x="60" y="220" font-size="12.5" fill="#1f2328">工作区之外的路径 · 凭证 · 其他主机 · 外部不可逆动作（push / 发消息 / 发布）· 其他智能体的私有状态</text>
 
-    <text x="470" y="92" font-size="12.5" fill="#57606a">三层防线：</text>
-    <text x="470" y="122" font-size="14.5" font-weight="600" fill="#1f2328">各防什么、不防什么</text>
+    <rect x="40" y="248" width="820" height="70" rx="8" fill="#ffebe9" stroke="#cf222e" stroke-width="1.5" stroke-dasharray="6 4"/>
+    <text x="60" y="276" font-size="14.5" font-weight="600" fill="#cf222e">宪法层</text>
+    <text x="140" y="276" font-size="13" fill="#57606a">即使人批准也不做 · 放在工作区之外</text>
+    <text x="60" y="302" font-size="12.5" fill="#1f2328">权限规则 · 会话日志 · 凭证 · harness 源码 · 创建边界更宽的子智能体</text>
 
-    <rect x="470" y="138" width="370" height="104" rx="8" fill="#ddf4ff" stroke="#54aeff" stroke-width="1.5"/>
-    <text x="490" y="164" font-size="14" font-weight="600" fill="#0969da">① 策略　进程内规则</text>
-    <text x="490" y="186" font-size="12" fill="#1f2328">防：让人看得懂模型要干什么；管边界外的批准</text>
-    <text x="490" y="206" font-size="12" fill="#cf222e">不防：有意绕过（拦不住 base64 ~/.ssh/id_rsa）</text>
-    <text x="490" y="226" font-size="11.5" fill="#57606a">必须进程内：子进程钩子崩溃会变成放行</text>
+    <text x="40" y="354" font-size="13" font-weight="600" fill="#57606a">靠四道机制执行</text>
+    <text x="180" y="354" font-size="12" fill="#57606a">前两道拦截 · 第三道恢复 · 第四道只记录</text>
 
-    <rect x="470" y="256" width="370" height="104" rx="8" fill="#fbefff" stroke="#c297ff" stroke-width="1.5"/>
-    <text x="490" y="282" font-size="14" font-weight="600" fill="#8250df">② 沙箱　操作系统级限制</text>
-    <text x="490" y="304" font-size="12" fill="#1f2328">防：让越界在操作系统层面做不到</text>
-    <text x="490" y="324" font-size="12" fill="#cf222e">不防：模型在边界内做错事；配置错误；内核漏洞</text>
-    <text x="490" y="344" font-size="11.5" fill="#57606a">三阶段：A 策略 · B 按平台 · C 容器（留接口）</text>
+    <rect x="40" y="368" width="820" height="64" rx="8" fill="#ddf4ff" stroke="#54aeff" stroke-width="1.5"/>
+    <text x="60" y="394" font-size="14" font-weight="600" fill="#0969da">① 收窄</text>
+    <text x="150" y="394" font-size="12.5" fill="#1f2328">启动子进程时不给它不该有的东西</text>
+    <text x="60" y="418" font-size="12" fill="#57606a">拦得住没给的东西 · 拦不住子进程用已有权限做越界的事</text>
 
-    <rect x="470" y="374" width="370" height="104" rx="8" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1.5"/>
-    <text x="490" y="400" font-size="14" font-weight="600" fill="#57606a">③ 可逆性　快照 / undo</text>
-    <text x="490" y="422" font-size="12" fill="#1f2328">防：出了事能恢复</text>
-    <text x="490" y="442" font-size="12" fill="#cf222e">不防：首次损失</text>
-    <text x="490" y="462" font-size="11.5" fill="#57606a">不是可选项：沙箱管得住越界，管不住界内做坏事</text>
+    <rect x="40" y="444" width="820" height="64" rx="8" fill="#ddf4ff" stroke="#54aeff" stroke-width="1.5"/>
+    <text x="60" y="470" font-size="14" font-weight="600" fill="#0969da">② 判定 · 审批 · 沙箱</text>
+    <text x="250" y="470" font-size="12.5" fill="#1f2328">对每次操作给结论；沙箱让越界在操作系统层面做不到</text>
+    <text x="60" y="494" font-size="12" fill="#57606a">拦得住越界 · 拦不住边界内做错事、配置错误、内核漏洞</text>
 
-    <rect x="40" y="562" width="800" height="44" rx="6" fill="#f6f8fa" stroke="#d0d7de"/>
-    <text x="62" y="589" font-size="12.5" fill="#1f2328">边界内必须零打扰：频繁弹确认，人会闭眼点「允许」，边界就名存实亡了　·　不可信数据提供参数，但决定不了授权</text>
+    <rect x="40" y="520" width="820" height="64" rx="8" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1.5"/>
+    <text x="60" y="546" font-size="14" font-weight="600" fill="#57606a">③ 恢复</text>
+    <text x="150" y="546" font-size="12.5" fill="#1f2328">快照 / undo</text>
+    <text x="60" y="570" font-size="12" fill="#57606a">拦不住任何事 · 只降低损失 · 拦不住首次损失</text>
+
+    <rect x="40" y="596" width="820" height="64" rx="8" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1.5"/>
+    <text x="60" y="622" font-size="14" font-weight="600" fill="#57606a">④ 记账</text>
+    <text x="150" y="622" font-size="12.5" fill="#1f2328">日志 · 审批记录 · 判定调用记录</text>
+    <text x="60" y="646" font-size="12" fill="#57606a">不拦任何事 · 只让一切可查</text>
   </g>
 </svg>
