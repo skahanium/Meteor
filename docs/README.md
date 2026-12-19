@@ -8,7 +8,7 @@
 
 | 区 | 回答什么问题 | 什么时候读 |
 |---|---|---|
-| `00-why/` | 我们为什么做这个项目、原则是什么、名词怎么念 | **最先读**，建立方向感 |
+| `00-why/` | 我们为什么做这个项目、原则是什么、名词怎么念、**外部证据** | **最先读**，建立方向感 |
 | `10-concepts/` | agent harness 的通用原理（不涉及 Meteor 的代码） | 学原理时读 |
 | `20-design/` | Meteor 具体怎么设计、为什么这样设计 | 写代码前读 |
 | `30-guide/` | 怎么装、怎么跑、怎么改 | 动手时读 |
@@ -26,7 +26,8 @@
 5. [`10-concepts/README.md`](10-concepts/README.md) —— 其余原理篇的索引。
 6. [`20-design/overview.md`](20-design/overview.md) —— Meteor 的分层和关键接口。
 7. [`20-design/decisions/README.md`](20-design/decisions/README.md) —— 每个设计决定背后的理由。
-8. [`90-roadmap.md`](90-roadmap.md) —— 建设顺序。
+8. [`00-why/research-notes.md`](00-why/research-notes.md) —— 支撑设计的外部证据（论文出处）。
+9. [`90-roadmap.md`](90-roadmap.md) —— 建设顺序。
 
 读完这些，你就能看懂后面每一行代码为什么要那样写。
 
