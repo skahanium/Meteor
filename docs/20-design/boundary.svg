@@ -1,12 +1,12 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 620" width="880" height="620" role="img" aria-labelledby="t d">
   <title id="t">能力边界与三层防线</title>
-  <desc id="d">左边是范围：边界内完全信任，边界外默认拒绝需一次性批准，两者嵌套。宪法层是单独一类，不是更大的范围，即使人批准也不做。右边是三层防线：策略、沙箱、可逆性，各有能防与不能防的东西。</desc>
+  <desc id="d">左边是模型能做的事的三个层次：边界内完全信任，边界外默认拒绝需一次性批准，宪法层永远禁止。右边是三层防线：策略、沙箱、可逆性，各有能防与不能防的东西。</desc>
   <rect width="880" height="620" fill="#ffffff"/>
   <g font-family="-apple-system,'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC','Segoe UI',sans-serif">
     <text x="440" y="36" text-anchor="middle" font-size="22" font-weight="600" fill="#1f2328">能力边界与三层防线</text>
     <text x="440" y="60" text-anchor="middle" font-size="13" fill="#57606a">边界内完全信任 · 边界外一次性批准 · 宪法层永远禁止</text>
 
-    <text x="40" y="92" font-size="12.5" fill="#57606a">按「模型想做的事」分范围：</text>
+    <text x="40" y="92" font-size="12.5" fill="#57606a">模型能做的事，分三层：</text>
 
     <rect x="40" y="104" width="400" height="296" rx="10" fill="#fff8c5" stroke="#d4a72c" stroke-width="1.5"/>
     <text x="60" y="132" font-size="14.5" font-weight="600" fill="#9a6700">边界外　默认拒绝</text>
@@ -24,12 +24,12 @@
 
     <rect x="40" y="420" width="400" height="124" rx="10" fill="#ffebe9" stroke="#cf222e" stroke-width="1.5" stroke-dasharray="6 4"/>
     <text x="60" y="448" font-size="14.5" font-weight="600" fill="#cf222e">宪法层　永远禁止</text>
-    <text x="60" y="470" font-size="12" fill="#57606a">不是更大的圈，是单独一类 · 即使人批准也不做</text>
+    <text x="60" y="470" font-size="12" fill="#57606a">即使人批准也不做</text>
     <text x="60" y="494" font-size="12" fill="#1f2328">策略 · 审批记录 · 会话日志 · 凭证 · harness 源码</text>
     <text x="60" y="516" font-size="12" fill="#57606a">放在工作区之外，模型永远碰不到</text>
 
-    <text x="470" y="92" font-size="12.5" fill="#57606a">靠什么保证：</text>
-    <text x="470" y="122" font-size="14.5" font-weight="600" fill="#1f2328">三层防线，各防什么</text>
+    <text x="470" y="92" font-size="12.5" fill="#57606a">三层防线：</text>
+    <text x="470" y="122" font-size="14.5" font-weight="600" fill="#1f2328">各防什么、不防什么</text>
 
     <rect x="470" y="138" width="370" height="104" rx="8" fill="#ddf4ff" stroke="#54aeff" stroke-width="1.5"/>
     <text x="490" y="164" font-size="14" font-weight="600" fill="#0969da">① 策略　进程内规则</text>
