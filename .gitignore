@@ -1,0 +1,8 @@
+__pycache__/
+*.py[cod]
+.venv/
+.pdm-python
+.pdm-build/        # 可编辑安装的产物
+.pytest_cache/
+.meteor/          # 会话日志与凭证：永远不进版本库
+.env

@@ -1,0 +1,4 @@
+use_uv = "true"
+
+[venv]
+backend = "uv"

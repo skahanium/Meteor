@@ -1,0 +1,33 @@
+[project]
+name = "meteor"
+version = "0.1.0"
+description = "一个从零实现的多智能体 harness，用于学习 agent 的完整体系"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+dependencies = [
+    "httpx>=0.27",          # HTTP 客户端：同步 + 异步 + 流式
+    "rich>=13.7",           # 终端渲染
+    "prompt-toolkit>=3.0",  # 行编辑与历史（跨平台）
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+    "pytest-asyncio>=0.24",
+]
+
+[project.scripts]
+meteor = "meteor.app.cli:main"
+
+[build-system]
+requires = ["pdm-backend"]
+build-backend = "pdm.backend"
+
+[tool.pdm]
+distribution = true         # 把本项目以可编辑方式装进环境（src 布局必需）
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
