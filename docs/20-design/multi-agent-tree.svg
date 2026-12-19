@@ -1,62 +1,75 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 620" width="880" height="620" role="img" aria-labelledby="t d">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 600" width="880" height="600" role="img" aria-labelledby="t d">
   <title id="t">多智能体树</title>
-  <desc id="d">根智能体写工作区并委派任务；子智能体各写自己的私有目录，只回传结果、关键依据和改动清单；父智能体负责合并。边界与预算沿树只窄不宽，取消向下传播。</desc>
+  <desc id="d">根智能体在左，通过委派派生三个子智能体。子智能体各写自己的私有目录，回传结果、关键依据和改动清单。边界、预算、日志沿连线继承，只窄不宽；取消沿连线向下传播。</desc>
   <defs>
-    <marker id="dn" viewBox="0 0 10 10" refX="5" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0 L10 5 L0 10z" fill="#8250df"/></marker>
-    <marker id="up" viewBox="0 0 10 10" refX="5" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0 L10 5 L0 10z" fill="#0969da"/></marker>
+    <marker id="dl" viewBox="0 0 10 10" refX="5" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0 L10 5 L0 10z" fill="#8250df"/></marker>
+    <marker id="bk" viewBox="0 0 10 10" refX="5" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0 L10 5 L0 10z" fill="#0969da"/></marker>
     <marker id="cn" viewBox="0 0 10 10" refX="5" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0 L10 5 L0 10z" fill="#cf222e"/></marker>
   </defs>
-  <rect width="880" height="620" fill="#ffffff"/>
+  <rect width="880" height="600" fill="#ffffff"/>
   <g font-family="-apple-system,'PingFang SC','Hiragino Sans GB','Microsoft YaHei','Noto Sans CJK SC','Segoe UI',sans-serif">
-    <text x="440" y="36" text-anchor="middle" font-size="22" font-weight="600" fill="#1f2328">多智能体树：委派、继承与合并</text>
-    <text x="440" y="60" text-anchor="middle" font-size="13" fill="#57606a">委派是一种工具调用 · 子智能体的完整上下文不进父智能体</text>
+    <text x="440" y="34" text-anchor="middle" font-size="22" font-weight="600" fill="#1f2328">多智能体树：委派、继承与合并</text>
+    <text x="440" y="58" text-anchor="middle" font-size="13" fill="#57606a">委派是一种工具调用 · 子智能体的完整上下文不进父智能体</text>
 
-    <rect x="250" y="92" width="300" height="72" rx="8" fill="#dafbe1" stroke="#4ac26b" stroke-width="1.5"/>
-    <text x="270" y="120" font-size="15" font-weight="600" fill="#1a7f37">根智能体</text>
-    <text x="530" y="120" text-anchor="end" font-size="12" fill="#57606a">id: agent-0</text>
-    <text x="270" y="144" font-size="12.5" fill="#1f2328">写：工作区 · 唯一能写工作区的角色</text>
+    <!-- 根智能体 -->
+    <rect x="40" y="218" width="250" height="96" rx="8" fill="#dafbe1" stroke="#4ac26b" stroke-width="1.5"/>
+    <text x="58" y="246" font-size="15" font-weight="600" fill="#1a7f37">根智能体</text>
+    <text x="58" y="270" font-size="12.5" fill="#1f2328">写：工作区</text>
+    <text x="58" y="290" font-size="12" fill="#57606a">唯一能写工作区的角色</text>
+    <text x="58" y="306" font-size="11.5" fill="#57606a">负责合并子智能体的产出</text>
 
-    <rect x="60" y="248" width="220" height="84" rx="8" fill="#fff8c5" stroke="#d4a72c" stroke-width="1.5"/>
-    <text x="78" y="274" font-size="14" font-weight="600" fill="#9a6700">子智能体 A</text>
-    <text x="78" y="296" font-size="12" fill="#1f2328">写：.meteor/agents/A/</text>
-    <text x="78" y="316" font-size="12" fill="#57606a">默认只读 + 仅工作区</text>
-
-    <rect x="330" y="248" width="220" height="84" rx="8" fill="#fff8c5" stroke="#d4a72c" stroke-width="1.5"/>
-    <text x="348" y="274" font-size="14" font-weight="600" fill="#9a6700">子智能体 B</text>
-    <text x="348" y="296" font-size="12" fill="#1f2328">写：.meteor/agents/B/</text>
-    <text x="348" y="316" font-size="12" fill="#57606a">父节点显式放宽</text>
-
-    <rect x="600" y="248" width="220" height="84" rx="8" fill="#fff8c5" stroke="#d4a72c" stroke-width="1.5"/>
-    <text x="618" y="274" font-size="14" font-weight="600" fill="#9a6700">子智能体 C</text>
-    <text x="618" y="296" font-size="12" fill="#1f2328">写：.meteor/agents/C/</text>
-    <text x="618" y="316" font-size="12" fill="#57606a">深度超限则拒绝创建</text>
-
-    <g stroke="#8250df" stroke-width="1.8">
-      <line x1="330" y1="164" x2="180" y2="244" marker-end="url(#dn)"/>
-      <line x1="400" y1="164" x2="430" y2="244" marker-end="url(#dn)"/>
-      <line x1="470" y1="164" x2="700" y2="244" marker-end="url(#dn)"/>
+    <!-- 委派连线：一条干线 + 三个分支，文字放在线上方空白处 -->
+    <g stroke="#8250df" stroke-width="1.8" fill="none">
+      <path d="M290 266 L360 266"/>
+      <path d="M360 266 L360 136"/>
+      <path d="M360 266 L360 396"/>
+      <path d="M360 136 L438 136" marker-end="url(#dl)"/>
+      <path d="M360 266 L438 266" marker-end="url(#dl)"/>
+      <path d="M360 396 L438 396" marker-end="url(#dl)"/>
     </g>
-    <text x="250" y="200" font-size="12" fill="#8250df">delegate(spec, task)</text>
-    <text x="530" y="214" font-size="12" fill="#8250df">委派</text>
+    <text x="325" y="256" text-anchor="middle" font-size="11.5" fill="#8250df">委派</text>
 
-    <g stroke="#0969da" stroke-width="1.8" stroke-dasharray="5 4">
-      <line x1="200" y1="332" x2="340" y2="370" marker-end="url(#up)"/>
-      <line x1="440" y1="332" x2="430" y2="370" marker-end="url(#up)"/>
-      <line x1="680" y1="332" x2="520" y2="370" marker-end="url(#up)"/>
+    <!-- 子智能体 -->
+    <rect x="440" y="92" width="230" height="88" rx="8" fill="#fff8c5" stroke="#d4a72c" stroke-width="1.5"/>
+    <text x="458" y="120" font-size="14" font-weight="600" fill="#9a6700">子智能体 A</text>
+    <text x="458" y="142" font-size="12" fill="#1f2328">写：.meteor/agents/A/</text>
+    <text x="458" y="162" font-size="12" fill="#57606a">默认只读 + 仅工作区</text>
+
+    <rect x="440" y="222" width="230" height="88" rx="8" fill="#fff8c5" stroke="#d4a72c" stroke-width="1.5"/>
+    <text x="458" y="250" font-size="14" font-weight="600" fill="#9a6700">子智能体 B</text>
+    <text x="458" y="272" font-size="12" fill="#1f2328">写：.meteor/agents/B/</text>
+    <text x="458" y="292" font-size="12" fill="#57606a">父节点显式放宽</text>
+
+    <rect x="440" y="352" width="230" height="88" rx="8" fill="#fff8c5" stroke="#d4a72c" stroke-width="1.5"/>
+    <text x="458" y="380" font-size="14" font-weight="600" fill="#9a6700">子智能体 C</text>
+    <text x="458" y="402" font-size="12" fill="#1f2328">写：.meteor/agents/C/</text>
+    <text x="458" y="422" font-size="12" fill="#57606a">深度超限则拒绝创建</text>
+
+    <!-- 取消：一条竖线穿过三个子智能体右侧，箭头在下方，表示向下传播到每个 -->
+    <path d="M690 112 L720 112 L720 462" fill="none" stroke="#cf222e" stroke-width="1.8"/>
+    <line x1="720" y1="136" x2="672" y2="136" stroke="#cf222e" stroke-width="1.8" marker-end="url(#cn)"/>
+    <line x1="720" y1="266" x2="672" y2="266" stroke="#cf222e" stroke-width="1.8" marker-end="url(#cn)"/>
+    <line x1="720" y1="396" x2="672" y2="396" stroke="#cf222e" stroke-width="1.8" marker-end="url(#cn)"/>
+    <text x="734" y="272" font-size="12" fill="#cf222e">取消</text>
+    <text x="734" y="290" font-size="12" fill="#cf222e">向下传播</text>
+
+    <!-- 回传：每条虚线从子智能体框底/框侧出发，终点落在回传框顶边内侧 -->
+    <g stroke="#0969da" stroke-width="1.6" stroke-dasharray="5 4" fill="none">
+      <path d="M555 180 L555 196 L790 196 L790 470" marker-end="url(#bk)"/>
+      <path d="M555 310 L555 326 L790 326 L790 470" marker-end="url(#bk)"/>
+      <path d="M555 440 L555 470" marker-end="url(#bk)"/>
     </g>
 
-    <rect x="160" y="372" width="560" height="84" rx="8" fill="#ddf4ff" stroke="#54aeff" stroke-width="1.5"/>
-    <text x="182" y="399" font-size="14" font-weight="600" fill="#0969da">子智能体回传（交接税来自信息压缩，所以要带依据）</text>
-    <text x="182" y="424" font-size="12.5" fill="#1f2328">结果　+　关键依据（结论怎么来的、证据在哪）　+　改动清单（改了哪些文件）</text>
-    <text x="182" y="444" font-size="12" fill="#57606a">父智能体决定是否合并到工作区 —— 谁改了什么，始终有单一责任链</text>
+    <rect x="440" y="472" width="400" height="78" rx="8" fill="#ddf4ff" stroke="#54aeff" stroke-width="1.5"/>
+    <text x="458" y="498" font-size="13.5" font-weight="600" fill="#0969da">子智能体回传</text>
+    <text x="458" y="520" font-size="12" fill="#1f2328">结果 + 关键依据（结论怎么来的、证据在哪）</text>
+    <text x="458" y="538" font-size="12" fill="#1f2328">+ 改动清单（改了哪些文件）</text>
 
-    <path d="M770 110 L800 110 L800 300 L822 300" fill="none" stroke="#cf222e" stroke-width="2" marker-end="url(#cn)"/>
-    <text x="836" y="176" font-size="12" fill="#cf222e" writing-mode="tb">取消向下传播</text>
-
-    <rect x="60" y="484" width="760" height="108" rx="6" fill="#f6f8fa" stroke="#d0d7de"/>
-    <text x="82" y="510" font-size="13" font-weight="600" fill="#1f2328">沿树继承的三样东西</text>
-    <text x="82" y="534" font-size="12.5" fill="#1f2328">边界：子边界 = 父边界 ∩ 子规格，永远不能更宽（创建更宽的子智能体永远禁止）</text>
-    <text x="82" y="556" font-size="12.5" fill="#1f2328">预算：树级总量 + 每节点上限；耗尽即停</text>
-    <text x="82" y="578" font-size="12.5" fill="#1f2328">日志：整棵树共用一个日志，每条事件带 agent_id 与 parent_id</text>
+    <!-- 继承：三种颜色的小标签挂在委派干线上 -->
+    <rect x="40" y="352" width="250" height="88" rx="8" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1.5"/>
+    <text x="58" y="378" font-size="13" font-weight="600" fill="#57606a">沿连线继承的三样东西</text>
+    <text x="58" y="400" font-size="12" fill="#1f2328">边界：只窄不宽</text>
+    <text x="58" y="420" font-size="12" fill="#1f2328">预算：树级总量 + 节点上限</text>
+    <text x="58" y="436" font-size="11.5" fill="#57606a">日志：共用一个日志，带血缘</text>
   </g>
 </svg>
