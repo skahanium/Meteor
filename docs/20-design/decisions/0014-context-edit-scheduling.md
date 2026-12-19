@@ -92,6 +92,5 @@
 ## 相关
 
 - [原理 02 · 上下文装配](../../10-concepts/02-context-assembly.md)
-- [原理 05 · 压缩](../../10-concepts/05-compaction.md)（待写，本 ADR 是它的主要依据）
 - [ADR-0008 日志是唯一事实来源](0008-log-is-source-of-truth.md)
-- [调研笔记](../../00-why/research-notes.md)
+- [短期文档 · 调研笔记](../../../notes/research-notes.md)

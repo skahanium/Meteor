@@ -107,7 +107,7 @@ Meteor 的通用性来自"模型用 shell 自己造工具"，而 shell 进程默
 - **阶段 B**：操作系统沙箱提供者，按平台实现——
   macOS 用 Seatbelt，Linux 用 Landlock / bubblewrap，Windows 用受限令牌 + ACL。
   （这四个词都是操作系统自带的隔离机制，名字不重要，你只需要知道"每个平台都有现成的办法
-  限制一个进程能碰哪些文件"，详见 [原理 04](../10-concepts/04-permission-sandbox.md)。）
+  限制一个进程能碰哪些文件"。原理篇会在 M3 开工前补上，见 [路线图](../90-roadmap.md)。）
   做成可替换接口，**没实现时自动降级到阶段 A 并明确告知**。
 - **阶段 C**：容器 / 远程执行器，留接口，不自己实现。
 
@@ -148,7 +148,7 @@ Meteor 的通用性来自"模型用 shell 自己造工具"，而 shell 进程默
 实测（[2612.16477](https://arxiv.org/abs/2612.16477)）发现这是最常见的绕过路径：
 **4 个用子进程跑策略钩子的生产 harness，在钩子崩溃后全部放行了写入（60/60）**。
 
-Meteor 的规定（详见 [ADR-0013](decisions/0013-policy-failure-semantics.md)）：
+Meteor 的规定（详见 [ADR-0006](decisions/0006-trust-boundary.md) 的"策略失效时的语义"）：
 
 - 策略检查**必须在 harness 进程内**，不通过子进程、网络或插件；
 - 策略崩溃、超时（默认 5 秒）、返回格式错误的结果——**一律拒绝该次工具调用**；
@@ -176,4 +176,5 @@ Meteor 的规定（详见 [ADR-0013](decisions/0013-policy-failure-semantics.md)
 - "一次性批准"和"失败即关闭"来自 dsh 的审批接缝；
 - 三档模式和按平台分后端来自 dsh 的沙箱设计；
 - 局限性的诚实说明来自 Freehand 的安全文档（它写明自己没有沙箱，请用户用容器）；
-- "任务范围授权"和"策略失效语义"来自 2026 年 12 月的调研，证据见 [调研笔记](../00-why/research-notes.md)。
+- "任务范围授权"和"策略失效语义"来自 2026 年 12 月的调研，
+  证据见 [ADR-0006](decisions/0006-trust-boundary.md) 与短期文档 [`notes/research-notes.md`](../../notes/research-notes.md)。

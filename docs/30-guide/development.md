@@ -100,8 +100,8 @@ Meteor/
 A：pdm 会用它能找到的解释器。可以用 `pdm python install 3.13` 让它下载一个。
 
 **Q：`use_uv` 提示实验性功能？**
-A：正常。pdm 的 uv 集成目前标注为实验性（见 [ADR-0010](../20-design/decisions/0010-pdm-uv.md)），
-当前版本工作正常。
+A：正常。pdm 的 uv 集成目前标注为实验性（原因见
+[ADR-0003](../20-design/decisions/0003-python-and-dependencies.md) 的"项目管理"一节），当前版本工作正常。
 
 **Q：怎么临时加一个依赖试试，不写进 `pyproject.toml`？**
 A：`pdm run pip install <包名>`（仅用于试验；确定要用就 `pdm add`）。

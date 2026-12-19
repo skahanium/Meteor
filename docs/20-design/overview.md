@@ -159,9 +159,10 @@ class AgentHandle:        # 运行中的智能体
 4. **边界与预算沿树继承**：子节点的边界 = 父边界 ∩ 子规格，**永远不能更宽**；
    预算有树级总量和每节点上限；取消向下传播；
 5. **每个智能体有独立的写目录**：根智能体写工作区，子智能体写 `.meteor/agents/<id>/`；
-   父智能体是唯一能写工作区的角色，负责合并子智能体的产出（见 [ADR-0015](decisions/0015-concurrent-workspace.md)）；
+   父智能体是唯一能写工作区的角色，负责合并子智能体的产出
+   （见 [ADR-0004](decisions/0004-multi-agent-first-class.md) 的"并发与写目录"）；
 6. **委派有成本**：子智能体返回"结果 + 关键依据 + 改动清单"，
-   委派工具的描述要劝阻在短任务上滥用（见 [ADR-0012](decisions/0012-delegation-cost.md)）。
+   委派工具的描述要劝阻在短任务上滥用（见 [ADR-0004](decisions/0004-multi-agent-first-class.md) 的"委派的成本"）。
 
 ## 六、目录结构
 
@@ -186,8 +187,9 @@ docs/               文档
 | 文档 | 内容 |
 |---|---|
 | [boundary.md](boundary.md) | 能力边界的完整定义（哪些信任、哪些要批准、哪些永不） |
-| [context-assembly.md](context-assembly.md) | 上下文装配的详细设计（待写，M1/M4 补） |
-| [tools.md](tools.md) | 工具管道与自造工具的规则（待写，M1 补） |
-| [multi-agent.md](multi-agent.md) | 多智能体详细设计（待写，M7 补） |
 | [decoupling.md](decoupling.md) | 解耦地图：哪里解耦、哪里故意不解耦 |
 | [decisions/](decisions/README.md) | 所有架构决策记录（ADR） |
+
+各模块的详细设计（工具管道、上下文装配、多智能体）不在长期文档里——
+它们会在对应阶段开工前写进 [`notes/`](../../notes/README.md)，阶段结束后把仍然成立的结论
+回写进上面这几份文档。

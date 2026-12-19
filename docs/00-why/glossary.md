@@ -45,7 +45,8 @@ Meteor 的第一个模型适配器就做这一家。见 [ADR-0002](../20-design/
 
 **Compaction（压缩）**
 上下文窗口是有限的，对话是无限增长的。压缩 = 把旧消息总结成一段摘要，腾出空间。
-**压缩不删除历史**，只是在投影时插入一个"摘要边界"。见 [`10-concepts/05-compaction.md`](../10-concepts/05-compaction.md)。
+**压缩不删除历史**，只是在投影时插入一个"摘要边界"。
+Meteor 的清理策略见 [ADR-0014](../20-design/decisions/0014-context-edit-scheduling.md)。
 
 **Context assembly（上下文装配）**
 每次调用模型前，把"模型这一轮该看到的东西"组装成一个请求的过程。
