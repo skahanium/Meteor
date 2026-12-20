@@ -22,11 +22,15 @@
     {"type": "fault", "fault": "malformed_stream"}
 
 五种故障模拟什么、哪个阶段用，见 `notes/m0-plan.md`。
+
+导出与自检：从抓包反推剧本（`export_script`），并检查往返有没有信息损失
+（`roundtrip_check`）。M0 产出的场景因此能被 M1 的循环直接复用。
 """
 
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -154,3 +158,129 @@ def parse_script(raw: Any) -> list[ScriptStep | FaultStep]:
             )
         )
     return steps
+
+
+# --------------------------------------------------------------------------- #
+# 导出与往返自检
+# --------------------------------------------------------------------------- #
+
+
+def export_script(captures: list[Any]) -> list[dict[str, Any]]:
+    """从抓包反推剧本：每个请求的回复变成一步。
+
+    抓包里的 reply 字段结构是 ``{"choices": [{"message": {...}, "finish_reason": ...}]}``，
+    故障时是 ``{"fault": "..."}``。两种都要能导出。
+
+    Raises:
+        ValueError: 抓包里的故障名不认识——不能悄悄导出成正常回复。
+    """
+    exported: list[dict[str, Any]] = []
+    for position, capture in enumerate(captures):
+        reply = getattr(capture, "reply", {})
+        fault = reply.get("fault")
+        if fault is not None:
+            if fault not in FAULTS:
+                raise ValueError(f"第 {position + 1} 条抓包的故障 {fault!r} 不认识；可用：{FAULTS}")
+            exported.append({"type": "fault", "fault": fault})
+            continue
+
+        choices = reply.get("choices") or [{}]
+        choice = choices[0]
+        message = choice.get("message", {})
+
+        step: dict[str, Any] = {}
+        content = message.get("content")
+        if content:
+            step["text"] = content
+
+        calls = message.get("tool_calls") or []
+        if calls:
+            step["tool_calls"] = [
+                {
+                    "id": call.get("id"),
+                    "name": call.get("function", {}).get("name"),
+                    "arguments": call.get("function", {}).get("arguments", "{}"),
+                }
+                for call in calls
+            ]
+
+        # stop 与 tool_calls 是推导出来的，不必写进剧本；其他值（length）必须保留。
+        finish = choice.get("finish_reason")
+        derived = "tool_calls" if calls else "stop"
+        if finish and finish != derived:
+            step["finish_reason"] = finish
+
+        exported.append(step)
+    return exported
+
+
+def write_script(steps: list[dict[str, Any]], path: str | Path) -> None:
+    """把剧本写成 JSON 文件（缩进，便于人读和 diff）。"""
+    Path(path).write_text(
+        json.dumps(steps, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+
+
+def roundtrip_check(
+    captures: list[Any], script: Sequence[ScriptStep | FaultStep] | None = None
+) -> list[str]:
+    """检查剧本与抓包是否一致。
+
+    两种用法：
+
+    * **不传 script**：把抓包导出成剧本再解析回来，检查往返有没有信息损失；
+    * **传 script**：拿给定的剧本与抓包逐条比对，检查两者是否匹配
+      （剧本改了、抓包没重跑，或者反之）。
+
+    Returns:
+        问题描述的列表；空列表表示一致。
+    """
+    problems: list[str] = []
+
+    if script is None:
+        try:
+            reparsed = parse_script(export_script(captures))
+        except ValueError as exc:
+            return [f"导出失败：{exc}"]
+    else:
+        reparsed = script
+        if len(reparsed) != len(captures):
+            problems.append(f"剧本 {len(reparsed)} 步，但抓包有 {len(captures)} 条")
+
+    for position, (capture, step) in enumerate(zip(captures, reparsed), 1):
+        reply = getattr(capture, "reply", {})
+        fault = reply.get("fault")
+
+        if isinstance(step, FaultStep):
+            if fault != step.fault:
+                problems.append(f"第 {position} 条：故障 {fault!r} 往返后变成 {step.fault!r}")
+            continue
+        if fault is not None:
+            problems.append(f"第 {position} 条：故障 {fault!r} 往返后变成了正常回复")
+            continue
+
+        message = (reply.get("choices") or [{}])[0].get("message", {})
+        expected_text = message.get("content") or ""
+        if step.text != expected_text:
+            problems.append(f"第 {position} 条：文本 {expected_text!r} 往返后变成 {step.text!r}")
+
+        expected_calls = message.get("tool_calls") or []
+        if len(step.tool_calls) != len(expected_calls):
+            problems.append(
+                f"第 {position} 条：工具调用 {len(expected_calls)} 个往返后变成 {len(step.tool_calls)} 个"
+            )
+            continue
+        for call_index, (expected, actual) in enumerate(zip(expected_calls, step.tool_calls), 1):
+            expected_fn = expected.get("function", {})
+            actual_fn = actual.get("function", {})
+            if expected_fn.get("name") != actual_fn.get("name"):
+                problems.append(
+                    f"第 {position} 条第 {call_index} 个调用："
+                    + f"工具名 {expected_fn.get('name')!r} 往返后变成 {actual_fn.get('name')!r}"
+                )
+            if expected_fn.get("arguments") != actual_fn.get("arguments"):
+                problems.append(
+                    f"第 {position} 条第 {call_index} 个调用："
+                    + f"参数 {expected_fn.get('arguments')!r} 往返后变成 {actual_fn.get('arguments')!r}"
+                )
+    return problems
