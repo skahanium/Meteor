@@ -56,7 +56,7 @@ class ScriptStep:
     """
 
     text: str = ""
-    tool_calls: tuple[dict[str, Any], ...] = ()
+    tool_calls: tuple[dict[str, Any], ...] = ()  # 每项是 Chat Completions 的 tool_call 对象
     finish_reason: str | None = None
 
     def resolved_finish_reason(self) -> str:
@@ -274,8 +274,12 @@ def _make_handler(fake: FakeModel) -> type[BaseHTTPRequestHandler]:
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
-        def log_message(self, *args: Any) -> None:
-            """不往 stderr 刷访问日志——测试输出要干净。"""
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            """不往 stderr 刷访问日志——测试输出要干净。
+
+            签名必须与 BaseHTTPRequestHandler.log_message 一致（第二个参数是关键字参数
+            format），否则类型检查会报覆盖不兼容。
+            """
 
         def do_POST(self) -> None:  # noqa: N802  (BaseHTTPRequestHandler 的约定)
             started = time.perf_counter()

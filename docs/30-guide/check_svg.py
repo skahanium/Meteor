@@ -49,11 +49,13 @@ def check(path: Path) -> list[str]:
         else:
             boxes.append((x0, y - size, x0 + w, y, s))
 
-    rects = [
-        (float(r.get("x")), float(r.get("y")), float(r.get("width")), float(r.get("height")))
-        for r in root.iter(NS + "rect")
-        if r.get("width") and r.get("x")
-    ]
+    rects: list[tuple[float, float, float, float]] = []
+    for r in root.iter(NS + "rect"):
+        x, y = r.get("x"), r.get("y")
+        w, h = r.get("width"), r.get("height")
+        if x is None or y is None or w is None or h is None:
+            continue  # 外层的背景 <rect> 没有坐标，不参与检查
+        rects.append((float(x), float(y), float(w), float(h)))
 
     for x0, y0, x1, y1, s in boxes:
         if x0 < 0 or x1 > W or y0 < 0 or y1 > H:
@@ -77,7 +79,10 @@ def check(path: Path) -> list[str]:
         if e.get("data-role") == "indicator":
             continue
         if e.tag == NS + "line":
-            pts = [(float(e.get("x2")), float(e.get("y2")))]
+            x2, y2 = e.get("x2"), e.get("y2")
+            if x2 is None or y2 is None:
+                continue
+            pts = [(float(x2), float(y2))]
         else:
             nums = [float(n) for n in re.findall(r"-?\d+\.?\d*", e.get("d") or "")]
             pts = list(zip(nums[0::2], nums[1::2]))[-1:]

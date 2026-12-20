@@ -65,6 +65,22 @@ pdm run pytest       # 跑测试
 | `pyproject.toml` | 项目元数据、依赖、构建后端、pytest 配置 |
 | `pdm.toml` | pdm 的项目级配置（这里是启用 uv 后端） |
 | `pdm.lock` | 锁定的精确版本（**自动生成，不要手改**） |
+| `pyrightconfig.json` | 类型检查配置（见下） |
+| `.zed/settings.json` | Zed 的项目级配置：让 basedpyright 用项目的 `.venv` |
+
+### 类型检查
+
+编辑器（Zed 用 basedpyright）会对 Python 做类型检查。命令行也可以跑：
+
+```bash
+pdm run python -m py_compile src/meteor/testing/fake_model.py   # 只查语法
+```
+
+`pyrightconfig.json` 关掉了若干条与 `Any` 相关的警告，原因是这个项目大量处理
+**外部的无类型数据**（模型 API 的 JSON 响应、SVG 文件），`Any` 在那里是诚实标注，
+不是偷懒。其他规则保持 `recommended` 模式——**类型错误（error）不会关掉**。
+
+如果以后项目里出现需要严格类型的地方（比如核心数据结构），把对应规则调回 `error`。
 
 ## 目录结构
 

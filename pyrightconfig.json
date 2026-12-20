@@ -1,0 +1,21 @@
+{
+  "typeCheckingMode": "recommended",
+  "pythonVersion": "3.11",
+  "venvPath": ".",
+  "venv": ".venv",
+  "include": ["src", "tests", "docs/30-guide"],
+  "ignore": ["**/__pycache__", ".venv", "notes"],
+
+  "reportMissingTypeStubs": "none",
+  "reportUnnecessaryIsInstance": "none",
+  "reportUnusedCallResult": "none",
+
+  "reportAny": "none",
+  "reportExplicitAny": "none",
+  "reportUnknownMemberType": "none",
+  "reportUnknownArgumentType": "none",
+  "reportUnknownVariableType": "none",
+  "reportUnannotatedClassAttribute": "none",
+  "reportImplicitOverride": "none",
+  "reportUnusedParameter": "none"
+}
