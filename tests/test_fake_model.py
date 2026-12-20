@@ -14,7 +14,7 @@ import httpx
 import pytest
 
 from meteor.testing.fake_model import FakeModel
-from meteor.testing.script import parse_script
+from meteor.testing.script import parse_replies
 
 
 def post(
@@ -29,7 +29,7 @@ def post(
 
 class TestReply:
     def test_text_reply(self) -> None:
-        with FakeModel(parse_script([{"text": "你好"}])) as fake:
+        with FakeModel(parse_replies([{"text": "你好"}])) as fake:
             body = post(fake, []).json()
         choice = body["choices"][0]
         assert choice["message"]["role"] == "assistant"
@@ -37,7 +37,7 @@ class TestReply:
         assert choice["finish_reason"] == "stop"
 
     def test_tool_call_reply(self) -> None:
-        script = parse_script([{"tool_calls": [{"name": "bash", "arguments": {"command": "ls"}}]}])
+        script = parse_replies([{"tool_calls": [{"name": "bash", "arguments": {"command": "ls"}}]}])
         with FakeModel(script) as fake:
             body = post(fake, []).json()
         message = body["choices"][0]["message"]
@@ -46,13 +46,13 @@ class TestReply:
         assert json.loads(message["tool_calls"][0]["function"]["arguments"]) == {"command": "ls"}
 
     def test_steps_are_served_in_order(self) -> None:
-        script = parse_script([{"text": "第一"}, {"text": "第二"}, {"text": "第三"}])
+        script = parse_replies([{"text": "第一"}, {"text": "第二"}, {"text": "第三"}])
         with FakeModel(script) as fake:
             replies = [post(fake, []).json()["choices"][0]["message"]["content"] for _ in range(3)]
         assert replies == ["第一", "第二", "第三"]
 
     def test_model_name_echoed_from_request(self) -> None:
-        with FakeModel(parse_script([{"text": "x"}])) as fake:
+        with FakeModel(parse_replies([{"text": "x"}])) as fake:
             body = post(fake, []).json()
         assert body["model"] == "fake"
 
@@ -60,7 +60,7 @@ class TestReply:
 class TestUsage:
     def test_usage_fields_complete(self) -> None:
         """usage 必须带缓存拆分，否则成本结论会错（见路线图 M0 的额外要求）。"""
-        with FakeModel(parse_script([{"text": "x"}])) as fake:
+        with FakeModel(parse_replies([{"text": "x"}])) as fake:
             usage = post(fake, []).json()["usage"]
         assert usage["prompt_tokens"] > 0
         assert usage["completion_tokens"] > 0
@@ -70,7 +70,7 @@ class TestUsage:
 
     def test_prompt_tokens_grow_with_history(self) -> None:
         """历史越长，prompt_tokens 越大——这是 harness 装配上下文的直接证据。"""
-        script = parse_script([{"text": "a"}, {"text": "b"}])
+        script = parse_replies([{"text": "a"}, {"text": "b"}])
         with FakeModel(script) as fake:
             short = post(fake, [{"role": "user", "content": "hi"}]).json()["usage"]
             long = post(fake, [{"role": "user", "content": "hi"}] * 20).json()["usage"]
@@ -81,7 +81,7 @@ class TestCapture:
     def test_capture_records_request_verbatim(self) -> None:
         """抓包必须原样保存请求，一个字节都不改——X 光片的全部价值在于忠实。"""
         messages = [{"role": "user", "content": "看看目录"}]
-        with FakeModel(parse_script([{"text": "x"}])) as fake:
+        with FakeModel(parse_replies([{"text": "x"}])) as fake:
             post(fake, messages, tools=[{"type": "function", "function": {"name": "bash"}}])
             capture = fake.captures[0]
         assert capture.request["messages"] == messages
@@ -89,13 +89,13 @@ class TestCapture:
         assert capture.request["model"] == "fake"
 
     def test_capture_index_starts_at_one(self) -> None:
-        with FakeModel(parse_script([{"text": "a"}, {"text": "b"}])) as fake:
+        with FakeModel(parse_replies([{"text": "a"}, {"text": "b"}])) as fake:
             post(fake, [])
             post(fake, [])
             assert [c.index for c in fake.captures] == [1, 2]
 
     def test_capture_stores_reply_and_usage(self) -> None:
-        with FakeModel(parse_script([{"text": "x"}])) as fake:
+        with FakeModel(parse_replies([{"text": "x"}])) as fake:
             post(fake, [])
             capture = fake.captures[0]
         assert capture.reply["choices"][0]["message"]["content"] == "x"
@@ -103,14 +103,14 @@ class TestCapture:
 
     def test_capture_before_response_is_recorded(self) -> None:
         """抓包在回响应之前落账——即使调用方读响应出错，也知道发了什么。"""
-        with FakeModel(parse_script([{"text": "x"}])) as fake:
+        with FakeModel(parse_replies([{"text": "x"}])) as fake:
             assert fake.captures == []          # 发请求前没有抓包
             post(fake, [])
             assert len(fake.captures) == 1      # 请求一结束就有
 
     def test_write_captures_jsonl(self, tmp_path: Path) -> None:
         path = tmp_path / "captures.jsonl"
-        with FakeModel(parse_script([{"text": "a"}, {"text": "b"}])) as fake:
+        with FakeModel(parse_replies([{"text": "a"}, {"text": "b"}])) as fake:
             post(fake, [])
             post(fake, [])
             fake.write_captures(path)
@@ -120,7 +120,7 @@ class TestCapture:
         assert json.loads(lines[1])["reply"]["choices"][0]["message"]["content"] == "b"
 
     def test_stream_flag_recorded(self) -> None:
-        with FakeModel(parse_script([{"text": "x"}])) as fake:
+        with FakeModel(parse_replies([{"text": "x"}])) as fake:
             post(fake, [], stream=False)
             assert fake.captures[0].stream is False
 
@@ -128,7 +128,7 @@ class TestCapture:
 class TestScriptExhausted:
     def test_extra_request_returns_500(self) -> None:
         """剧本耗尽要大声失败，不能悄悄返回空回复。"""
-        with FakeModel(parse_script([{"text": "只有一步"}])) as fake:
+        with FakeModel(parse_replies([{"text": "只有一步"}])) as fake:
             assert post(fake, []).status_code == 200
             response = post(fake, [])
         assert response.status_code == 500
@@ -143,7 +143,7 @@ class TestScriptExhausted:
 class TestConcurrency:
     def test_indices_match_arrival_order(self) -> None:
         """并发请求时，序号必须与到达顺序一致（序号在锁里分配）。"""
-        script = parse_script([{"text": str(i)} for i in range(12)])
+        script = parse_replies([{"text": str(i)} for i in range(12)])
         with FakeModel(script) as fake:
             with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
                 futures = [pool.submit(post, fake, []) for _ in range(12)]
@@ -165,7 +165,7 @@ class TestLifecycle:
             _ = FakeModel([]).base_url
 
     def test_server_stops_on_exit(self) -> None:
-        fake = FakeModel(parse_script([{"text": "x"}]))
+        fake = FakeModel(parse_replies([{"text": "x"}]))
         with fake:
             url = fake.base_url
         with pytest.raises(httpx.ConnectError):

@@ -36,11 +36,12 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from collections.abc import Sequence
 from typing import Any
 
-from meteor.testing.script import ScriptExhausted, ScriptStep, load_script
+from meteor.testing.script import FaultStep, ScriptExhausted, ScriptStep, load_script
 
-__all__ = ["FakeModel", "Capture", "ScriptStep", "ScriptExhausted", "load_script"]
+__all__ = ["FakeModel", "Capture", "ScriptStep", "FaultStep", "ScriptExhausted", "load_script"]
 
 # --------------------------------------------------------------------------- #
 # 回复的构造
@@ -135,7 +136,7 @@ class FakeModel:
         base_url: 调用方该用的地址，形如 ``http://127.0.0.1:<端口>/v1``。
     """
 
-    script: list[ScriptStep]
+    script: Sequence[ScriptStep | FaultStep]
     captures: list[Capture] = field(default_factory=list)
 
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
@@ -176,7 +177,7 @@ class FakeModel:
 
     # -- 剧本推进 ---------------------------------------------------------- #
 
-    def next_step(self) -> tuple[int, ScriptStep]:
+    def next_step(self) -> tuple[int, ScriptStep | FaultStep]:
         """取出下一步剧本。序号在锁里分配，保证与到达顺序一致。"""
         with self._lock:
             index = len(self.captures)
@@ -197,6 +198,25 @@ class FakeModel:
         Path(path).write_text(
             "\n".join(c.to_json() for c in self.captures) + "\n", encoding="utf-8"
         )
+
+
+def _envelope(
+    request: dict[str, Any], message: dict[str, Any], finish_reason: str, usage: dict[str, Any]
+) -> dict[str, Any]:
+    """包一个 Chat Completions 的响应外壳（故障步骤用，不走正常路径）。"""
+    return {
+        "id": "chatcmpl-fake-fault",
+        "object": "chat.completion",
+        "created": int(time.time()),
+        "model": request.get("model", "fake-model"),
+        "choices": [{"index": 0, "message": message, "finish_reason": finish_reason}],
+        "usage": usage,
+    }
+
+
+def _split_text(text: str, size: int = 8) -> list[str]:
+    """把文本切成固定长度的小块，模拟流式增量。"""
+    return [text[i : i + size] for i in range(0, len(text), size)]
 
 
 def _make_handler(fake: FakeModel) -> type[BaseHTTPRequestHandler]:
@@ -221,6 +241,23 @@ def _make_handler(fake: FakeModel) -> type[BaseHTTPRequestHandler]:
                 index, step = fake.next_step()
             except ScriptExhausted as exc:
                 self._send_json(500, {"error": {"message": str(exc), "type": "script_exhausted"}})
+                return
+
+            # 故障步骤：不构造正常回复，直接按故障类型处理。
+            if isinstance(step, FaultStep):
+                fake.record(
+                    Capture(
+                        index=index + 1,
+                        ts=datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                        path=self.path,
+                        request=request,
+                        reply={"fault": step.fault},
+                        usage={},
+                        stream=bool(request.get("stream")),
+                        latency_ms=int((time.perf_counter() - started) * 1000),
+                    )
+                )
+                self._send_fault(step, request)
                 return
 
             message = build_message(step)
@@ -265,14 +302,135 @@ def _make_handler(fake: FakeModel) -> type[BaseHTTPRequestHandler]:
             self.end_headers()
             self.wfile.write(data)
 
+        def _send_fault(self, step: FaultStep, request: dict[str, Any]) -> None:
+            """按故障类型返回。"""
+            if step.fault == "timeout":
+                # 挂住不回：调用方必须在超时后自己放弃。
+                time.sleep(step.seconds)
+                self._send_json(504, {"error": {"message": "timeout", "type": "timeout"}})
+            elif step.fault == "http_error":
+                body = step.body or {"error": {"message": f"HTTP {step.status}", "type": "fake_error"}}
+                self._send_json(step.status, body)
+            elif step.fault == "empty_reply":
+                # 完成正常，但内容为空、也没有工具调用。
+                reply = _envelope(request, {"role": "assistant", "content": ""}, "stop", {})
+                self._send_json(200, reply)
+            elif step.fault == "truncated":
+                # finish_reason=length，工具参数是残缺 JSON——harness 必须整批不执行。
+                message = {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "call_truncated",
+                            "type": "function",
+                            "function": {"name": "bash", "arguments": '{"command": "ls -1 && wc'},
+                        }
+                    ],
+                }
+                reply = _envelope(request, message, "length", {})
+                self._send_json(200, reply)
+            elif step.fault == "malformed_stream":
+                # SSE 流里混入非 JSON 的垃圾行，测 harness 的流式解析容错。
+                self._send_response_head_stream()
+                self._write_event("这不是 JSON")
+                self._write_done()
+            else:  # parse_script 已经拦住了未知的故障名，这里只是兜底
+                self._send_json(500, {"error": {"message": f"unknown fault {step.fault}"}})
+
         def _send_stream(self, reply: dict[str, Any]) -> None:
-            """按 SSE 逐块发送。流式分片的构造下一版补全。"""
+            """按 SSE 逐块发送。
+
+            分片规则（与 OpenAI 一致）：
+
+            * 第一个 chunk 带 ``role``；
+            * 文本按小块增量出现在 ``delta.content``；
+            * 工具调用出现在 ``delta.tool_calls``，每项用 ``index`` 标识是第几个调用，
+              ``id`` 和 ``function.name`` 只在第一次出现时给出；
+            * 最后一个有内容的 chunk 带 ``finish_reason``；
+            * 末尾单独发一个只带 ``usage`` 的 chunk，然后是 ``data: [DONE]``。
+            """
+            self._send_response_head_stream()
+            message = reply["choices"][0]["message"]
+            choice_id = reply["id"]
+            model = reply["model"]
+            created = reply["created"]
+
+            def chunk(delta: dict[str, Any], finish: str | None = None) -> None:
+                self._write_event(
+                    json.dumps(
+                        {
+                            "id": choice_id,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": model,
+                            "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+
+            # 第一个 chunk：role
+            chunk({"role": "assistant", "content": ""})
+
+            # 文本：按固定小块切分
+            text = message.get("content") or ""
+            for piece in _split_text(text):
+                if piece:
+                    chunk({"content": piece})
+
+            # 工具调用：每项先发 id + name，再分片发 arguments
+            for position, call in enumerate(message.get("tool_calls") or []):
+                fn = call["function"]
+                chunk(
+                    {
+                        "tool_calls": [
+                            {
+                                "index": position,
+                                "id": call["id"],
+                                "type": "function",
+                                "function": {"name": fn["name"], "arguments": ""},
+                            }
+                        ]
+                    }
+                )
+                for piece in _split_text(fn["arguments"]):
+                    if piece:
+                        chunk({"tool_calls": [{"index": position, "function": {"arguments": piece}}]})
+
+            # 结束：finish_reason
+            chunk({}, reply["choices"][0]["finish_reason"])
+
+            # usage 单独一个 chunk（choices 为空）
+            self._write_event(
+                json.dumps(
+                    {
+                        "id": choice_id,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": model,
+                        "choices": [],
+                        "usage": reply["usage"],
+                    },
+                    ensure_ascii=False,
+                )
+            )
+            self._write_done()
+
+        def _send_response_head_stream(self) -> None:
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Cache-Control", "no-cache")
             self.send_header("Connection", "close")
             self.end_headers()
+
+        def _write_event(self, data: str) -> None:
+            self.wfile.write(f"data: {data}\n\n".encode())
+            self.wfile.flush()
+
+        def _write_done(self) -> None:
             self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
 
     return Handler
 
