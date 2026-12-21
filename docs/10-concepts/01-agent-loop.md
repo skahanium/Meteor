@@ -1,6 +1,6 @@
 # 01 · 最小循环
 
-> 状态：草稿
+> 状态：已定稿
 
 ## 先讲问题
 
@@ -109,29 +109,42 @@ Meteor 的循环遵循三条：
 2. **写成"运行一个智能体"的函数**：智能体的身份、工具、边界、预算都是参数（原则 6）；
 3. **循环只调接口**：重试、压缩、权限、截断都在别的模块。
 
-骨架（阶段 M1 实现）：
+M1 已实现（`src/meteor/agent/loop.py`，280 行），骨架如下：
 
 ```python
-async def run_agent(agent: AgentHandle) -> str:
+async def run_agent(agent: AgentHandle, *, turn_id: str | None = None) -> RunResult:
     while True:
-        check_budget(agent)                       # 节点预算 + 树级预算
-        view = assemble_context(agent)            # 从日志投影出模型该看的东西
-        reply = await agent.model.stream(view, agent.cancel_token)
-        agent.log.append(reply)                   # 先记账
-        if reply.stop_reason == "length":
-            fail_all_tool_calls(reply)            # 截断保护：整批不执行
-        if not reply.tool_calls:
-            return reply.text                     # 结束条件
-        results = await run_tools(agent, reply.tool_calls)   # 并行；管道内含权限
-        agent.log.append(results)
-        await drain_steering(agent.inbox)         # 转向消息 / 子智能体返回
-        maybe_compact(agent)                      # 压缩检查
+        if agent.cancel.is_cancelled:                  # 协作取消：体面收尾
+            return _finish(agent, ..., cancelled_reason=...)
+        if budget_stop := _check_budget(agent, steps, usage):
+            return _finish(agent, ..., budget_stop, ...)   # 步数 / token 上限
+        request = agent.assembler.assemble(agent.log, agent.id, agent.spec, tool_specs)
+        reply_msg, finish_reason, step_usage = await _stream_reply(agent, request)
+        agent.record(AssistantMessageEvent(...))        # 先记账，再处理
+        if finish_reason == "length" and reply_msg.tool_calls:
+            for call in reply_msg.tool_calls:           # 截断保护：整批不执行
+                agent.record(ToolResultEvent(...))      # 但照样配对记账
+            continue
+        if not reply_msg.tool_calls:
+            return _finish(agent, ..., reply_msg.text, finish_reason, ...)   # 结束条件
+        if cancelled := await _execute_tool_batch(agent, scoped_tools, reply_msg.tool_calls):
+            return _finish(agent, ..., cancelled_reason=cancelled)
 ```
 
-注意它**已经是"每个智能体一个循环"的形状**——单智能体阶段也这么写，
-后面加子智能体时循环一行都不用改。
+三点值得注意：
+
+- **它已经是"每个智能体一个循环"的形状**——单智能体阶段也这么写，
+  M7 加子智能体时循环本身一行都不用改（委派是一种工具调用）；
+- **`_stream_reply` 边收边发**：模型每吐一小段文本或推理，就立刻向前端广播一条
+  `TextDeltaEvent` / `ReasoningDeltaEvent`，前端不用等整轮结束；
+- **取消与截断都保证"零悬空 `tool_call_id`"**：无论是被 Ctrl-C 打断还是输出被截断，
+  当轮每一个工具调用都会按原序补齐一条配对的 `ToolResultEvent`，
+  所以取消后可以直接开始下一轮对话。
+
+M7 会在循环里再补上 `drain_steering(agent.inbox)`（转向消息 / 子节点返回）与
+`maybe_compact(agent)`（压缩检查）——它们只是循环里的一个新节点，不改变形状。
 
 ## 动手验证
 
-M0 阶段会实现一个假模型服务器，你可以让它跑任意剧本，把每一步看得清清楚楚。
-在那之前，先读 [02 · 上下文装配](02-context-assembly.md)，看这个循环每次到底发给了模型什么。
+M0 阶段的假模型服务器已经就绪（用法见 [测试指南](../30-guide/testing.md)），
+你可以让它跑任意剧本，把每一步看得清清楚楚。先读 [02 · 上下文装配](02-context-assembly.md)，看这个循环每次到底发给了模型什么。

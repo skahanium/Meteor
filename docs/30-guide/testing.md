@@ -143,7 +143,23 @@ pdm run python -m meteor.testing.capture /tmp/captures.jsonl
 | 假模型集成测试 | 模型适配器、核心循环 `run_agent`、双前端（JSON / REPL） | 假模型 |
 | 真实模型冒烟测试 | `tests/test_deepseek_smoke.py`（`deepseek-chat` / `deepseek-reasoner`） | 需要 `DEEPSEEK_API_KEY`，**默认跳过** |
 
-写测试时优先考虑纯函数层与假模型集成层——它们在 4 秒内全量跑完且零成本。
+写测试时优先考虑纯函数层与假模型集成层——它们在 5 秒内全量跑完且零成本。
+
+## 架构守卫与回归测试
+
+| 文件 | 守住什么 |
+|---|---|
+| `tests/test_architecture_guard.py` | 分层单向依赖；业务代码只有 `model/` 能导入 `httpx`；前端不碰核心私有属性 |
+| `tests/test_agent_loop.py` | 原则 1 的 300 行硬上限、取消与截断下的 `tool_call_id` 配对、预算上限 |
+| `tests/test_m1_review_fixes.py` | M1 复盘发现的六处缺陷（监听器故障隔离、序号唯一、工具返回契约等）的回归 |
+
+## 前端监听器崩溃不会影响核心
+
+写前端测试时要注意 `EventStream` 的故障隔离语义：监听器抛出的异常**不会**打断主循环，
+它会被记入 `stream.listener_errors`，并在原事件之后追加一条 `ErrorEvent` 广播出去。
+
+这意味着在测试里故意让渲染器抛异常时，`run_agent` 仍然正常跑完、日志里的
+`tool_call_id` 仍然完整配对——这正是 `tests/test_m1_review_fixes.py` 断言的内容。
 
 ## 相关
 

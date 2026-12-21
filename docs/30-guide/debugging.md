@@ -23,6 +23,9 @@ stdout 每一行都是一条自描述的 JSONL 事件，常见排查顺序：
 | 成本突然飙升 | `turn_finished` 里的 `usage.prompt_tokens` 与 `usage.cached_tokens` |
 | 取消后下一轮报 400 | 检查取消前后的 `assistant_message` 和 `tool_result`——每个 `tool_call_id` 必须成对 |
 | 怀疑模型端报错 | `error` 事件里的 `code`（如 `ModelHTTPError` / `ModelStreamError`）与 `message` |
+| 前端渲染莫名错乱、吞字 | 检查动态文本是否拼进了未转义的方括号；`ReplRenderer` 已用 `rich.markup.escape` 处理，自写渲染器要跟进 |
+| 前端事件少收到 / 顺序不对 | 检查 `EventStream.listener_errors`；监听器异常会被记下来并在原事件之后追加 `ErrorEvent` |
+| 工具报"违反返回契约" | 工具的 `execute` 必须返回 `ToolResult` 对象，不能直接返回字符串或字典 |
 
 在 REPL 中，也可以随时输入 `/snapshot` 查看当前智能体的状态、已执行步数和累计缓存命中率。
 
@@ -53,6 +56,8 @@ pdm run python -m meteor.testing.capture /tmp/captures.jsonl
 |---|---|
 | 本机 `FakeModel` 请求超时或报 `ReadTimeout` | 开启了系统代理，且调用方用了 `httpx.post()` 默认 `trust_env=True`。Meteor 的 `ChatCompletionsProvider` 已对回环地址自动关闭代理；自己写脚本测假模型时请用 `httpx.Client(trust_env=False)` |
 | 缺少 API Key 报错（退出码 2） | 远端端点需要 `DEEPSEEK_API_KEY`（或 `METEOR_API_KEY`），或在 `~/.config/meteor/config.toml` 配置 `api_key` |
+| 报"REPL 需要交互式终端" | stdin 不是 TTY。改用 `meteor -p "任务"` 单次模式，或加 `--json` 输出事件流 |
+| 工作区目录不存在（退出码 2） | `--workspace` 指向的目录不存在或不是目录；省略时默认当前目录 |
 | 真实 DeepSeek 冒烟测试被跳过 | 默认安全跳过，显式执行 `DEEPSEEK_API_KEY=sk-... pdm run pytest -v tests/test_deepseek_smoke.py` |
 
 ## 相关

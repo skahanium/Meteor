@@ -56,10 +56,20 @@
 - `model/`：`ModelProvider` 接口与 DeepSeek Chat Completions 流式适配器（缓存字段归一化、回环绕过代理、全链路取消）；
 - `tools/`：手写 JSON Schema 校验器、首尾保留截断、统一执行管道、`read_file` / `bash` 最小原语与轻层跨平台 `ShellProvider`；
 - `context/`：`EventLog` 接缝（内存实现）与确定性上下文投影（同 turn 保留推理块、跨 turn 剥离）；
-- `agent/`：一屏可读的 `run_agent`（280 行，≤ 300 行红线）、轻量 `EventStream` 与 `AgentSnapshot`；
-- `config.py` / `app/`：配置加载、双前端消费者（`--json` 与 `prompt-toolkit`/`rich` REPL）及 CLI 入口；
-- 290 个自动化测试（+ 2 个默认跳过的 DeepSeek 真实冒烟测试），`basedpyright` 0 error / 0 warning；
-- 长期文档：[原理 03 · 工具](10-concepts/03-tools.md)、[调试指南](30-guide/debugging.md)，并用真实 `meteor` 抓包替换原理 02 数据、删除 `notes/m0_demo.py`。
+- `agent/`：一屏可读的 `run_agent`（280 行，≤ 300 行红线）、带故障隔离的轻量 `EventStream` 与 `AgentSnapshot`；
+- `config.py` / `app/`：配置加载、双前端消费者（`--json` 与 `prompt-toolkit`/`rich` REPL）、共享取消辅助 `turn.py` 及 CLI 入口；
+- 300 个自动化测试（+ 2 个默认跳过的 DeepSeek 真实冒烟测试），`basedpyright` 0 error / 0 warning；
+- 长期文档：[原理 03 · 工具](10-concepts/03-tools.md)、[调试指南](30-guide/debugging.md)，并用真实 `meteor` 抓包替换原理 02 数据、删除 `notes/m0_demo.py`；
+- **M1 复盘修复**（`tests/test_m1_review_fixes.py` 回归覆盖）：
+
+  | 问题 | 修复 |
+  |---|---|
+  | 前端监听器抛异常会打断核心循环并留下悬空 `tool_call_id` | `EventStream.emit()` 捕获异常、记入 `listener_errors`，并在原事件之后追加 `ErrorEvent` |
+  | 日志序号可被调用方覆盖而产生重复 `seq` | `EventLog.append()` 始终重新分配序号（重放/恢复/分叉的前提） |
+  | 工具返回非 `ToolResult` 时管道抛出未捕获异常 | 管道第 5b 步校验返回契约，违反时转成可读错误结果 |
+  | JSON 模式被迫加载 `prompt_toolkit` | 共享取消辅助抽到 `app/turn.py`，两个前端各自独立 |
+  | 非交互终端下 REPL 反复空转 | 无 TTY 且未显式传 `session` 时明确报错并返回退出码 2 |
+  | 假模型残留已无引用的 `next_step()` | 删除，只保留原子分配序号的 `claim_step()` |
 
 ### M2 · 事件日志
 

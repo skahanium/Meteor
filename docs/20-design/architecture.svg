@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 640" width="880" height="640" role="img" aria-labelledby="title desc">
   <title id="title">Meteor 架构分层</title>
-  <desc id="desc">五层结构：前端、会话层、循环层、上下文装配与工具执行与模型调用三个并列模块、横切基础设施。调用只向下，事件只向上。</desc>
+  <desc id="desc">五层结构：前端、智能体层、循环层、上下文装配与工具执行与模型调用三个并列模块、横切基础设施。调用只向下，事件只向上。</desc>
 
   <defs>
     <marker id="down" viewBox="0 0 10 10" refX="5" refY="5" markerWidth="7" markerHeight="7" orient="auto">
@@ -21,19 +21,19 @@
     <rect x="70" y="90" width="720" height="70" rx="8" fill="#ddf4ff" stroke="#54aeff" stroke-width="1.5"/>
     <text x="92" y="118" font-size="15" font-weight="600" fill="#0969da">前端　app/</text>
     <text x="768" y="118" text-anchor="end" font-size="12" fill="#57606a">只订阅事件</text>
-    <text x="92" y="142" font-size="12.5" fill="#1f2328">CLI REPL · JSON 模式 · Textual TUI（M7） · Web（暂不做）</text>
+    <text x="92" y="142" font-size="12.5" fill="#1f2328">CLI（cli.py）· JSON 模式 · 终端 REPL · Textual TUI（M7）· Web（暂不做）</text>
 
     <!-- 会话层 -->
     <rect x="70" y="175" width="720" height="62" rx="8" fill="#fbefff" stroke="#c297ff" stroke-width="1.5"/>
-    <text x="92" y="201" font-size="15" font-weight="600" fill="#8250df">会话层　agent/session</text>
+    <text x="92" y="201" font-size="15" font-weight="600" fill="#8250df">智能体层　agent/</text>
     <text x="768" y="201" text-anchor="end" font-size="12" fill="#57606a">每个智能体一份</text>
-    <text x="92" y="223" font-size="12.5" fill="#1f2328">队列（转向 / 后续）· 预算 · 恢复 / 分叉</text>
+    <text x="92" y="223" font-size="12.5" fill="#1f2328">AgentHandle · 事件流 · 状态快照 · 预算（M7 补树与委派）</text>
 
     <!-- 循环层 -->
     <rect x="70" y="252" width="720" height="70" rx="8" fill="#dafbe1" stroke="#4ac26b" stroke-width="1.5"/>
     <text x="92" y="280" font-size="15" font-weight="600" fill="#1a7f37">循环层　agent/loop</text>
     <text x="768" y="280" text-anchor="end" font-size="12" fill="#57606a">核心 · 一屏读完</text>
-    <text x="92" y="304" font-size="12.5" fill="#1f2328">run_agent ≈ 300 行：调模型 → 执行工具 → 再调</text>
+    <text x="92" y="304" font-size="12.5" fill="#1f2328">run_agent（280 行）：调模型 → 执行工具 → 再调</text>
 
     <!-- 三个并列模块 -->
     <rect x="70" y="337" width="230" height="96" rx="8" fill="#fff8c5" stroke="#d4a72c" stroke-width="1.5"/>
@@ -48,14 +48,14 @@
 
     <rect x="560" y="337" width="230" height="96" rx="8" fill="#fff8c5" stroke="#d4a72c" stroke-width="1.5"/>
     <text x="578" y="364" font-size="14.5" font-weight="600" fill="#9a6700">模型调用　model/</text>
-    <text x="578" y="388" font-size="12.5" fill="#1f2328">ModelProvider 接口</text>
-    <text x="578" y="410" font-size="12.5" fill="#1f2328">Chat Completions 适配器</text>
+    <text x="578" y="388" font-size="12.5" fill="#1f2328">ModelProvider 接口 · 异常体系</text>
+    <text x="578" y="410" font-size="12.5" fill="#1f2328">DeepSeek Chat Completions 流式适配器</text>
 
     <!-- 横切 -->
     <rect x="70" y="450" width="720" height="62" rx="8" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1.5"/>
     <text x="92" y="476" font-size="15" font-weight="600" fill="#57606a">横切基础设施</text>
     <text x="768" y="476" text-anchor="end" font-size="12" fill="#57606a">所有层都依赖它</text>
-    <text x="92" y="498" font-size="12.5" fill="#1f2328">会话日志 log.py（唯一事实来源）· 权限与审批 permission/ · 配置 · 事件流</text>
+    <text x="92" y="498" font-size="12.5" fill="#1f2328">事件日志 context/log.py（唯一事实来源）· 取消 cancel.py · 配置 config.py · 权限 permission/（M3）</text>
 
     <!-- 左侧：调用向下 -->
     <line x1="56" y1="104" x2="56" y2="510" stroke="#57606a" stroke-width="2" marker-end="url(#down)" data-role="indicator"/>

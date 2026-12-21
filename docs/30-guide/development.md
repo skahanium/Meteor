@@ -1,6 +1,6 @@
 # 开发指南
 
-> 状态：草稿
+> 状态：已定稿
 
 ## 环境准备
 
@@ -32,6 +32,12 @@ git clone <仓库地址> Meteor
 cd Meteor
 pdm install          # 建虚拟环境 + 装依赖（uv 负责实际安装，很快）
 pdm run pytest       # 跑测试
+
+# 跑起来（M1 起可用；需要先设置 API Key）
+export DEEPSEEK_API_KEY=sk-...
+pdm run meteor                              # 交互式 REPL（需要终端）
+pdm run meteor -p "看看目录里有什么"          # 单次任务，输出到终端
+pdm run meteor -p "看看目录里有什么" --json   # 单次任务，输出 JSONL 事件流
 ```
 
 `pdm install` 做了什么：
@@ -53,7 +59,12 @@ pdm run pytest       # 跑测试
 | `pdm add -d pytest` | 加一个开发依赖（`-d` = dev group） |
 | `pdm remove <包名>` | 删依赖 |
 | `pdm run pytest` | 在项目环境里跑测试 |
-| `pdm run python -m meteor` | 在项目环境里跑模块 |
+| `pdm run pytest -v tests/test_agent_loop.py` | 只跑一个测试文件 |
+| `pdm run meteor` | 启动终端 REPL（等价于 `pdm run python -m meteor`） |
+| `pdm run meteor -p "任务"` | 单次任务模式 |
+| `pdm run meteor -p "任务" --json` | 单次任务 + JSONL 事件流（脚本与 CI 用） |
+| `pdm run python docs/30-guide/check_svg.py` | 校验 `docs/20-design/*.svg`（改过架构图后必跑） |
+| `pdm run python -m meteor.testing.capture <抓包.jsonl>` | 把抓包渲染成 X 光片 |
 | `pdm list` | 看装了什么 |
 
 **不要直接用 `pip install`**——那会绕过锁文件，导致环境和声明不一致。
@@ -70,10 +81,16 @@ pdm run pytest       # 跑测试
 
 ### 类型检查
 
-编辑器（Zed 用 basedpyright）会对 Python 做类型检查。命令行也可以跑：
+编辑器（Zed 用 basedpyright）会对 Python 做类型检查。命令行跑完整的 basedpyright：
 
 ```bash
-pdm run python -m py_compile src/meteor/testing/fake_model.py   # 只查语法
+basedpyright        # 全项目类型检查；提交前要求 0 errors / 0 warnings
+```
+
+只查语法时用标准库即可：
+
+```bash
+pdm run python -m py_compile src/meteor/agent/loop.py
 ```
 
 `pyrightconfig.json` 关掉了若干条与 `Any` 相关的警告，原因是这个项目大量处理
@@ -86,9 +103,12 @@ pdm run python -m py_compile src/meteor/testing/fake_model.py   # 只查语法
 
 ```
 Meteor/
-  src/meteor/        源码
+  src/meteor/        源码（分层见 docs/20-design/overview.md 第六节）
+    types.py cancel.py config.py    词汇表 / 取消 / 配置
+    context/ model/ tools/ agent/ app/ testing/
   tests/             测试
   docs/              文档体系
+  notes/             短期文档（阶段计划、调研笔记；过时即删）
   pyproject.toml
   pdm.toml
 ```
@@ -96,13 +116,30 @@ Meteor/
 `src/` 布局的好处：测试时导入的是"安装后的包"，而不是碰巧在当前目录的源码，
 能提前发现打包/导入路径问题。
 
+### 架构守卫
+
+分层纪律不是靠自觉，而是靠测试守住的。改过任何模块的导入关系后跑：
+
+```bash
+pdm run pytest -v tests/test_architecture_guard.py
+```
+
+它会检查三件事：各层只向下依赖（`types` / `cancel` 不导入任何内部模块，
+`model` / `tools` / `context` 互不越权，`agent` 不依赖 `app`）、
+业务代码中只有 `model/` 允许导入 `httpx`（原则 5：所有外部通信走一个门）、
+前端渲染器不访问核心私有属性（ADR-0011）。
+
 ## 代码风格
 
 - 遵循 PEP 8，类型标注尽量写全（对学习者特别重要——类型就是文档）；
-- 用 `dataclass` 定义数据，行为放在函数或类的方法里；
+- 用 `dataclass` 定义数据，行为放在函数或类的方法里；共享数据结构一律 `frozen=True`；
 - 异步优先：所有可能阻塞的调用（模型、子进程、文件）都用 `async`；
 - 不用 pydantic 等校验库（见 [ADR-0003](../20-design/decisions/0003-python-and-dependencies.md)）；
-- 不引入 AI 框架。
+- 不引入 AI 框架；
+- **文档与代码不一致视为 bug**（原则 8）：改了模块职责、导入方向或接口签名，
+  同步更新 `docs/20-design/overview.md`、对应原理文档和架构图（并跑 `check_svg.py`）；
+- **对外文本一律转义**：任何拼进终端富文本的动态内容（工具输出、错误消息、路径）
+  都要经 `rich.markup.escape`，否则方括号会被当成标记解析。
 
 （格式化工具如 ruff 是否引入，待定。）
 
@@ -121,3 +158,11 @@ A：正常。pdm 的 uv 集成目前标注为实验性（原因见
 
 **Q：怎么临时加一个依赖试试，不写进 `pyproject.toml`？**
 A：`pdm run pip install <包名>`（仅用于试验；确定要用就 `pdm add`）。
+
+**Q：`pdm run meteor` 报"REPL 需要交互式终端"？**
+A：stdin 不是 TTY（被管道、CI 或重定向接管）。改用单次任务模式
+`pdm run meteor -p "任务"`，或加 `--json` 输出事件流。
+
+**Q：不想花真实 API 费用，怎么端到端跑一遍？**
+A：对着假模型跑（见 [测试指南](testing.md) 与 [调试指南](debugging.md)）——
+本机回环端点不需要 API Key，也自动绕过系统代理。

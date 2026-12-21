@@ -29,15 +29,17 @@
 
 | 模块 | 职责 | 什么时候实现 |
 |---|---|---|
-| `types.py` | 词汇表：消息、工具调用、工具结果、事件、智能体规格、边界 | M1 |
-| `log.py` | 只追加的事件日志；恢复、重放、分叉 | M2 |
-| `model/` | `ModelProvider` 接口 + 适配器；重试/降级包装 | M1（M5 加固） |
-| `tools/` | 工具定义 + 执行管道：校验 → 权限 → 执行 → 截断 → 记录 | M1 起 |
-| `context/` | 日志 → 模型消息的投影；系统提示分段；压缩边界 | M1 起（M4 压缩） |
+| `types.py` | 词汇表：内容块、消息、模型请求、事件、智能体规格、边界、预算 | M1 |
+| `cancel.py` | 树形协作取消令牌（沿智能体树与工具任务向下传播） | M1 |
+| `config.py` | 配置加载：CLI > 环境变量 > TOML > 默认值 | M1 |
+| `context/log.py` | 只追加的事件日志接缝（`EventLog`）；M1 内存实现，M2 落盘与恢复/分叉 | M1 起（M2 落盘） |
+| `context/assembler.py` | 日志 → 模型消息的确定性投影；系统提示分段；压缩边界 | M1 起（M4 压缩） |
+| `model/` | `ModelProvider` 接口 + Chat Completions（DeepSeek）适配器；重试/降级包装 | M1（M5 加固） |
+| `tools/` | 工具定义 + 执行管道：校验 → 权限 → 执行 → 截断 → 记录；内置最小原语 | M1 起 |
 | `permission/` | 规则集（allow / deny / ask）+ 审批接缝，失败即关闭 | M3 |
 | `sandbox/` | 边界定义 + 沙箱提供者（三阶段） | M3 起 |
-| `agent/` | 智能体句柄、智能体树、循环、委派、消息、预算 | M1 起（M7 完整） |
-| `app/` | 终端 REPL、JSON 模式 | M1 起 |
+| `agent/` | 智能体句柄、事件流、状态快照、核心循环；M7 补齐树、委派、消息、预算 | M1 起（M7 完整） |
+| `app/` | CLI 入口、JSON 模式、终端 REPL、共享取消辅助 `turn.py` | M1 起 |
 | `testing/` | 假模型服务器 + 抓包 + 重放 | M0 |
 
 ## 三、三个关键接口
@@ -106,20 +108,22 @@ class ContextAssembler(Protocol):
 
 ```
 1. 用户输入
-   └→ app/cli 收到，交给 SessionRunner
-2. SessionRunner
-   └→ 写一条 user_message 事件到日志
+   └→ app/cli 收到，调用 agent.add_user_message(text)
+2. AgentHandle
+   └→ record(user_message)：先写日志（分配 seq），再发事件
    └→ 调用 run_agent(agent)
 3. run_agent 循环
-   ├→ context.assemble(agent)      从日志投影出 ModelRequest
-   ├→ model.stream(request)        流式拿到模型回复
-   ├→ log.append(reply)            先记账
+   ├→ _check_budget(agent)              步数 / token 上限
+   ├→ agent.assembler.assemble(...)     从日志投影出 ModelRequest
+   ├→ _stream_reply(agent, request)     流式拿回复，实时广播 delta 事件
+   ├→ agent.record(assistant_message)   先记账，再处理
+   ├→ finish_reason == "length"？→ 整批工具拒执行（配对记账），回到开头
    ├→ 没有工具调用？→ 结束
-   ├→ tools.execute(calls)         管道：校验 → 权限 → 执行 → 截断
-   ├→ log.append(results)
+   ├→ _execute_tool_batch(...)          并行；管道：校验 → 权限 → 执行 → 截断
+   ├→ agent.record(tool_result) × N     按原 tool_calls 顺序落账
    └→ 回到循环开头
 4. 每一步都发出事件
-   └→ app/cli 订阅事件，渲染到终端
+   └→ app/（JSON 模式、REPL）订阅事件，渲染到终端或 stdout
 ```
 
 注意三点：
@@ -128,6 +132,13 @@ class ContextAssembler(Protocol):
 - **模型回复先记账再处理**。即使后面出错，日志里也有这一轮；
 - **上下文每次重新投影**，不缓存。日志变了，下一次请求自然跟着变。
 
+另外两条 M1 落地时确认过的纪律：
+
+- **前端崩了不能掀翻核心**：监听器抛异常会被 `EventStream` 捕获、记入 `listener_errors`，
+  并在原事件之后追加一条 `ErrorEvent`——主循环照常跑完，`tool_call_id` 不会悬空；
+- **序号只能由日志分配**：`EventLog.append()` 永远覆盖调用方传入的 `seq`，
+  这是 M2 重放、恢复与分叉依赖"每条事件唯一且单调"的前提。
+
 ## 五、多智能体怎么嵌进来
 
 ![多智能体树](multi-agent-tree.svg)
@@ -135,25 +146,37 @@ class ContextAssembler(Protocol):
 多智能体不是新的一层，而是**循环的参数化 + 一种工具**。
 
 ```python
-@dataclass
-class AgentSpec:          # 一个智能体的"身份 + 能力"
+@dataclass(frozen=True)
+class AgentSpec:          # 一个智能体的"身份 + 能力"（静态声明，在 types.py）
     name: str
-    system_sections: tuple[str, ...]   # 它自己的系统提示分段
-    tools: ToolScope                  # 它能用的工具集（可收窄）
-    boundary: Boundary                # 它的能力边界（只能比父节点更窄）
     model: str
-    budget: Budget                    # 轮数 / token / 成本
+    boundary: Boundary                # 它的能力边界（只能比父节点更窄）
+    system_sections: tuple[SystemSection, ...]
+    allowed_tools: tuple[str, ...] | None   # 可用工具名（None = 不收窄）
+    budget: Budget                    # 步数 / token 上限
     max_depth: int = 3
 
 @dataclass
-class AgentHandle:        # 运行中的智能体
+class AgentHandle:        # 运行中的智能体（运行期绑定，在 agent/handle.py）
     id: str
-    parent_id: str | None
     spec: AgentSpec
-    log: SessionLog                  # 它自己的事件日志（带 agent_id）
-    inbox: asyncio.Queue             # 转向消息 / 子节点返回
-    cancel: CancelToken
+    model: ModelProvider             # 模型提供者接口
+    tools: ToolRegistry              # 工具表（按 allowed_tools 收窄）
+    parent_id: str | None
+    log: EventLog                    # 事件日志（带 agent_id / parent_id）
+    assembler: ContextAssembler      # 日志 → ModelRequest 的投影器
+    events: EventStream              # 对外事件流（前端只订阅它）
+    cancel: CancelToken              # 取消令牌（向下级联）
+    status: AgentStatus              # 运行态：供快照读取
+    step: int
+    active_tool_calls: tuple[str, ...]
 ```
+
+`AgentSpec` 是纯静态数据，放在最底层的 `types.py`；`AgentHandle` 持有运行期协作对象
+（模型、工具表、日志、投影器、事件流、取消令牌），放在 `agent/` 层。
+这样 `types.py` 永远不需要反向依赖上层的协议接口。
+
+`inbox`（转向消息 / 子节点返回）在 M7 与多智能体一起加入。
 
 四个关键设计：
 
@@ -176,14 +199,33 @@ class AgentHandle:        # 运行中的智能体
 ```
 src/meteor/
   types.py          词汇表（所有模块共享的类型）
-  log.py            会话日志
+  cancel.py         树形协作取消令牌
+  config.py         配置加载
+  context/          事件日志接缝 + 上下文投影
+    log.py          EventLog 协议与内存实现
+    assembler.py    日志 → ModelRequest 的确定性投影
   model/            模型提供者接口与适配器
+    base.py         ModelProvider 协议与异常体系
+    chat_completions.py   DeepSeek 流式适配器
   tools/            工具定义与执行管道
-  context/          上下文装配
-  permission/       权限规则与审批
-  sandbox/          边界与沙箱提供者
-  agent/            智能体、树、循环、委派
-  app/              前端（cli 等）
+    base.py         Tool / ToolContext / ToolRegistry
+    validate.py     手写 JSON Schema 校验器
+    truncate.py     输出截断
+    pipeline.py     统一执行管道
+    read_file.py    内置原语：分页读文件
+    bash.py         内置原语：执行命令
+    shell.py        轻层跨平台 Shell 提供者
+  permission/       权限规则与审批（M3）
+  sandbox/          边界与沙箱提供者（M3 起）
+  agent/            智能体
+    handle.py       AgentHandle / RunResult
+    events.py       事件流与状态快照
+    loop.py         核心循环 run_agent
+  app/              前端
+    cli.py          命令行入口
+    turn.py         共享的 Ctrl-C 取消辅助
+    json_mode.py    JSON 模式消费者
+    repl.py         终端 REPL 消费者
   testing/          假模型、抓包、重放
 tests/              测试
 docs/               文档
