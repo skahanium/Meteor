@@ -7,7 +7,7 @@
 
     with FakeModel(script) as fake:
         base_url = fake.base_url          # 例如 http://127.0.0.1:54321/v1
-        ...  # 让被测代码对着 base_url 发请求
+        ...  # 让被测代码对着 base_url 发请求（本机回环请用 trust_env=False 绕过系统代理）
         captures = fake.captures          # 录下来的请求-回复对
 
 命令行（手工试验）::
@@ -15,15 +15,16 @@
     python -m meteor.testing.fake_model --script script.json --out captures.jsonl
 
 剧本的加载与校验在 `script.py`（纯函数，可脱离服务器测试）；
+抓包数据结构与前缀比对在 `capture.py`；
 这个文件只负责"起服务器、发响应、录抓包"。
 
 设计要点：
 
 * **剧本耗尽会报错**，而不是悄悄返回空回复——测试应该大声失败。
 * **端口用 0**，交给操作系统分配，避免测试之间抢端口。
-* **序号分配加锁**，并发请求时序号与到达顺序一致。
-* **token 数是估算**（字符数 ÷ 4），假模型数不准 token；
-  但 usage 的字段齐全，harness 的计费逻辑才有东西可处理。
+* **序号原子分配**，并发请求时在锁内递增计数器，不会拿到重复步骤。
+* **缓存拆分按前缀模拟**：相邻请求前缀未变时按命中前缀估算 ``cached_tokens``，
+  并允许剧本里的 ``usage`` 字段覆盖。
 """
 
 from __future__ import annotations
@@ -32,29 +33,35 @@ import argparse
 import json
 import threading
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from collections.abc import Sequence
 from typing import Any
 
+from meteor.testing.capture import Capture, compute_prefix_match, estimate_tokens
 from meteor.testing.script import FaultStep, ScriptExhausted, ScriptStep, load_script
 
-__all__ = ["FakeModel", "Capture", "ScriptStep", "FaultStep", "ScriptExhausted", "load_script"]
+__all__ = [
+    "FakeModel",
+    "Capture",
+    "ScriptStep",
+    "FaultStep",
+    "ScriptExhausted",
+    "estimate_tokens",
+    "load_script",
+]
+
+
+class _ThreadedHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
 
 # --------------------------------------------------------------------------- #
 # 回复的构造
 # --------------------------------------------------------------------------- #
-
-
-def estimate_tokens(value: Any) -> int:
-    """粗略估算 token 数：大约每 4 个字符一个 token。
-
-    这只是估算。真实模型的 token 数由它的分词器决定，harness 只能从
-    usage 字段里读真实值——这里只保证字段齐全、数值合理。
-    """
-    return max(1, len(json.dumps(value, ensure_ascii=False)) // 4)
 
 
 def build_message(step: ScriptStep) -> dict[str, Any]:
@@ -65,60 +72,67 @@ def build_message(step: ScriptStep) -> dict[str, Any]:
     return message
 
 
-def build_usage(request: dict[str, Any], step: ScriptStep) -> dict[str, Any]:
-    """构造 usage 字段。
+def build_usage(
+    request: dict[str, Any],
+    step: ScriptStep,
+    previous_request: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """构造带前缀缓存拆分的 usage 字段。
 
-    字段齐全很重要：不带缓存拆分的用量报告，会让成本结论的符号都反过来
-    （见 docs/90-roadmap.md 里 M0 的额外要求）。
+    相邻请求在 model、tools 与消息前缀逐字不变时，把未变的前缀计入
+    ``prompt_tokens_details.cached_tokens``，新增部分计入
+    ``cache_creation_input_tokens``；若剧本显式提供了 ``step.usage``，
+    则按字段覆盖。
     """
-    prompt_tokens = estimate_tokens(
-        {"messages": request.get("messages"), "tools": request.get("tools")}
-    )
+    messages = request.get("messages") or []
+    tools = request.get("tools")
+    prompt_tokens = estimate_tokens({"messages": messages, "tools": tools})
     completion_tokens = estimate_tokens(build_message(step))
-    return {
+
+    match = compute_prefix_match(request, previous_request)
+    if match.is_first or match.invalidated:
+        cached_tokens = 0
+    elif match.matched_messages == len(messages) and (messages or tools):
+        cached_tokens = prompt_tokens
+    else:
+        cached_payload: dict[str, Any] = {}
+        if tools:
+            cached_payload["tools"] = tools
+        if match.matched_messages > 0:
+            cached_payload["messages"] = messages[: match.matched_messages]
+        cached_tokens = min(prompt_tokens, estimate_tokens(cached_payload)) if cached_payload else 0
+
+    cache_creation = max(0, prompt_tokens - cached_tokens)
+    usage: dict[str, Any] = {
         "prompt_tokens": prompt_tokens,
         "completion_tokens": completion_tokens,
         "total_tokens": prompt_tokens + completion_tokens,
-        "prompt_tokens_details": {"cached_tokens": 0},
-        "cache_creation_input_tokens": 0,
+        "prompt_tokens_details": {"cached_tokens": cached_tokens},
+        "cache_creation_input_tokens": cache_creation,
     }
 
+    if step.usage:
+        for key, value in step.usage.items():
+            if key == "prompt_tokens_details" and isinstance(value, dict):
+                usage["prompt_tokens_details"] = {**usage["prompt_tokens_details"], **value}
+            else:
+                usage[key] = value
+        if "total_tokens" not in step.usage:
+            usage["total_tokens"] = int(usage["prompt_tokens"]) + int(usage["completion_tokens"])
 
-# --------------------------------------------------------------------------- #
-# 抓包
-# --------------------------------------------------------------------------- #
+    return usage
 
 
-@dataclass
-class Capture:
-    """一次"请求-回复"对。
-
-    ``request`` 是收到的原始请求体，一个字节都没改——X 光片的全部价值在于忠实。
-    """
-
-    index: int
-    ts: str
-    path: str
-    request: dict[str, Any]
-    reply: dict[str, Any]
-    usage: dict[str, Any]
-    stream: bool
-    latency_ms: int
-
-    def to_json(self) -> str:
-        return json.dumps(
-            {
-                "index": self.index,
-                "ts": self.ts,
-                "path": self.path,
-                "stream": self.stream,
-                "latency_ms": self.latency_ms,
-                "request": self.request,
-                "reply": self.reply,
-                "usage": self.usage,
-            },
-            ensure_ascii=False,
-        )
+def _fault_record(step: FaultStep) -> dict[str, Any]:
+    """构造写入抓包的故障记录（保留参数以便剧本无损往返）。"""
+    record: dict[str, Any] = {"fault": step.fault}
+    if step.fault == "http_error":
+        record["status"] = step.status
+        if step.body is not None:
+            record["body"] = step.body
+    elif step.fault == "timeout":
+        record["seconds"] = step.seconds
+    return record
 
 
 # --------------------------------------------------------------------------- #
@@ -140,6 +154,9 @@ class FakeModel:
     captures: list[Capture] = field(default_factory=list)
 
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+    _next_index: int = field(default=0, init=False, repr=False)
+    _last_request: dict[str, Any] | None = field(default=None, init=False, repr=False)
+    _stop_event: threading.Event = field(default_factory=threading.Event, init=False, repr=False)
     _server: ThreadingHTTPServer | None = field(default=None, repr=False)
     _thread: threading.Thread | None = field(default=None, repr=False)
 
@@ -154,12 +171,19 @@ class FakeModel:
 
     def start(self) -> None:
         """在后台线程里启动服务器。端口用 0，由操作系统分配。"""
+        self._stop_event.clear()
         handler = _make_handler(self)
-        self._server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
-        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        server = _ThreadedHTTPServer(("127.0.0.1", 0), handler)
+        self._server = server
+        self._thread = threading.Thread(
+            target=server.serve_forever,
+            kwargs={"poll_interval": 0.01},
+            daemon=True,
+        )
         self._thread.start()
 
     def stop(self) -> None:
+        self._stop_event.set()
         if self._server is not None:
             self._server.shutdown()
             self._server.server_close()
@@ -178,18 +202,36 @@ class FakeModel:
     # -- 剧本推进 ---------------------------------------------------------- #
 
     def next_step(self) -> tuple[int, ScriptStep | FaultStep]:
-        """取出下一步剧本。序号在锁里分配，保证与到达顺序一致。"""
+        """原子取出下一步剧本。序号在锁内递增，并发时绝不拿到重复步骤。"""
         with self._lock:
-            index = len(self.captures)
+            index = self._next_index
             if index >= len(self.script):
                 raise ScriptExhausted(
                     f"收到第 {index + 1} 个请求，但剧本只有 {len(self.script)} 步"
                 )
+            self._next_index += 1
             return index, self.script[index]
 
+    def claim_step(
+        self, request: dict[str, Any]
+    ) -> tuple[int, ScriptStep | FaultStep, dict[str, Any] | None]:
+        """原子分配序号并取得上一条请求（用于计算前缀缓存命中）。"""
+        with self._lock:
+            index = self._next_index
+            if index >= len(self.script):
+                raise ScriptExhausted(
+                    f"收到第 {index + 1} 个请求，但剧本只有 {len(self.script)} 步"
+                )
+            self._next_index += 1
+            previous = self._last_request
+            self._last_request = request
+            return index, self.script[index], previous
+
     def record(self, capture: Capture) -> None:
+        """记录抓包，并保持按分配序号严格升序。"""
         with self._lock:
             self.captures.append(capture)
+            self.captures.sort(key=lambda item: item.index)
 
     # -- 落盘 -------------------------------------------------------------- #
 
@@ -238,7 +280,7 @@ def _make_handler(fake: FakeModel) -> type[BaseHTTPRequestHandler]:
             request = json.loads(self.rfile.read(length) or b"{}")
 
             try:
-                index, step = fake.next_step()
+                index, step, previous_request = fake.claim_step(request)
             except ScriptExhausted as exc:
                 self._send_json(500, {"error": {"message": str(exc), "type": "script_exhausted"}})
                 return
@@ -251,7 +293,7 @@ def _make_handler(fake: FakeModel) -> type[BaseHTTPRequestHandler]:
                         ts=datetime.now(timezone.utc).isoformat(timespec="seconds"),
                         path=self.path,
                         request=request,
-                        reply={"fault": step.fault},
+                        reply=_fault_record(step),
                         usage={},
                         stream=bool(request.get("stream")),
                         latency_ms=int((time.perf_counter() - started) * 1000),
@@ -261,7 +303,7 @@ def _make_handler(fake: FakeModel) -> type[BaseHTTPRequestHandler]:
                 return
 
             message = build_message(step)
-            usage = build_usage(request, step)
+            usage = build_usage(request, step, previous_request)
             reply = {
                 "id": f"chatcmpl-fake-{index + 1}",
                 "object": "chat.completion",
@@ -287,10 +329,13 @@ def _make_handler(fake: FakeModel) -> type[BaseHTTPRequestHandler]:
                 )
             )
 
-            if request.get("stream"):
-                self._send_stream(reply)
-            else:
-                self._send_json(200, reply)
+            try:
+                if request.get("stream"):
+                    self._send_stream(reply)
+                else:
+                    self._send_json(200, reply)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
 
         # -- 两种响应方式 ---------------------------------------------------- #
 
@@ -303,40 +348,52 @@ def _make_handler(fake: FakeModel) -> type[BaseHTTPRequestHandler]:
             self.wfile.write(data)
 
         def _send_fault(self, step: FaultStep, request: dict[str, Any]) -> None:
-            """按故障类型返回。"""
-            if step.fault == "timeout":
-                # 挂住不回：调用方必须在超时后自己放弃。
-                time.sleep(step.seconds)
-                self._send_json(504, {"error": {"message": "timeout", "type": "timeout"}})
-            elif step.fault == "http_error":
-                body = step.body or {"error": {"message": f"HTTP {step.status}", "type": "fake_error"}}
-                self._send_json(step.status, body)
-            elif step.fault == "empty_reply":
-                # 完成正常，但内容为空、也没有工具调用。
-                reply = _envelope(request, {"role": "assistant", "content": ""}, "stop", {})
-                self._send_json(200, reply)
-            elif step.fault == "truncated":
-                # finish_reason=length，工具参数是残缺 JSON——harness 必须整批不执行。
-                message = {
-                    "role": "assistant",
-                    "content": "",
-                    "tool_calls": [
-                        {
-                            "id": "call_truncated",
-                            "type": "function",
-                            "function": {"name": "bash", "arguments": '{"command": "ls -1 && wc'},
-                        }
-                    ],
-                }
-                reply = _envelope(request, message, "length", {})
-                self._send_json(200, reply)
-            elif step.fault == "malformed_stream":
-                # SSE 流里混入非 JSON 的垃圾行，测 harness 的流式解析容错。
-                self._send_response_head_stream()
-                self._write_event("这不是 JSON")
-                self._write_done()
-            else:  # parse_script 已经拦住了未知的故障名，这里只是兜底
-                self._send_json(500, {"error": {"message": f"unknown fault {step.fault}"}})
+            """按故障类型返回（empty_reply / truncated 遵循请求的 stream 标志）。"""
+            try:
+                if step.fault == "timeout":
+                    # 挂住不回：调用方必须在超时后自己放弃；服务器停止时立即唤醒。
+                    if fake._stop_event.wait(step.seconds):
+                        return
+                    self._send_json(504, {"error": {"message": "timeout", "type": "timeout"}})
+                elif step.fault == "http_error":
+                    body = step.body or {
+                        "error": {"message": f"HTTP {step.status}", "type": "fake_error"}
+                    }
+                    self._send_json(step.status, body)
+                elif step.fault == "empty_reply":
+                    # 完成正常，但内容为空、也没有工具调用。
+                    reply = _envelope(request, {"role": "assistant", "content": ""}, "stop", {})
+                    if request.get("stream"):
+                        self._send_stream(reply)
+                    else:
+                        self._send_json(200, reply)
+                elif step.fault == "truncated":
+                    # finish_reason=length，工具参数是残缺 JSON——harness 必须整批不执行。
+                    message = {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": "call_truncated",
+                                "type": "function",
+                                "function": {"name": "bash", "arguments": '{"command": "ls -1 && wc'},
+                            }
+                        ],
+                    }
+                    reply = _envelope(request, message, "length", {})
+                    if request.get("stream"):
+                        self._send_stream(reply)
+                    else:
+                        self._send_json(200, reply)
+                elif step.fault == "malformed_stream":
+                    # SSE 流里混入非 JSON 的垃圾行，测 harness 的流式解析容错。
+                    self._send_response_head_stream()
+                    self._write_event("这不是 JSON")
+                    self._write_done()
+                else:  # parse_script 已经拦住了未知的故障名，这里只是兜底
+                    self._send_json(500, {"error": {"message": f"unknown fault {step.fault}"}})
+            except (BrokenPipeError, ConnectionResetError):
+                pass
 
         def _send_stream(self, reply: dict[str, Any]) -> None:
             """按 SSE 逐块发送。

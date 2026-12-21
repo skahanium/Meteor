@@ -16,9 +16,10 @@ from meteor.testing.fake_model import FakeModel
 from meteor.testing.script import ScriptStep, parse_replies, parse_script
 
 
-def post(fake: FakeModel, **extra: object) -> httpx.Response:
+def post(fake: FakeModel, timeout: float = 5, **extra: object) -> httpx.Response:
     body: dict[str, object] = {"model": "fake", "messages": [], **extra}
-    return httpx.post(f"{fake.base_url}/chat/completions", json=body, timeout=5)
+    with httpx.Client(trust_env=False, timeout=timeout) as client:
+        return client.post(f"{fake.base_url}/chat/completions", json=body)
 
 
 def iter_chunks(response: httpx.Response) -> Iterator[dict[str, Any]]:
@@ -191,10 +192,10 @@ class TestFaults:
         assert response.status_code == 504
 
     def test_timeout_caller_gives_up(self) -> None:
-        """挂得比调用方超时久时，调用方应当抛出超时。"""
-        with FakeModel(parse_script([{"type": "fault", "fault": "timeout", "seconds": 5}])) as fake:
+        """挂得比调用方超时久时，调用方应当抛出超时，且服务器退出时立刻唤醒不卡顿。"""
+        with FakeModel(parse_script([{"type": "fault", "fault": "timeout", "seconds": 2.0}])) as fake:
             try:
-                post(fake)
+                post(fake, timeout=0.1)
             except httpx.TimeoutException:
                 return
         raise AssertionError("调用方应当超时")
@@ -254,3 +255,34 @@ class TestFaults:
         with FakeModel(script) as fake:
             assert post(fake).status_code == 500
             assert post(fake).json()["choices"][0]["message"]["content"] == "恢复"
+
+
+    def test_empty_reply_stream(self) -> None:
+        """stream=True 时，empty_reply 必须按 SSE 流式返回空内容与 stop。"""
+        with FakeModel(parse_script([{"type": "fault", "fault": "empty_reply"}])) as fake:
+            response = post(fake, stream=True)
+        assert response.headers["content-type"] == "text/event-stream"
+        chunks = list(iter_chunks(response))
+        with_choices = [c for c in chunks if c["choices"]]
+        text = "".join(c["choices"][0]["delta"].get("content", "") for c in with_choices)
+        assert text == ""
+        assert with_choices[-1]["choices"][0]["finish_reason"] == "stop"
+
+    def test_truncated_stream(self) -> None:
+        """stream=True 时，truncated 必须按 SSE 流式返回残缺 JSON 与 finish_reason=length。"""
+        with FakeModel(parse_script([{"type": "fault", "fault": "truncated"}])) as fake:
+            response = post(fake, stream=True)
+        assert response.headers["content-type"] == "text/event-stream"
+        chunks = list(iter_chunks(response))
+        with_choices = [c for c in chunks if c["choices"]]
+        args = "".join(
+            call.get("function", {}).get("arguments", "")
+            for c in with_choices
+            for call in c["choices"][0]["delta"].get("tool_calls") or []
+        )
+        assert with_choices[-1]["choices"][0]["finish_reason"] == "length"
+        try:
+            json.loads(args)
+        except json.JSONDecodeError:
+            return
+        raise AssertionError(f"流式参数应当是残缺 JSON，实际：{args!r}")

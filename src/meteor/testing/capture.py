@@ -6,10 +6,10 @@
 
 1. **每个请求的概览**——顶层字段、消息和工具各有多少；
 2. **逐条消息**——角色、长度、前若干字符；
-3. **前缀对比**——请求 N 的每一项在请求 N-1 里出现过吗？
-   标"旧"（前缀，没变，命中缓存）或"新"（本轮追加）。
+3. **前缀对比**——请求 N 的 tools / model 与每一条消息，在请求 N-1 里是否逐字不变？
+   标"旧"（前缀，没变，命中缓存）或"新"（本轮追加 / 前缀已失效）。
    这是"只追加，不改写"原则的验证器；
-4. **token 账本**——每次请求的 token 构成，以及各部分占比。
+4. **token 账本**——每次请求的估算构成、真实 prompt_tokens 与缓存命中率。
 
 命令行::
 
@@ -36,7 +36,10 @@ CHARS_PER_TOKEN = 4
 
 @dataclass
 class Capture:
-    """一次"请求-回复"对。与 fake_model 写进 JSONL 的结构一致。"""
+    """一次"请求-回复"对。与 fake_model 写进 JSONL 的结构一致。
+
+    ``request`` 是收到的原始请求体，一个字节都没改——X 光片的全部价值在于忠实。
+    """
 
     index: int
     ts: str
@@ -46,6 +49,40 @@ class Capture:
     usage: dict[str, Any]
     stream: bool
     latency_ms: int
+
+    def to_json(self) -> str:
+        return json.dumps(
+            {
+                "index": self.index,
+                "ts": self.ts,
+                "path": self.path,
+                "stream": self.stream,
+                "latency_ms": self.latency_ms,
+                "request": self.request,
+                "reply": self.reply,
+                "usage": self.usage,
+            },
+            ensure_ascii=False,
+        )
+
+
+@dataclass(frozen=True)
+class PrefixMatch:
+    """相邻两次请求的前缀比对结果。
+
+    在真实模型 API 中，``model`` 与 ``tools`` 位于 ``messages`` 之前构成缓存前缀；
+    一旦它们变化，即使消息列表前半段没变，整条前缀缓存也会失效。
+    """
+
+    is_first: bool
+    tools_changed: bool
+    model_changed: bool
+    matched_messages: int
+    message_statuses: tuple[str, ...]
+
+    @property
+    def invalidated(self) -> bool:
+        return self.tools_changed or self.model_changed
 
 
 # --------------------------------------------------------------------------- #
@@ -99,22 +136,26 @@ def _canonical(value: Any) -> str:
 
 
 def prefix_status(
-    current: list[dict[str, Any]], previous: list[dict[str, Any]] | None
+    current: list[dict[str, Any]],
+    previous: list[dict[str, Any]] | None,
+    *,
+    invalidated: bool = False,
 ) -> list[str]:
     """判断 current 的每一项相对 previous 是"旧"还是"新"。
 
-    规则：**一旦某一项变了，它之后的所有项都算"新"**——因为前缀缓存只对
-    逐字不变的前缀有效，改写中段会让后面全部失效。这正是"只追加，不改写"
-    要防的事。
+    规则：**一旦某一项变了（或前置的 tools / model 变了），它之后的所有项都算"新"**——
+    因为前缀缓存只对逐字不变的前缀有效，改写中段会让后面全部失效。
+    这正是"只追加，不改写"要防的事。
 
     Args:
         current: 当前请求的消息列表。
         previous: 上一次请求的消息列表；第一次请求时为 None。
+        invalidated: 前置段（如 tools 或 model）是否已变更导致整段前缀失效。
 
     Returns:
         与 current 等长的列表，每项是 "旧" 或 "新"。
     """
-    if previous is None:
+    if previous is None or invalidated:
         return ["新"] * len(current)
 
     status: list[str] = []
@@ -130,6 +171,38 @@ def prefix_status(
     return status
 
 
+def compute_prefix_match(
+    current: dict[str, Any], previous: dict[str, Any] | None
+) -> PrefixMatch:
+    """比对相邻两次完整请求（model + tools + messages）的前缀一致性。"""
+    current_messages = current.get("messages") or []
+    if previous is None:
+        return PrefixMatch(
+            is_first=True,
+            tools_changed=False,
+            model_changed=False,
+            matched_messages=0,
+            message_statuses=tuple(["新"] * len(current_messages)),
+        )
+
+    tools_changed = _canonical(current.get("tools") or []) != _canonical(previous.get("tools") or [])
+    model_changed = current.get("model") != previous.get("model")
+    invalidated = tools_changed or model_changed
+    statuses = prefix_status(
+        current_messages,
+        previous.get("messages") or [],
+        invalidated=invalidated,
+    )
+    matched = sum(1 for s in statuses if s == "旧")
+    return PrefixMatch(
+        is_first=False,
+        tools_changed=tools_changed,
+        model_changed=model_changed,
+        matched_messages=matched,
+        message_statuses=tuple(statuses),
+    )
+
+
 # --------------------------------------------------------------------------- #
 # token 账本
 # --------------------------------------------------------------------------- #
@@ -143,22 +216,52 @@ def estimate_tokens(value: Any) -> int:
     return max(1, len(json.dumps(value, ensure_ascii=False)) // CHARS_PER_TOKEN)
 
 
-def token_ledger(capture: Capture) -> dict[str, int]:
-    """一次请求的 token 构成。
+def _extract_cached_tokens(usage: dict[str, Any]) -> int:
+    """兼容 OpenAI（prompt_tokens_details.cached_tokens）与 DeepSeek（prompt_cache_hit_tokens）。"""
+    details = usage.get("prompt_tokens_details")
+    if isinstance(details, dict) and details.get("cached_tokens") is not None:
+        return int(details["cached_tokens"] or 0)
+    if usage.get("prompt_cache_hit_tokens") is not None:
+        return int(usage["prompt_cache_hit_tokens"] or 0)
+    return 0
+
+
+def _extract_cache_creation_tokens(usage: dict[str, Any]) -> int:
+    """兼容 Anthropic/通用（cache_creation_input_tokens）与 DeepSeek（prompt_cache_miss_tokens）。"""
+    if usage.get("cache_creation_input_tokens") is not None:
+        return int(usage["cache_creation_input_tokens"] or 0)
+    if usage.get("prompt_cache_miss_tokens") is not None:
+        return int(usage["prompt_cache_miss_tokens"] or 0)
+    return 0
+
+
+def token_ledger(capture: Capture) -> dict[str, Any]:
+    """一次请求的 token 构成与缓存拆分。
 
     Returns:
         ``messages`` / ``tools``：估算值；
         ``total``：两者之和；
-        ``reported_prompt``：抓包里记录的真实 prompt token 数（0 表示没有）。
+        ``reported_prompt``：抓包里记录的真实 prompt token 数（0 表示没有）；
+        ``cached_tokens`` / ``cache_creation_tokens`` / ``uncached_tokens``：缓存拆分；
+        ``cache_hit_rate``：缓存命中率（0.0–1.0）。
     """
     request = capture.request
     messages = estimate_tokens(request.get("messages", []))
     tools = estimate_tokens(request.get("tools", [])) if request.get("tools") else 0
+    reported = int(capture.usage.get("prompt_tokens", 0) or 0)
+    cached = _extract_cached_tokens(capture.usage)
+    cache_creation = _extract_cache_creation_tokens(capture.usage)
+    uncached = max(0, reported - cached) if reported else 0
+    hit_rate = (cached / reported) if reported > 0 else 0.0
     return {
         "messages": messages,
         "tools": tools,
         "total": messages + tools,
-        "reported_prompt": int(capture.usage.get("prompt_tokens", 0) or 0),
+        "reported_prompt": reported,
+        "cached_tokens": cached,
+        "cache_creation_tokens": cache_creation,
+        "uncached_tokens": uncached,
+        "cache_hit_rate": hit_rate,
     }
 
 
@@ -205,6 +308,7 @@ def _render_request(capture: Capture, previous: dict[str, Any] | None) -> list[s
     request = capture.request
     messages = request.get("messages", [])
     tools = request.get("tools", []) or []
+    match = compute_prefix_match(request, previous)
     lines: list[str] = []
 
     rule = "=" * 78
@@ -216,20 +320,31 @@ def _render_request(capture: Capture, previous: dict[str, Any] | None) -> list[s
     # 顶层字段（不打印 messages / tools，它们单独渲染）
     other = {k: v for k, v in request.items() if k not in ("messages", "tools")}
     if other:
-        lines.append("顶层字段：" + "，".join(f"{k}={_short(v)}" for k, v in other.items()))
+        model_note = "　** model 变更（前缀缓存失效） **" if match.model_changed else ""
+        lines.append(
+            "顶层字段："
+            + "，".join(f"{k}={_short(v)}" for k, v in other.items())
+            + model_note
+        )
 
     fault = capture.reply.get("fault")
     if fault:
         lines.append(f"** 这一请求的回复是故障：{fault} **")
 
-    lines.append(f"[tools] {len(tools)} 个：{[t.get('function', {}).get('name', '?') for t in tools]}")
+    tool_names = [t.get("function", {}).get("name", "?") for t in tools]
+    if match.tools_changed:
+        tools_tag = "　** 变更（前缀缓存失效） **"
+    elif not match.is_first and tools:
+        tools_tag = "　旧（前缀）"
+    else:
+        tools_tag = ""
+    lines.append(f"[tools] {len(tools)} 个：{tool_names}{tools_tag}")
     lines.append(f"[messages] {len(messages)} 条：")
 
-    previous_messages = previous.get("messages") if previous else None
-    statuses = prefix_status(messages, previous_messages)
-    for position, (message, status) in enumerate(zip(messages, statuses), 1):
+    new_marker = "新（前缀已失效）" if match.invalidated else "新（本轮追加）"
+    for position, (message, status) in enumerate(zip(messages, match.message_statuses), 1):
         text = message_text(message)
-        marker = "旧（前缀）" if status == "旧" else "新（本轮追加）"
+        marker = "旧（前缀）" if status == "旧" else new_marker
         label = _pad(item_label(message), 10)
         lines.append(
             f"  {position:>3}. {label} {len(text):>6} 字符  {marker:<14} {_preview(text)}"
@@ -237,10 +352,12 @@ def _render_request(capture: Capture, previous: dict[str, Any] | None) -> list[s
 
     ledger = token_ledger(capture)
     reported = ledger["reported_prompt"]
-    lines.append(
-        f"[token] 估算 {ledger['total']}（消息 {ledger['messages']} + 工具 {ledger['tools']}）"
-        + (f"；抓包记录的真实 prompt_tokens = {reported}" if reported else "")
-    )
+    token_line = f"[token] 估算 {ledger['total']}（消息 {ledger['messages']} + 工具 {ledger['tools']}）"
+    if reported:
+        cached = ledger["cached_tokens"]
+        rate = ledger["cache_hit_rate"] * 100
+        token_line += f"；真实 prompt_tokens = {reported}，缓存命中 {cached}（{rate:.1f}%）"
+    lines.append(token_line)
     return lines
 
 
@@ -267,14 +384,23 @@ def render(captures: list[Capture]) -> str:
         previous = capture.request
         lines.append("")
 
-    # 汇总：token 的增长
+    # 汇总：token 的增长与缓存命中
     lines.append("=" * 78)
-    lines.append("token 增长")
+    lines.append("token 增长与缓存命中")
     lines.append("=" * 78)
     for capture in captures:
         ledger = token_ledger(capture)
-        reported = ledger["reported_prompt"] or ledger["total"]
-        lines.append(f"  请求 #{capture.index}: {len(capture.request.get('messages', []))} 条消息, {reported} tokens")
+        reported = ledger["reported_prompt"]
+        count = reported or ledger["total"]
+        cache_note = (
+            f"（缓存命中 {ledger['cached_tokens']}，{ledger['cache_hit_rate'] * 100:.1f}%）"
+            if reported
+            else ""
+        )
+        lines.append(
+            f"  请求 #{capture.index}: {len(capture.request.get('messages', []))} 条消息, "
+            + f"{count} tokens{cache_note}"
+        )
     return "\n".join(lines)
 
 

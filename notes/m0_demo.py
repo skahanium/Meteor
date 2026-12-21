@@ -1,6 +1,6 @@
 """M0 临时演示脚本：模拟三轮对话，产生一份增长的抓包，用来验证 X 光片。
 
-> 生命周期：M0 阶段结束时删除。它**不是 harness**，只为验证 X 光工具而存在。
+> 生命周期：M1 跑通最小循环并用真实 meteor 抓包替换原理 02 数据后删除。它**不是 harness**，只为验证 X 光工具而存在。
 
 它模拟的循环是：发请求 → 模型要调工具 → 执行工具 → 把结果贴回对话 → 再发。
 真实 harness（M1）要做的事比这多得多：权限、截断、重试、压缩、中断……
@@ -79,12 +79,11 @@ def main() -> None:
         {"role": "user", "content": "看看目录里有什么，再读一下 notes.md。"},
     ]
 
-    with FakeModel(parse_replies(SCRIPT)) as fake:
+    with FakeModel(parse_replies(SCRIPT)) as fake, httpx.Client(trust_env=False, timeout=10) as client:
         for turn in range(len(SCRIPT)):
-            response = httpx.post(
+            response = client.post(
                 f"{fake.base_url}/chat/completions",
                 json={"model": "fake", "messages": messages, "tools": TOOLS},
-                timeout=10,
             )
             message = response.json()["choices"][0]["message"]
             messages.append(message)          # 模型的回复进对话

@@ -177,3 +177,13 @@ class TestParseReplies:
         """parse_replies 只接受正常回复，遇到故障要报错而不是悄悄丢掉。"""
         with pytest.raises(ValueError, match="只接受正常回复"):
             parse_replies([{"text": "a"}, {"type": "fault", "fault": "timeout"}])
+
+
+class TestUsageOverrideParsing:
+    def test_parses_usage_override(self) -> None:
+        step = parse_replies([{"text": "ok", "usage": {"prompt_tokens": 123}}])[0]
+        assert step.usage == {"prompt_tokens": 123}
+
+    def test_rejects_non_object_usage(self) -> None:
+        with pytest.raises(ValueError, match="usage"):
+            parse_script([{"text": "ok", "usage": 123}])

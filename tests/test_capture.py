@@ -12,6 +12,7 @@ from typing import Any
 
 from meteor.testing.capture import (
     Capture,
+    compute_prefix_match,
     message_text,
     estimate_tokens,
     item_label,
@@ -242,3 +243,43 @@ class TestEstimateTokens:
 
     def test_never_zero(self) -> None:
         assert estimate_tokens("") >= 1
+
+
+class TestToolsAndModelInvalidation:
+    def test_tools_change_invalidates_all_messages(self) -> None:
+        """tools 变更会让整个前缀缓存失效，即使 messages 前半段一字未改。"""
+        t1 = [{"type": "function", "function": {"name": "bash", "description": "v1"}}]
+        t2 = [{"type": "function", "function": {"name": "bash", "description": "v2"}}]
+        c1 = make_capture(1, [SYSTEM, USER], tools=t1)
+        c2 = make_capture(2, [SYSTEM, USER, {"role": "assistant", "content": "a"}], tools=t2)
+        match = compute_prefix_match(c2.request, c1.request)
+        assert match.tools_changed is True
+        assert match.invalidated is True
+        assert match.message_statuses == ("新", "新", "新")
+        rendered = render([c1, c2])
+        assert "前缀缓存失效" in rendered
+        assert "前缀已失效" in rendered
+
+    def test_model_change_invalidates_all_messages(self) -> None:
+        c1 = make_capture(1, [SYSTEM, USER])
+        c2 = make_capture(2, [SYSTEM, USER])
+        c2.request["model"] = "other-model"
+        match = compute_prefix_match(c2.request, c1.request)
+        assert match.model_changed is True
+        assert match.message_statuses == ("新", "新")
+        assert "model 变更" in render([c1, c2])
+
+    def test_ledger_supports_cache_split_and_deepseek_fields(self) -> None:
+        c = make_capture(1, [SYSTEM, USER])
+        c.usage = {
+            "prompt_tokens": 200,
+            "prompt_cache_hit_tokens": 150,
+            "prompt_cache_miss_tokens": 50,
+        }
+        ledger = token_ledger(c)
+        assert ledger["cached_tokens"] == 150
+        assert ledger["cache_creation_tokens"] == 50
+        assert ledger["uncached_tokens"] == 50
+        assert ledger["cache_hit_rate"] == 0.75
+        rendered = render([c])
+        assert "缓存命中 150（75.0%）" in rendered

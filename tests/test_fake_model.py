@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import concurrent.futures
 import json
+import threading
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
@@ -19,12 +21,13 @@ from meteor.testing.script import parse_replies
 
 def post(
     fake: FakeModel,
-    messages: list[dict[str, str]],
+    messages: list[dict[str, Any]],
     **extra: object,
 ) -> httpx.Response:
-    """向假模型发一次请求。"""
+    """向假模型发一次请求（显式绕过系统代理，确保本机回环直连）。"""
     body: dict[str, object] = {"model": "fake", "messages": messages, **extra}
-    return httpx.post(f"{fake.base_url}/chat/completions", json=body, timeout=5)
+    with httpx.Client(trust_env=False, timeout=5) as client:
+        return client.post(f"{fake.base_url}/chat/completions", json=body)
 
 
 class TestReply:
@@ -168,5 +171,117 @@ class TestLifecycle:
         fake = FakeModel(parse_replies([{"text": "x"}]))
         with fake:
             url = fake.base_url
-        with pytest.raises(httpx.ConnectError):
-            httpx.post(f"{url}/chat/completions", json={"messages": []}, timeout=2)
+        with httpx.Client(trust_env=False, timeout=2) as client:
+            with pytest.raises(httpx.ConnectError):
+                client.post(f"{url}/chat/completions", json={"messages": []})
+
+    def test_loopback_bypasses_env_proxy(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """即使系统/环境配置了不可用代理，本机回环测试客户端也能直连假模型。"""
+        monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")
+        monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:1")
+        with FakeModel(parse_replies([{"text": "直连成功"}])) as fake:
+            response = post(fake, [])
+            url = fake.base_url
+        assert response.status_code == 200
+        assert response.json()["choices"][0]["message"]["content"] == "直连成功"
+        with httpx.Client(trust_env=False, timeout=2) as client:
+            with pytest.raises(httpx.ConnectError):
+                client.post(f"{url}/chat/completions", json={"messages": []})
+
+
+class TestPrefixCacheSimulation:
+    def test_first_request_has_zero_cached_tokens(self) -> None:
+        with FakeModel(parse_replies([{"text": "ok"}])) as fake:
+            usage = post(fake, [{"role": "user", "content": "你好"}]).json()["usage"]
+        assert usage["prompt_tokens_details"]["cached_tokens"] == 0
+        assert usage["cache_creation_input_tokens"] == usage["prompt_tokens"]
+
+    def test_appended_history_hits_prefix_cache(self) -> None:
+        script = parse_replies([{"text": "一"}, {"text": "二"}])
+        tools = [{"type": "function", "function": {"name": "bash", "description": "run command"}}]
+        m1 = [{"role": "system", "content": "sys"}, {"role": "user", "content": "hi"}]
+        m2 = [*m1, {"role": "assistant", "content": "一"}, {"role": "user", "content": "继续"}]
+        with FakeModel(script) as fake:
+            u1 = post(fake, m1, tools=tools).json()["usage"]
+            u2 = post(fake, m2, tools=tools).json()["usage"]
+        assert u1["prompt_tokens_details"]["cached_tokens"] == 0
+        assert 0 < u2["prompt_tokens_details"]["cached_tokens"] < u2["prompt_tokens"]
+        assert u2["cache_creation_input_tokens"] == u2["prompt_tokens"] - u2["prompt_tokens_details"]["cached_tokens"]
+
+    def test_changed_tools_invalidates_cache(self) -> None:
+        script = parse_replies([{"text": "一"}, {"text": "二"}])
+        m1 = [{"role": "system", "content": "sys"}, {"role": "user", "content": "hi"}]
+        t1 = [{"type": "function", "function": {"name": "bash", "description": "v1"}}]
+        t2 = [{"type": "function", "function": {"name": "bash", "description": "v2"}}]
+        with FakeModel(script) as fake:
+            post(fake, m1, tools=t1)
+            u2 = post(fake, m1, tools=t2).json()["usage"]
+        assert u2["prompt_tokens_details"]["cached_tokens"] == 0
+
+    def test_rewritten_middle_reduces_cache_hit(self) -> None:
+        script = parse_replies([{"text": "一"}, {"text": "二"}])
+        m1 = [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "很长的一段原始消息" * 10},
+            {"role": "assistant", "content": "回复" * 10},
+        ]
+        m2 = [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "改写后的消息" * 10},
+            {"role": "assistant", "content": "回复" * 10},
+        ]
+        with FakeModel(script) as fake:
+            post(fake, m1)
+            u2 = post(fake, m2).json()["usage"]
+        # 只有 system 命中，后面的全部失效
+        assert u2["prompt_tokens_details"]["cached_tokens"] < u2["prompt_tokens"] // 2
+
+    def test_script_usage_override_wins(self) -> None:
+        script = parse_replies(
+            [
+                {
+                    "text": "ok",
+                    "usage": {
+                        "prompt_tokens": 500,
+                        "completion_tokens": 25,
+                        "prompt_tokens_details": {"cached_tokens": 400},
+                        "cache_creation_input_tokens": 100,
+                    },
+                }
+            ]
+        )
+        with FakeModel(script) as fake:
+            usage = post(fake, [{"role": "user", "content": "hi"}]).json()["usage"]
+        assert usage["prompt_tokens"] == 500
+        assert usage["completion_tokens"] == 25
+        assert usage["total_tokens"] == 525
+        assert usage["prompt_tokens_details"]["cached_tokens"] == 400
+        assert usage["cache_creation_input_tokens"] == 100
+
+
+class TestConcurrencyStrict:
+    def test_barrier_concurrent_requests_never_duplicate_steps(self) -> None:
+        """用 Barrier 强制同时到达：绝不能有两个线程拿到同一条剧本步。"""
+        count = 12
+        script = parse_replies([{"text": f"step-{i}"} for i in range(count)])
+        barrier = threading.Barrier(count)
+
+        def worker(fake: FakeModel) -> str:
+            barrier.wait(timeout=5)
+            resp = post(fake, [{"role": "user", "content": "go"}])
+            assert resp.status_code == 200
+            return str(resp.json()["choices"][0]["message"]["content"])
+
+        with FakeModel(script) as fake:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=count) as pool:
+                results = list(pool.map(lambda _: worker(fake), range(count)))
+            captures = list(fake.captures)
+
+        assert sorted(results) == sorted(f"step-{i}" for i in range(count))
+        assert [c.index for c in captures] == list(range(1, count + 1))
+
+    def test_capture_class_is_single_definition(self) -> None:
+        from meteor.testing.capture import Capture as CaptureFromCapture
+        from meteor.testing.fake_model import Capture as CaptureFromFake
+
+        assert CaptureFromCapture is CaptureFromFake

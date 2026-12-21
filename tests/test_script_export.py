@@ -134,11 +134,11 @@ class TestRoundtripCheck:
         script = parse_replies([{"text": "a"}, {"text": "b"}])
         with FakeModel(script) as fake:
             for _ in range(2):
-                httpx.post(
-                    f"{fake.base_url}/chat/completions",
-                    json={"model": "m", "messages": []},
-                    timeout=5,
-                )
+                with httpx.Client(trust_env=False, timeout=5) as client:
+                    client.post(
+                        f"{fake.base_url}/chat/completions",
+                        json={"model": "m", "messages": []},
+                    )
             problems = roundtrip_check(fake.captures)
         assert problems == []
 
@@ -146,11 +146,11 @@ class TestRoundtripCheck:
         """抓包导出再解析，文本必须原样回来。"""
         script = parse_replies([{"text": "原文"}])
         with FakeModel(script) as fake:
-            httpx.post(
-                f"{fake.base_url}/chat/completions",
-                json={"model": "m", "messages": []},
-                timeout=5,
-            )
+            with httpx.Client(trust_env=False, timeout=5) as client:
+                client.post(
+                    f"{fake.base_url}/chat/completions",
+                    json={"model": "m", "messages": []},
+                )
             captures = fake.captures
         step = parse_script(export_script(captures))[0]
         assert isinstance(step, ScriptStep)
@@ -161,22 +161,22 @@ class TestRoundtripCheck:
         script = parse_replies([{"text": "a"}, {"text": "b"}])
         with FakeModel(script) as fake:
             for _ in range(2):
-                httpx.post(
-                    f"{fake.base_url}/chat/completions",
-                    json={"model": "m", "messages": []},
-                    timeout=5,
-                )
+                with httpx.Client(trust_env=False, timeout=5) as client:
+                    client.post(
+                        f"{fake.base_url}/chat/completions",
+                        json={"model": "m", "messages": []},
+                    )
             assert roundtrip_check(fake.captures, script) == []
 
     def test_given_script_with_wrong_text_detected(self) -> None:
         """剧本和抓包对不上时要报出来——这是自检的核心用途。"""
         script = parse_replies([{"text": "原文"}])
         with FakeModel(script) as fake:
-            httpx.post(
-                f"{fake.base_url}/chat/completions",
-                json={"model": "m", "messages": []},
-                timeout=5,
-            )
+            with httpx.Client(trust_env=False, timeout=5) as client:
+                client.post(
+                    f"{fake.base_url}/chat/completions",
+                    json={"model": "m", "messages": []},
+                )
             captures = fake.captures
         problems = roundtrip_check(captures, parse_replies([{"text": "改过了"}]))
         assert len(problems) == 1
@@ -187,11 +187,11 @@ class TestRoundtripCheck:
         script = parse_replies([{"text": "a"}, {"text": "b"}])
         with FakeModel(script) as fake:
             for _ in range(2):
-                httpx.post(
-                    f"{fake.base_url}/chat/completions",
-                    json={"model": "m", "messages": []},
-                    timeout=5,
-                )
+                with httpx.Client(trust_env=False, timeout=5) as client:
+                    client.post(
+                        f"{fake.base_url}/chat/completions",
+                        json={"model": "m", "messages": []},
+                    )
             captures = fake.captures
         problems = roundtrip_check(captures, parse_replies([{"text": "a"}]))
         assert any("步" in p for p in problems)
@@ -200,11 +200,11 @@ class TestRoundtripCheck:
         """工具名或参数对不上时要报出来。"""
         script = parse_replies([{"tool_calls": [{"name": "bash", "arguments": {"command": "ls"}}]}])
         with FakeModel(script) as fake:
-            httpx.post(
-                f"{fake.base_url}/chat/completions",
-                json={"model": "m", "messages": []},
-                timeout=5,
-            )
+            with httpx.Client(trust_env=False, timeout=5) as client:
+                client.post(
+                    f"{fake.base_url}/chat/completions",
+                    json={"model": "m", "messages": []},
+                )
             captures = fake.captures
         wrong = parse_replies([{"tool_calls": [{"name": "python", "arguments": {"command": "ls"}}]}])
         problems = roundtrip_check(captures, wrong)
@@ -226,3 +226,50 @@ class TestExportFile:
         write_script([{"text": "你好"}, {"tool_calls": [{"name": "bash", "arguments": {"command": "ls"}}]}], path)
         steps = load_script(path)
         assert len(steps) == 2
+
+
+class TestLosslessFaultAndStrictRoundtrip:
+    def test_http_error_params_preserved_in_export_and_roundtrip(self) -> None:
+        script = parse_script(
+            [
+                {
+                    "type": "fault",
+                    "fault": "http_error",
+                    "status": 429,
+                    "body": {"error": {"message": "rate limited"}},
+                }
+            ]
+        )
+        with FakeModel(script) as fake:
+            with httpx.Client(trust_env=False, timeout=5) as client:
+                resp = client.post(f"{fake.base_url}/chat/completions", json={"model": "m", "messages": []})
+            assert resp.status_code == 429
+            captures = list(fake.captures)
+        exported = export_script(captures)
+        assert exported[0]["status"] == 429
+        assert exported[0]["body"] == {"error": {"message": "rate limited"}}
+        assert roundtrip_check(captures) == []
+        assert roundtrip_check(captures, script) == []
+        wrong_status = parse_script([{"type": "fault", "fault": "http_error", "status": 500}])
+        assert any("状态码" in p for p in roundtrip_check(captures, wrong_status))
+
+    def test_roundtrip_detects_finish_reason_mismatch(self) -> None:
+        capture = make_capture({"role": "assistant", "content": "截断了"})
+        capture.reply["choices"][0]["finish_reason"] = "length"
+        wrong = parse_replies([{"text": "截断了"}])  # resolved_finish_reason = "stop"
+        problems = roundtrip_check([capture], wrong)
+        assert any("finish_reason" in p for p in problems)
+
+    def test_roundtrip_detects_tool_call_id_mismatch(self) -> None:
+        message = {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {"id": "call_a", "type": "function", "function": {"name": "bash", "arguments": "{}"}}
+            ],
+        }
+        capture = make_capture(message)
+        capture.reply["choices"][0]["finish_reason"] = "tool_calls"
+        wrong = parse_replies([{"tool_calls": [{"id": "call_b", "name": "bash", "arguments": "{}"}]}])
+        problems = roundtrip_check([capture], wrong)
+        assert any("id" in p for p in problems)

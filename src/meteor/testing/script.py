@@ -12,6 +12,7 @@
 
 每一项的 ``tool_calls[].arguments`` 可以写成对象（推荐，清晰），
 也可以写成 JSON 字符串（和真实 API 一致）；加载时统一成字符串。
+可选的 ``usage`` 字段允许覆盖假模型自动估算的用量与缓存拆分。
 
 剧本格式——故障（用来测 harness 的容错）::
 
@@ -21,7 +22,7 @@
     {"type": "fault", "fault": "truncated"}
     {"type": "fault", "fault": "malformed_stream"}
 
-五种故障模拟什么、哪个阶段用，见 `notes/m0-plan.md`。
+五种故障模拟什么、哪个阶段用，见 `docs/30-guide/testing.md`。
 
 导出与自检：从抓包反推剧本（`export_script`），并检查往返有没有信息损失
 （`roundtrip_check`）。M0 产出的场景因此能被 M1 的循环直接复用。
@@ -70,11 +71,14 @@ class ScriptStep:
         tool_calls: 模型请求调用的工具，每项是 Chat Completions 的 tool_call 对象。
         finish_reason: 结束原因。"tool_calls" 表示想调工具，"stop" 表示说完了，
             "length" 表示撞到输出上限被截断。为 None 时按 tool_calls 自动推导。
+        usage: 可选的用量覆盖（如指定 prompt_tokens 或 cached_tokens），
+            为 None 时由假模型按前缀匹配自动估算。
     """
 
     text: str = ""
     tool_calls: tuple[dict[str, Any], ...] = ()
     finish_reason: str | None = None
+    usage: dict[str, Any] | None = None
 
     def resolved_finish_reason(self) -> str:
         """结束原因：剧本写了的用剧本的，否则按有没有工具调用推导。"""
@@ -124,17 +128,24 @@ def parse_script(raw: Any) -> list[ScriptStep | FaultStep]:
             name = item.get("fault")
             if name not in FAULTS:
                 raise ValueError(f"剧本第 {index + 1} 项的故障 {name!r} 不认识；可用：{FAULTS}")
+            body = item.get("body")
+            if body is not None and not isinstance(body, dict):
+                raise ValueError(f"剧本第 {index + 1} 项的 body 必须是对象")
             steps.append(
                 FaultStep(
                     fault=name,
                     status=int(item.get("status", 500)),
                     seconds=float(item.get("seconds", 30.0)),
-                    body=item.get("body"),
+                    body=body,
                 )
             )
             continue
         if "type" in item and item["type"] != "reply":
             raise ValueError(f"剧本第 {index + 1} 项的类型 {item['type']!r} 本版本尚未支持")
+
+        usage = item.get("usage")
+        if usage is not None and not isinstance(usage, dict):
+            raise ValueError(f"剧本第 {index + 1} 项的 usage 必须是对象")
 
         calls: list[dict[str, Any]] = []
         for position, call in enumerate(item.get("tool_calls") or []):
@@ -155,6 +166,7 @@ def parse_script(raw: Any) -> list[ScriptStep | FaultStep]:
                 text=item.get("text", ""),
                 tool_calls=tuple(calls),
                 finish_reason=item.get("finish_reason"),
+                usage=usage,
             )
         )
     return steps
@@ -169,7 +181,7 @@ def export_script(captures: list[Any]) -> list[dict[str, Any]]:
     """从抓包反推剧本：每个请求的回复变成一步。
 
     抓包里的 reply 字段结构是 ``{"choices": [{"message": {...}, "finish_reason": ...}]}``，
-    故障时是 ``{"fault": "..."}``。两种都要能导出。
+    故障时是 ``{"fault": "...", ...}``。两种都要无损导出。
 
     Raises:
         ValueError: 抓包里的故障名不认识——不能悄悄导出成正常回复。
@@ -181,7 +193,14 @@ def export_script(captures: list[Any]) -> list[dict[str, Any]]:
         if fault is not None:
             if fault not in FAULTS:
                 raise ValueError(f"第 {position + 1} 条抓包的故障 {fault!r} 不认识；可用：{FAULTS}")
-            exported.append({"type": "fault", "fault": fault})
+            fault_step: dict[str, Any] = {"type": "fault", "fault": fault}
+            if "status" in reply and reply["status"] is not None:
+                fault_step["status"] = reply["status"]
+            if "seconds" in reply and reply["seconds"] is not None:
+                fault_step["seconds"] = reply["seconds"]
+            if "body" in reply and reply["body"] is not None:
+                fault_step["body"] = reply["body"]
+            exported.append(fault_step)
             continue
 
         choices = reply.get("choices") or [{}]
@@ -254,15 +273,38 @@ def roundtrip_check(
         if isinstance(step, FaultStep):
             if fault != step.fault:
                 problems.append(f"第 {position} 条：故障 {fault!r} 往返后变成 {step.fault!r}")
+                continue
+            if step.fault == "http_error":
+                if "status" in reply and int(reply["status"]) != step.status:
+                    problems.append(
+                        f"第 {position} 条：故障状态码 {reply['status']!r} 往返后变成 {step.status!r}"
+                    )
+                if "body" in reply and reply.get("body") != step.body:
+                    problems.append(
+                        f"第 {position} 条：故障响应体 {reply.get('body')!r} 往返后变成 {step.body!r}"
+                    )
+            elif step.fault == "timeout":
+                if "seconds" in reply and float(reply["seconds"]) != step.seconds:
+                    problems.append(
+                        f"第 {position} 条：超时秒数 {reply['seconds']!r} 往返后变成 {step.seconds!r}"
+                    )
             continue
         if fault is not None:
             problems.append(f"第 {position} 条：故障 {fault!r} 往返后变成了正常回复")
             continue
 
-        message = (reply.get("choices") or [{}])[0].get("message", {})
+        choice = (reply.get("choices") or [{}])[0]
+        message = choice.get("message", {})
         expected_text = message.get("content") or ""
         if step.text != expected_text:
             problems.append(f"第 {position} 条：文本 {expected_text!r} 往返后变成 {step.text!r}")
+
+        expected_finish = choice.get("finish_reason")
+        actual_finish = step.resolved_finish_reason()
+        if expected_finish is not None and actual_finish != expected_finish:
+            problems.append(
+                f"第 {position} 条：finish_reason {expected_finish!r} 往返后变成 {actual_finish!r}"
+            )
 
         expected_calls = message.get("tool_calls") or []
         if len(step.tool_calls) != len(expected_calls):
@@ -271,6 +313,13 @@ def roundtrip_check(
             )
             continue
         for call_index, (expected, actual) in enumerate(zip(expected_calls, step.tool_calls), 1):
+            expected_id = expected.get("id")
+            actual_id = actual.get("id")
+            if expected_id is not None and expected_id != actual_id:
+                problems.append(
+                    f"第 {position} 条第 {call_index} 个调用："
+                    + f"id {expected_id!r} 往返后变成 {actual_id!r}"
+                )
             expected_fn = expected.get("function", {})
             actual_fn = actual.get("function", {})
             if expected_fn.get("name") != actual_fn.get("name"):
