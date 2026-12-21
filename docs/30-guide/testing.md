@@ -29,7 +29,9 @@ script = parse_replies([{"text": "目录里有一个 notes.md。"}])
 
 with FakeModel(script) as fake:              # 端口由操作系统分配
     base_url = fake.base_url                 # http://127.0.0.1:<端口>/v1
-    response = httpx.post(f"{base_url}/chat/completions", json={...})
+    # 本机回环请求务必传 trust_env=False，避免被系统代理劫持或超时
+    with httpx.Client(trust_env=False) as client:
+        response = client.post(f"{base_url}/chat/completions", json={...})
     captures = fake.captures                 # 录下来的请求-回复对
 ```
 
@@ -46,6 +48,9 @@ with FakeModel(script) as fake:              # 端口由操作系统分配
 
 # 指定结束原因（length = 撞到输出上限被截断）
 {"text": "...", "finish_reason": "length"}
+
+# 可选：显式覆盖 usage（不写时假模型按相邻请求前缀自动模拟缓存命中）
+{"text": "...", "usage": {"prompt_tokens": 500, "prompt_tokens_details": {"cached_tokens": 400}}}
 ```
 
 `finish_reason` 不写时自动推导：有工具调用是 `tool_calls`，否则是 `stop`。
@@ -62,15 +67,19 @@ with FakeModel(script) as fake:              # 端口由操作系统分配
 | `truncated` | `finish_reason=length` 且工具参数是残缺 JSON | M5 截断保护 |
 | `malformed_stream` | SSE 流里混入非 JSON 的垃圾行 | M5 流式解析容错 |
 
+`empty_reply` 与 `truncated` 会遵循请求的 `stream` 标志（`stream=True` 时走真实 SSE 分片返回），
+可直接测试流式循环的空回复重试与截断保护。
+
 **剧本耗尽会返回 500**（`script_exhausted`），而不是悄悄给空回复——测试应该大声失败。
 
 ### 假模型保证什么
 
 - **忠实**：抓包里的 `request` 是收到的原始请求体，一个字节都不改；
 - **抓包先落账**：回响应之前就记下来，所以调用方读响应出错时也知道发了什么；
-- **序号与到达顺序一致**：并发请求时序号在锁里分配；
-- **usage 字段齐全**：含 `prompt_tokens_details.cached_tokens`——
-  不带缓存拆分的用量报告会让成本结论的符号都反过来。
+- **序号原子分配**：并发请求在锁内递增计数器，绝不会拿到重复步骤，且抓包按序号升序存储；
+- **前缀缓存真实模拟**：相邻请求在 `model`、`tools` 与消息前缀逐字不变时，自动把命中的前缀计入
+  `prompt_tokens_details.cached_tokens`，新增部分计入 `cache_creation_input_tokens`
+  （也可由剧本的 `usage` 字段覆盖）。
 
 **不保证的**：token 数是估算（字符数 ÷ 4）。真实 token 数由模型的分词器决定，
 所以有 usage 报告时以它为准。
@@ -86,10 +95,10 @@ pdm run python -m meteor.testing.capture <抓包.jsonl>
 1. **请求概览**——顶层字段、tools 与 messages 数量、是否流式、耗时；
 2. **逐条消息**——角色、长度、前 90 个字符（超出标明"截断"）；
 3. **前缀对比**——每一项标"旧（前缀）"或"新（本轮追加）"；
-4. **token 账本**——估算值与抓包记录的真实 `prompt_tokens`，末尾汇总增长。
+4. **token 账本**——估算值、真实 `prompt_tokens` 与缓存命中率（兼容 OpenAI 与 DeepSeek 的缓存字段），末尾汇总增长。
 
-**前缀对比的规则**：一旦某一项变了，它之后的所有项都算"新"——
-因为前缀缓存只对逐字不变的前缀有效，改写中段会让后面全部失效。
+**前缀对比的规则**：不仅逐条比对 `messages`，也会先检查 `model` 与 `tools` 是否变更——
+一旦前置的 `tools`/`model` 变动或某条历史消息被改写，它之后的所有项都标为"新"（前缀失效）。
 这张表因此是"只追加，不改写"原则的验证器。
 
 ## 剧本导出与自检
@@ -105,14 +114,15 @@ roundtrip_check(captures, script)       # 这份剧本和抓包对得上吗
 ```
 
 导出时 `arguments` 保持字符串形式（与 API 一致，往返无损）；
-`stop` 与 `tool_calls` 是推导出来的，不写进剧本；`length` 必须保留。
+`stop` 与 `tool_calls` 是推导出来的，不写进剧本；`length` 以及故障参数（`status` / `seconds` / `body`）必须保留。
+`roundtrip_check` 会完整核对文本、工具调用（含 `id` / `name` / `arguments`）、`finish_reason` 与故障参数。
 
 **自检的价值**：剧本改了但抓包没重跑（或反之）时，它能报出来。
 
 ## 一个真实场景的完整例子
 
-`notes/m0_demo.py` 模拟三轮对话（发请求 → 收到工具调用 → 执行 → 结果贴回 → 再发），
-产生一份像 harness 那样增长的抓包。跑它：
+`notes/m0_demo.py`（临时脚本，待 M1 跑通最小循环后由真实 `meteor` 替代并删除）模拟三轮对话
+（发请求 → 收到工具调用 → 执行 → 结果贴回 → 再发），产生一份像 harness 那样增长的抓包。跑它：
 
 ```bash
 pdm run python notes/m0_demo.py
