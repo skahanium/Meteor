@@ -1,0 +1,81 @@
+# 03 · 工具：模型提议、框架执行
+
+> 状态：已定稿
+
+## 先讲问题
+
+模型本身只有嘴、没有手。它既不能读磁盘上的文件，也不能在终端里跑测试。
+
+但把"手"交给模型时，最容易产生一个错觉：**以为模型真的在调用你的 Python 函数。**
+事实恰恰相反——模型永远只吐文本。它发出的所谓"工具调用"，本质上只是一段结构化提议：
+
+```json
+{"id": "c1", "name": "read_file", "arguments": "{\"path\": \"notes.md\"}"}
+```
+
+**真正决定要不要执行、校验参数、限制边界、截断输出、并把结果贴回对话的，始终是外面的 harness。**
+这个"模型提议、框架执行"的分离，是一切安全与可靠性的立足点。
+
+## 最小做法
+
+一个工具只有两样东西：**给模型看的说明书** + **一个执行函数**：
+
+```python
+@dataclass(frozen=True)
+class Tool:
+    name: str
+    description: str            # 每轮都要重付 token 的固定成本
+    parameters: dict[str, Any]  # JSON Schema
+    execute: Callable[[dict[str, Any], ToolContext], Awaitable[ToolResult]]
+```
+
+模型提议调用时，harness 走一条固定流水线：
+
+```
+ToolCallBlock（模型提议）
+  │
+  ├─ 1. 查工具表（不存在 → 返回可读错误，不崩循环）
+  ├─ 2. 解析 arguments JSON（残缺 / 非对象 / 非标准常量 → 返回可读错误）
+  ├─ 3. 参数校验（按 JSON Schema 给出字段路径错误）
+  ├─ 4. 权限判定与审批（M3 接入：allow / deny / ask，失效即拒绝）
+  ├─ 5. 执行工具（捕获普通异常转为错误结果；取消异常向上透传）
+  ├─ 6. 截断超长输出（保留首尾、截断中间）
+  └─ 7. 包装为带 tool_call_id 配对的 ToolResultBlock
+```
+
+## 真实世界的麻烦
+
+把工具放进真实循环里，很快会碰到六个绕不开的坑：
+
+| 麻烦 | 为什么不能忽略 |
+|---|---|
+| **Python 的 `isinstance(True, int)`** | 模型传 `"limit": true` 时，粗心的校验器会把它当整数 `1` 放过去；`enum` 里 `True == 1` 也会误判 |
+| **输出太长把窗口塞爆** | 一条 `cat` 或构建日志就能吐出几十万字符，直接贴回对话会把上下文打满 |
+| **单个工具崩掉整个会话** | 文件不存在、命令退出码非 0、JSON 少了个括号都是常态——必须转成可读错误喂回模型，让它自己修正 |
+| **孤儿孙进程锁死管道** | `bash -c "sleep 30 &"` 超时或取消时，只杀 bash 主进程没用，后台孙进程仍占着 stdout 管道，进程永远回收不了 |
+| **抢占终端 stdin** | 子进程继承了 REPL 的标准输入，一旦执行 `cat` 或交互式提示就会挂起 |
+| **工具太多，说明书太贵** | 工具说明书排在每次请求的最前面——挂几十个工具，每轮都要重付高额固定 token 成本，还会分散模型注意力 |
+
+## Meteor 怎么做
+
+1. **最小结构化原语 + Shell 逃生舱**（[ADR-0016](../20-design/decisions/0016-core-tool-surface.md)）：
+   M1 只内置两个原语——`read_file`（分页只读、拒绝二进制、在 metadata 记规范路径供 M4 活锁追踪）
+   与 `bash`（通用逃生舱与 L1/L2 自造工具底座，独立进程组 + `stdin=DEVNULL` + 超时/取消杀整棵进程树）；
+   M3 补齐结构化写原语，M7 加入 `delegate`。
+2. **安全与规范在管道里，不在工具里**（[解耦地图](../20-design/decoupling.md)）：
+   工具本身不做参数校验、权限判断或输出截断，全部收口在 `meteor/tools/pipeline.py`；
+   内置原语、自造工具（L2）和将来的 MCP 工具走完全同一条路。
+3. **手写参数校验器**（[ADR-0003](../20-design/decisions/0003-python-and-dependencies.md)）：
+   `meteor/tools/validate.py` 约 160 行，严格区分 `bool` 与数字，报错精确到字段路径（如 `$.offset`），
+   不引入重型校验框架。
+4. **零悬空 `tool_call_id`**：
+   无论是输出截断（`finish_reason == "length"`）整批拒执行，还是工具执行中途被 Ctrl-C 取消，
+   循环都会为当轮每一个工具调用按原序补齐 `ToolResultEvent`，保证下一轮对话依然合法。
+
+## 动手验证
+
+```bash
+pdm run pytest -v tests/test_tool_validate.py tests/test_tool_pipeline.py tests/test_tool_read_file.py tests/test_tool_bash.py
+```
+
+下一步可以读 [调试指南](../30-guide/debugging.md)，看怎么用 `--json` 事件流和 X 光片排查真实运行中的工具与上下文问题。

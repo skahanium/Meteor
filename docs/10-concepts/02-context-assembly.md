@@ -1,6 +1,6 @@
 # 02 · 上下文装配
 
-> 状态：草稿
+> 状态：已定稿
 
 ## 先讲问题
 
@@ -13,39 +13,41 @@
 理解上下文装配最好的办法不是看图，而是看**真实的请求长什么样**。
 
 做法：起一个"假模型服务器"——它按剧本回复，同时把每个请求原样存盘；
-再让被测的代码对着它跑一个任务。下面是 Meteor 自己的工具跑出来的真实数据
-（任务："看看目录里有什么，再读一下 notes.md"；用临时脚本 `notes/m0_demo.py` 生成，待 M1 跑通最小循环后换为真实 `meteor` 抓包，
+再让真正的 `meteor` 对着它跑一个任务。下面是 Meteor M1 主循环跑出来的真实抓包数据
+（任务："看看目录里有什么，再读一下 notes.md。"；由 `meteor -p ... --base-url <FakeModel>` 生成，
 `pdm run python -m meteor.testing.capture` 渲染）。
 
 ### 第 1 次请求
 
 ```
-[tools] 1 个：['bash']
+[tools] 2 个：['read_file', 'bash']
 [messages] 2 条：
-    1. system         59 字符  新（本轮追加）  'You are a coding agent. Use the bash tool to inspect files.'
+    1. system        161 字符  新（本轮追加）  '你是 Meteor，一个运行在用户本机工作区里的智能体。…'
     2. user           23 字符  新（本轮追加）  '看看目录里有什么，再读一下 notes.md。'
 ```
 
 ### 第 2 次请求
 
 ```
+[tools] 2 个：['read_file', 'bash']　旧（前缀）
 [messages] 4 条：
-    1. system         59 字符  旧（前缀）      'You are a coding agent. Use the bash tool to inspect files.'
+    1. system        161 字符  旧（前缀）      '你是 Meteor，一个运行在用户本机工作区里的智能体。…'
     2. user           23 字符  旧（前缀）      '看看目录里有什么，再读一下 notes.md。'
-    3. 工具调用       26 字符  新（本轮追加）  'bash({"command": "ls -1"})'
+    3. 工具调用       44 字符  新（本轮追加）  '[思考] 先看看目录里有哪些文件。 bash({"command": "ls -1"})'
     4. tool 结果       9 字符  新（本轮追加）  'notes.md\n'
 ```
 
 ### 第 3 次请求
 
 ```
+[tools] 2 个：['read_file', 'bash']　旧（前缀）
 [messages] 6 条：
-    1. system         59 字符  旧（前缀）      'You are a coding agent. Use the bash tool to inspect files.'
+    1. system        161 字符  旧（前缀）      '你是 Meteor，一个运行在用户本机工作区里的智能体。…'
     2. user           23 字符  旧（前缀）      '看看目录里有什么，再读一下 notes.md。'
-    3. 工具调用       26 字符  旧（前缀）      'bash({"command": "ls -1"})'
+    3. 工具调用       44 字符  旧（前缀）      '[思考] 先看看目录里有哪些文件。 bash({"command": "ls -1"})'
     4. tool 结果       9 字符  旧（前缀）      'notes.md\n'
-    5. 工具调用       37 字符  新（本轮追加）  'bash({"command": "head -3 notes.md"})'
-    6. tool 结果      10 字符  新（本轮追加）  '牛奶\n鸡蛋\n咖啡豆\n'
+    5. 工具调用       68 字符  新（本轮追加）  '[思考] 看到 notes.md，用 read_file 读取它的内容。 read_file({"path": "notes.md"})'
+    6. tool 结果      55 字符  新（本轮追加）  'notes.md | 行 1-3 / 共 3 行\n   1 | 牛奶\n   2 | 鸡蛋\n   3 | 咖啡豆'
 ```
 
 **"旧 / 新"是 X 光片标出来的**：旧表示这一项在上一次请求里逐字出现过（命中前缀缓存），
@@ -84,11 +86,11 @@ messages 从 2 条 → 4 条 → 6 条单调增长。
 
 | 请求 | 工具说明书（估算） | 对话（估算） | 说明书占比 | `prompt_tokens` | 缓存命中 |
 |---|---|---|---|---|---|
-| #1 | 52 | 37 | **58%** | 96 | 0（0.0%） |
-| #2 | 52 | 93 | 36% | 152 | 96（63.2%） |
-| #3 | 52 | 153 | 25% | 211 | 152（72.0%） |
+| #1 | 242 | 63 | **79%** | 312 | 0（0.0%） |
+| #2 | 242 | 129 | 65% | 378 | 312（82.5%） |
+| #3 | 242 | 212 | 53% | 461 | 378（82.0%） |
 
-第一次请求里，工具说明书占 58%，对话只占 42%。所以"系统提示词写多长、挂多少工具"
+第一次请求里，仅仅 2 个内置原语（`read_file` + `bash`）的工具说明书就占了 79%，对话只占 21%。所以"系统提示词写多长、挂多少工具"
 不是风格问题，而是**每一轮都要重付的固定成本**——工具越多、描述越长，每轮越贵、
 模型注意力越分散。
 
@@ -142,11 +144,13 @@ messages 从 2 条 → 4 条 → 6 条单调增长。
 
 ## 动手验证
 
-这一页的数据就是 Meteor 自己的工具跑出来的，你可以自己复现：
+这一页的数据就是 Meteor M1 自己跑出来的（见 `tests/test_agent_loop.py` 中的多步前缀稳定测试）。
+你也可以直接对着假模型运行 `meteor` 并渲染 X 光片（步骤见 [调试指南](../30-guide/debugging.md)）：
 
 ```bash
-pdm run python notes/m0_demo.py                      # 生成抓包并打印 X 光片
-pdm run python -m meteor.testing.capture <抓包.jsonl>  # 单独渲染
+pdm run python -m meteor.testing.fake_model --script script.json --out /tmp/captures.jsonl
+pdm run meteor -p "看看目录里有什么，再读一下 notes.md。" --base-url http://127.0.0.1:<端口>/v1 --json
+pdm run python -m meteor.testing.capture /tmp/captures.jsonl
 ```
 
 改剧本、改提示词、改工具输出长度，再跑一遍，观察每一项对请求的影响。
@@ -159,5 +163,4 @@ pdm run python -m meteor.testing.capture <抓包.jsonl>  # 单独渲染
 3. **在第二次请求里改掉某条历史消息或改一下工具描述**，看 X 光片如何把它之后全部标成"新"、缓存命中率瞬间跌落——
    体会"改写中段，缓存全失效"。
 
-下一步可以读 [设计篇 · 总览](../20-design/overview.md)，看 Meteor 的整体结构；
-工具的原理会在 M1 开工前补到这一区（见 [路线图](../90-roadmap.md)）。
+下一步可以读 [03 · 工具](03-tools.md) 或 [设计篇 · 总览](../20-design/overview.md)。

@@ -1,6 +1,6 @@
 # 测试指南
 
-> 状态：草稿
+> 状态：已定稿
 
 Meteor 的测试不依赖任何真实的模型服务——**所有需要模型的地方都用假模型**。
 这一页讲三个工具怎么用：假模型、抓包、X 光片。
@@ -119,30 +119,31 @@ roundtrip_check(captures, script)       # 这份剧本和抓包对得上吗
 
 **自检的价值**：剧本改了但抓包没重跑（或反之）时，它能报出来。
 
-## 一个真实场景的完整例子
+## 用真实 Meteor 对着假模型跑端到端
 
-`notes/m0_demo.py`（临时脚本，待 M1 跑通最小循环后由真实 `meteor` 替代并删除）模拟三轮对话
-（发请求 → 收到工具调用 → 执行 → 结果贴回 → 再发），产生一份像 harness 那样增长的抓包。跑它：
+M1 完成后，不再需要临时脚本——直接让 `meteor` 对着 `FakeModel` 跑真实闭环即可验证
+（自动化测试见 `tests/test_agent_loop.py::TestBasicAndMultiStepLoop::test_multi_step_read_file_and_bash_keeps_prefix_stable`）：
 
 ```bash
-pdm run python notes/m0_demo.py
+pdm run python -m meteor.testing.fake_model --script script.json --out /tmp/captures.jsonl
+pdm run meteor -p "看看目录里有什么，再读一下 notes.md。" --base-url http://127.0.0.1:<端口>/v1 --json
+pdm run python -m meteor.testing.capture /tmp/captures.jsonl
 ```
 
-它的 X 光片能看出两条规律：
+从 X 光片里可以直接读出两条规律：
 
-- **前缀稳定**：第三次请求的六项里，前四项是"旧（前缀）"，后两项是"新（本轮追加）"；
-- **首轮开销在说明书上**：第一次请求里，工具说明书占 58%，对话只占 42%；
-  到第三次请求，说明书占 25%、对话占 75%——**固定成本被摊薄了**。
+- **前缀稳定**：第 2、3 次请求中 `[tools]` 与前面已有消息全部标为`旧（前缀）`，缓存命中率达到 82%；
+- **首轮开销在说明书上**：第 1 次请求里 2 个内置原语说明书占 79%，到第 3 次请求被摊薄至 53%。
 
 ## 测试的三个层次
 
 | 层 | 测什么 | 要不要模型 |
 |---|---|---|
-| 纯函数单测 | 剧本解析、X 光渲染、前缀对比 | 不要 |
-| 假模型集成测试 | 起服务器、发请求、断言抓包 | 假模型 |
-| 真实模型冒烟测试 | 端到端跑通 | 需要 API key，**默认跳过** |
+| 纯函数单测 | 剧本解析、X 光渲染、参数校验、上下文投影、配置加载 | 不要 |
+| 假模型集成测试 | 模型适配器、核心循环 `run_agent`、双前端（JSON / REPL） | 假模型 |
+| 真实模型冒烟测试 | `tests/test_deepseek_smoke.py`（`deepseek-chat` / `deepseek-reasoner`） | 需要 `DEEPSEEK_API_KEY`，**默认跳过** |
 
-M0 阶段只有前两层。写测试时优先考虑纯函数层——它最快、最稳定。
+写测试时优先考虑纯函数层与假模型集成层——它们在 4 秒内全量跑完且零成本。
 
 ## 相关
 

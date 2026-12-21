@@ -1,0 +1,62 @@
+# 调试指南
+
+> 状态：已定稿
+
+调试 agent 和调试普通程序最大的不同在于：**问题往往不在代码抛异常，而在"模型看到的上下文"或"事件流里的某一拍"和你以为的不一样。**
+
+Meteor 提供两件低成本观测工具，能把整个执行过程摊平到眼前：
+
+1. **`--json` 事件流**：看 harness 内部每一步发生了什么（含 `agent_id`、序号、耗时、token）；
+2. **假模型 + X 光片**：看模型每一轮**实际收到了什么**，以及前缀缓存有没有命中。
+
+## 一、用 `--json` 看清楚每一拍发生了什么
+
+```bash
+pdm run meteor -p "看看目录里有什么，再读一下 README.md" --json
+```
+
+stdout 每一行都是一条自描述的 JSONL 事件，常见排查顺序：
+
+| 现象 | 看哪几类事件 |
+|---|---|
+| 模型答非所问或陷入循环 | `tool_call_started` + `tool_result`（检查工具是不是反复报参数错或截断） |
+| 成本突然飙升 | `turn_finished` 里的 `usage.prompt_tokens` 与 `usage.cached_tokens` |
+| 取消后下一轮报 400 | 检查取消前后的 `assistant_message` 和 `tool_result`——每个 `tool_call_id` 必须成对 |
+| 怀疑模型端报错 | `error` 事件里的 `code`（如 `ModelHTTPError` / `ModelStreamError`）与 `message` |
+
+在 REPL 中，也可以随时输入 `/snapshot` 查看当前智能体的状态、已执行步数和累计缓存命中率。
+
+## 二、用假模型 + X 光片看"模型到底收到了什么"
+
+不用花真实 API 费用，就能把 `meteor` 完整跑在一份剧本上，并把每一轮发给模型的原始请求拍成 X 光片：
+
+```bash
+# 1. 启动假模型并落盘抓包（示例剧本可写成 JSON 文件）
+pdm run python -m meteor.testing.fake_model --script script.json --out /tmp/captures.jsonl
+
+# 2. 另开终端，让 meteor 对着假模型跑任务（回环地址自动绕过系统代理，不需要 API Key）
+pdm run meteor -p "看看目录里有什么，再读一下 notes.md。" --base-url http://127.0.0.1:<端口>/v1 --json
+
+# 3. 把抓包渲染成 X 光片
+pdm run python -m meteor.testing.capture /tmp/captures.jsonl
+```
+
+在 X 光片里重点盯三件事：
+
+1. **`[tools]` 行**：非首轮应当标 `旧（前缀）`；一旦出现 `变更（前缀缓存失效）`，说明工具说明书顺序或内容抖动了；
+2. **`[messages]` 列表**：除末尾本轮追加的条目外，前面的条目应当全标 `旧（前缀）`；若中段变 `新`，说明某处违背了"只追加，不改写"；
+3. **`[token]` 账本与末尾汇总**：观察 `prompt_tokens` 增长速度与缓存命中率变化。
+
+## 三、常见环境问题速查
+
+| 症状 | 原因与排查 |
+|---|---|
+| 本机 `FakeModel` 请求超时或报 `ReadTimeout` | 开启了系统代理，且调用方用了 `httpx.post()` 默认 `trust_env=True`。Meteor 的 `ChatCompletionsProvider` 已对回环地址自动关闭代理；自己写脚本测假模型时请用 `httpx.Client(trust_env=False)` |
+| 缺少 API Key 报错（退出码 2） | 远端端点需要 `DEEPSEEK_API_KEY`（或 `METEOR_API_KEY`），或在 `~/.config/meteor/config.toml` 配置 `api_key` |
+| 真实 DeepSeek 冒烟测试被跳过 | 默认安全跳过，显式执行 `DEEPSEEK_API_KEY=sk-... pdm run pytest -v tests/test_deepseek_smoke.py` |
+
+## 相关
+
+- [测试指南](testing.md)
+- [原理 02 · 上下文装配](../10-concepts/02-context-assembly.md)
+- [原理 03 · 工具](../10-concepts/03-tools.md)

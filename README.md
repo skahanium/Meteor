@@ -5,7 +5,7 @@
 Meteor 是一个学习项目。目标不是做出一个流行的产品，而是把一个 agent harness 的完整体系亲手实现一遍：
 循环、上下文装配、工具、权限、会话日志、多智能体、压缩、沙箱。
 
-> **当前状态：M0 已完成，即将进入 M1（最小循环）。** 文档体系与 M0 测试观测台（假模型、抓包、X 光片）已就绪。
+> **当前状态：M1（最小循环）已完成，即将进入 M2（事件日志与恢复）。** 已可对接 DeepSeek 终端交互或 `--json` 模式运行。
 > 进度见 [docs/90-roadmap.md](docs/90-roadmap.md)。
 
 ## 它是什么
@@ -30,6 +30,7 @@ Meteor 让一个大语言模型（LLM）真正"动起来"：
 ```bash
 pdm install        # 建虚拟环境并安装依赖
 pdm run pytest     # 跑测试
+pdm run meteor     # 启动终端 REPL（需设置 DEEPSEEK_API_KEY）
 ```
 
 详细说明见 [docs/30-guide/development.md](docs/30-guide/development.md)。
@@ -37,7 +38,7 @@ pdm run pytest     # 跑测试
 ## 目录
 
 ```
-src/meteor/        源码（已实现 M0 测试工具 testing/，M1 起填充 harness 本体）
+src/meteor/        源码（已实现 M0 测试台与 M1 最小 harness：model / tools / context / agent / app）
 tests/             测试
 docs/              文档体系
 pyproject.toml     项目与依赖声明

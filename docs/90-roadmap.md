@@ -8,7 +8,7 @@
 |---|---|---|
 | 准备 | 项目骨架、工具链、文档体系 | 已完成 |
 | M0 | 假模型服务器 + 请求抓包 + 重放 | **已完成** |
-| M1 | 最小循环 + 最小原语（bash / read_file）+ DeepSeek 流式 + 取消 | 未开始 |
+| M1 | 最小循环 + 最小原语（bash / read_file）+ DeepSeek 流式 + 取消 | **已完成** |
 | M2 | 事件日志 + 恢复 | 未开始 |
 | M3 | 工具管道 + 权限规则 + 审批 | 未开始 |
 | M4 | 上下文装配 + 压缩 | 未开始 |
@@ -48,7 +48,18 @@
 
 **目标**：循环能一屏读完，并且**从第一天就是"每个智能体一个循环"的形状**。
 
-**学到**：agent 的本质（[原理 01](10-concepts/01-agent-loop.md)）；工具管道的骨架。
+**学到**：agent 的本质（[原理 01](10-concepts/01-agent-loop.md)）；工具管道与最小原语（[原理 03](10-concepts/03-tools.md)）。
+
+**交付**（2026-12-21 完成）：
+
+- `types.py` / `cancel.py`：2026 内容块（含 `ReasoningBlock`）、自描述事件流与树形 `CancelToken`；
+- `model/`：`ModelProvider` 接口与 DeepSeek Chat Completions 流式适配器（缓存字段归一化、回环绕过代理、全链路取消）；
+- `tools/`：手写 JSON Schema 校验器、首尾保留截断、统一执行管道、`read_file` / `bash` 最小原语与轻层跨平台 `ShellProvider`；
+- `context/`：`EventLog` 接缝（内存实现）与确定性上下文投影（同 turn 保留推理块、跨 turn 剥离）；
+- `agent/`：一屏可读的 `run_agent`（280 行，≤ 300 行红线）、轻量 `EventStream` 与 `AgentSnapshot`；
+- `config.py` / `app/`：配置加载、双前端消费者（`--json` 与 `prompt-toolkit`/`rich` REPL）及 CLI 入口；
+- 290 个自动化测试（+ 2 个默认跳过的 DeepSeek 真实冒烟测试），`basedpyright` 0 error / 0 warning；
+- 长期文档：[原理 03 · 工具](10-concepts/03-tools.md)、[调试指南](30-guide/debugging.md)，并用真实 `meteor` 抓包替换原理 02 数据、删除 `notes/m0_demo.py`。
 
 ### M2 · 事件日志
 
