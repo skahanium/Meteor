@@ -11,8 +11,7 @@
 
 from __future__ import annotations
 
-import asyncio
-import signal
+import sys
 from typing import Any
 
 from prompt_toolkit import PromptSession
@@ -20,8 +19,8 @@ from prompt_toolkit.history import InMemoryHistory
 from rich.console import Console
 from rich.markup import escape as escape_markup
 
-from meteor.agent.handle import AgentHandle, RunResult
-from meteor.agent.loop import run_agent
+from meteor.agent.handle import AgentHandle
+from meteor.app.turn import run_turn_with_sigint
 from meteor.cancel import CancelToken
 from meteor.model.base import ModelError
 from meteor.types import (
@@ -37,7 +36,7 @@ from meteor.types import (
     TurnStartedEvent,
 )
 
-__all__ = ["ReplRenderer", "format_snapshot", "run_turn_with_sigint", "run_repl"]
+__all__ = ["ReplRenderer", "format_snapshot", "run_repl"]
 
 _PREVIEW_LEN = 120
 
@@ -130,36 +129,24 @@ class ReplRenderer:
             )
 
 
-async def run_turn_with_sigint(agent: AgentHandle) -> RunResult:
-    """运行一轮 ``run_agent``，期间把 Ctrl-C 映射为 ``agent.cancel.cancel()``。"""
-    loop = asyncio.get_running_loop()
-    installed = False
-
-    def _on_sigint() -> None:
-        agent.cancel.cancel("用户按下 Ctrl-C")
-
-    if hasattr(signal, "SIGINT"):
-        try:
-            loop.add_signal_handler(signal.SIGINT, _on_sigint)
-            installed = True
-        except (NotImplementedError, RuntimeError, ValueError):
-            installed = False
-
-    try:
-        return await run_agent(agent)
-    finally:
-        if installed:
-            loop.remove_signal_handler(signal.SIGINT)
-
-
 async def run_repl(
     agent: AgentHandle,
     *,
     console: Console | None = None,
     session: Any | None = None,
 ) -> int:
-    """启动交互式终端 REPL；输入 ``/exit`` 或按 Ctrl-D 退出。"""
+    """启动交互式终端 REPL；输入 ``/exit`` 或按 Ctrl-D 退出。
+
+    没有交互式终端（stdin 不是 TTY 且未显式传入 ``session``）时直接报错退出：
+    与其让 ``prompt_toolkit`` 打印警告后对着管道空转，不如明确告诉用户该用 ``-p``。
+    """
     out = console if console is not None else Console()
+    if session is None and not (sys.stdin and sys.stdin.isatty()):
+        out.print(
+            "[bold red]错误：REPL 需要交互式终端。[/bold red]\n"
+            + "请改用单次任务模式：meteor -p '<你的任务>'，或加上 --json 输出事件流。"
+        )
+        return 2
     prompt_session = (
         session if session is not None else PromptSession(history=InMemoryHistory())
     )

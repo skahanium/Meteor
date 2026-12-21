@@ -14,7 +14,8 @@ from rich.console import Console
 import meteor
 from meteor.agent.handle import AgentHandle
 from meteor.app.json_mode import run_json_mode
-from meteor.app.repl import ReplRenderer, run_repl, run_turn_with_sigint
+from meteor.app.repl import ReplRenderer, run_repl
+from meteor.app.turn import run_turn_with_sigint
 from meteor.config import Config, load_config
 from meteor.model.base import ModelError
 from meteor.model.chat_completions import ChatCompletionsProvider, is_loopback_url

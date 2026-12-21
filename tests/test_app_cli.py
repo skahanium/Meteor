@@ -13,7 +13,8 @@ import pytest
 from rich.console import Console
 
 from meteor.agent import AgentHandle
-from meteor.app import ReplRenderer, run_json_mode, run_repl
+from meteor.app.json_mode import run_json_mode
+from meteor.app.repl import ReplRenderer, run_repl
 from meteor.app.cli import async_main
 from meteor.model import ChatCompletionsProvider
 from meteor.testing.fake_model import FakeModel

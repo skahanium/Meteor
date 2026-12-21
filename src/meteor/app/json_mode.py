@@ -2,6 +2,9 @@
 
 只通过订阅 ``EventStream`` 工作，把每条事件按 ``to_dict()`` 序列化为一行 JSONL
 写到输出流并立即刷新，不触碰核心循环的任何内部状态。
+
+本模块刻意不导入 ``meteor.app.repl``：JSON 模式常用于 CI、管道与脚本环境，
+不应为此加载 ``prompt_toolkit``。
 """
 
 from __future__ import annotations
@@ -11,7 +14,7 @@ import sys
 from typing import TextIO
 
 from meteor.agent.handle import AgentHandle, RunResult
-from meteor.app.repl import run_turn_with_sigint
+from meteor.app.turn import run_turn_with_sigint
 from meteor.model.base import ModelError
 from meteor.types import AgentEvent
 

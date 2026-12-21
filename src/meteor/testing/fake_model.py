@@ -215,17 +215,6 @@ class FakeModel:
 
     # -- 剧本推进 ---------------------------------------------------------- #
 
-    def next_step(self) -> tuple[int, ScriptStep | FaultStep]:
-        """原子取出下一步剧本。序号在锁内递增，并发时绝不拿到重复步骤。"""
-        with self._lock:
-            index = self._next_index
-            if index >= len(self.script):
-                raise ScriptExhausted(
-                    f"收到第 {index + 1} 个请求，但剧本只有 {len(self.script)} 步"
-                )
-            self._next_index += 1
-            return index, self.script[index]
-
     def claim_step(
         self, request: dict[str, Any]
     ) -> tuple[int, ScriptStep | FaultStep, dict[str, Any] | None]:

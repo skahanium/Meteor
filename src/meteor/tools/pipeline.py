@@ -15,7 +15,7 @@ import json
 from typing import Any
 
 from meteor.cancel import CancelError
-from meteor.tools.base import ToolContext, ToolRegistry
+from meteor.tools.base import ToolContext, ToolRegistry, ToolResult
 from meteor.tools.truncate import DEFAULT_MAX_OUTPUT_CHARS, truncate_output
 from meteor.tools.validate import validate_args
 from meteor.types import ToolCallBlock, ToolResultBlock
@@ -74,6 +74,17 @@ async def execute_tool_call(
         return ToolResultBlock(
             tool_call_id=call.id,
             content=f"错误：执行工具 {call.name!r} 时发生异常（{type(exc).__name__}）：{exc}",
+            is_error=True,
+        )
+
+    # 5b. 校验工具返回契约：工具必须返回 ToolResult，否则管道无从截断与包装。
+    if not isinstance(result, ToolResult):
+        return ToolResultBlock(
+            tool_call_id=call.id,
+            content=(
+                f"错误：工具 {call.name!r} 违反返回契约——必须返回 ToolResult，"
+                f"实际返回 {type(result).__name__}。"
+            ),
             is_error=True,
         )
 

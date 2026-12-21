@@ -42,10 +42,13 @@ class InMemoryLog:
         self._seq: int = 0
 
     def append(self, event: _E) -> _E:
+        """追加事件并**始终**重新分配序号。
+
+        调用方传入的 ``seq`` 一律被覆盖：序号是日志的位置属性，只能由日志自己分配，
+        否则日志重放、恢复与分叉（M2）都会失去"每条事件唯一且单调"的前提。
+        """
         self._seq += 1
-        stamped = replace(event, seq=self._seq) if event.seq == 0 else event
-        if stamped.seq > self._seq:
-            self._seq = stamped.seq
+        stamped = replace(event, seq=self._seq)
         self._events.append(stamped)
         return stamped
 
