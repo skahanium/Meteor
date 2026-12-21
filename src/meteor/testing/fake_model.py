@@ -67,6 +67,8 @@ class _ThreadedHTTPServer(ThreadingHTTPServer):
 def build_message(step: ScriptStep) -> dict[str, Any]:
     """把一步剧本变成 Chat Completions 的 assistant message。"""
     message: dict[str, Any] = {"role": "assistant", "content": step.text}
+    if step.reasoning:
+        message["reasoning_content"] = step.reasoning
     if step.tool_calls:
         message["tool_calls"] = list(step.tool_calls)
     return message
@@ -114,9 +116,16 @@ def build_usage(
     if step.usage:
         for key, value in step.usage.items():
             if key == "prompt_tokens_details" and isinstance(value, dict):
-                usage["prompt_tokens_details"] = {**usage["prompt_tokens_details"], **value}
+                usage["prompt_tokens_details"] = (
+                    {**usage["prompt_tokens_details"], **value} if value else {}
+                )
             else:
                 usage[key] = value
+        if (
+            "prompt_cache_hit_tokens" in step.usage
+            and "prompt_tokens_details" not in step.usage
+        ):
+            usage.pop("prompt_tokens_details", None)
         if "total_tokens" not in step.usage:
             usage["total_tokens"] = int(usage["prompt_tokens"]) + int(usage["completion_tokens"])
 
@@ -152,6 +161,7 @@ class FakeModel:
 
     script: Sequence[ScriptStep | FaultStep]
     captures: list[Capture] = field(default_factory=list)
+    chunk_delay: float = 0.0
 
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     _next_index: int = field(default=0, init=False, repr=False)
@@ -434,10 +444,20 @@ def _make_handler(fake: FakeModel) -> type[BaseHTTPRequestHandler]:
             # 第一个 chunk：role
             chunk({"role": "assistant", "content": ""})
 
+            # 推理块（DeepSeek reasoning_content）：先于正文分片发出
+            reasoning = message.get("reasoning_content") or ""
+            for piece in _split_text(reasoning):
+                if piece:
+                    if fake.chunk_delay > 0 and fake.wait_for_stop(fake.chunk_delay):
+                        return
+                    chunk({"reasoning_content": piece})
+
             # 文本：按固定小块切分
             text = message.get("content") or ""
             for piece in _split_text(text):
                 if piece:
+                    if fake.chunk_delay > 0 and fake.wait_for_stop(fake.chunk_delay):
+                        return
                     chunk({"content": piece})
 
             # 工具调用：每项先发 id + name，再分片发 arguments

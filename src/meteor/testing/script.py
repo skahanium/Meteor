@@ -68,6 +68,7 @@ class ScriptStep:
 
     Attributes:
         text: 回复的文本内容（assistant message 的 content）。
+        reasoning: 可选的推理/思考文本（对应 DeepSeek 的 reasoning_content）。
         tool_calls: 模型请求调用的工具，每项是 Chat Completions 的 tool_call 对象。
         finish_reason: 结束原因。"tool_calls" 表示想调工具，"stop" 表示说完了，
             "length" 表示撞到输出上限被截断。为 None 时按 tool_calls 自动推导。
@@ -76,6 +77,7 @@ class ScriptStep:
     """
 
     text: str = ""
+    reasoning: str = ""
     tool_calls: tuple[dict[str, Any], ...] = ()
     finish_reason: str | None = None
     usage: dict[str, Any] | None = None
@@ -164,6 +166,7 @@ def parse_script(raw: Any) -> list[ScriptStep | FaultStep]:
         steps.append(
             ScriptStep(
                 text=item.get("text", ""),
+                reasoning=item.get("reasoning", ""),
                 tool_calls=tuple(calls),
                 finish_reason=item.get("finish_reason"),
                 usage=usage,
@@ -211,6 +214,10 @@ def export_script(captures: list[Any]) -> list[dict[str, Any]]:
         content = message.get("content")
         if content:
             step["text"] = content
+
+        reasoning = message.get("reasoning_content")
+        if reasoning:
+            step["reasoning"] = reasoning
 
         calls = message.get("tool_calls") or []
         if calls:
@@ -298,6 +305,12 @@ def roundtrip_check(
         expected_text = message.get("content") or ""
         if step.text != expected_text:
             problems.append(f"第 {position} 条：文本 {expected_text!r} 往返后变成 {step.text!r}")
+
+        expected_reasoning = message.get("reasoning_content") or ""
+        if step.reasoning != expected_reasoning:
+            problems.append(
+                f"第 {position} 条：推理文本 {expected_reasoning!r} 往返后变成 {step.reasoning!r}"
+            )
 
         expected_finish = choice.get("finish_reason")
         actual_finish = step.resolved_finish_reason()

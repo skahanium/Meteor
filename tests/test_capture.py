@@ -283,3 +283,10 @@ class TestToolsAndModelInvalidation:
         assert ledger["cache_hit_rate"] == 0.75
         rendered = render([c])
         assert "缓存命中 150（75.0%）" in rendered
+
+
+def test_message_text_displays_reasoning_content() -> None:
+    msg = {"role": "assistant", "reasoning_content": "先想一步", "content": "再回答"}
+    text = message_text(msg)
+    assert "[思考] 先想一步" in text
+    assert "再回答" in text

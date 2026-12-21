@@ -287,6 +287,10 @@ def message_text(message: dict[str, Any]) -> str:
     """
     parts: list[str] = []
 
+    reasoning = message.get("reasoning_content")
+    if isinstance(reasoning, str) and reasoning:
+        parts.append(f"[思考] {reasoning}")
+
     content = message.get("content")
     if isinstance(content, str) and content:
         parts.append(content)
