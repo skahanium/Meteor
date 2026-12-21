@@ -182,6 +182,10 @@ class FakeModel:
         )
         self._thread.start()
 
+    def wait_for_stop(self, timeout: float) -> bool:
+        """等待服务器停止信号，超时返回 False，收到停止信号返回 True。"""
+        return self._stop_event.wait(timeout)
+
     def stop(self) -> None:
         self._stop_event.set()
         if self._server is not None:
@@ -352,7 +356,7 @@ def _make_handler(fake: FakeModel) -> type[BaseHTTPRequestHandler]:
             try:
                 if step.fault == "timeout":
                     # 挂住不回：调用方必须在超时后自己放弃；服务器停止时立即唤醒。
-                    if fake._stop_event.wait(step.seconds):
+                    if fake.wait_for_stop(step.seconds):
                         return
                     self._send_json(504, {"error": {"message": "timeout", "type": "timeout"}})
                 elif step.fault == "http_error":

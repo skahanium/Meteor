@@ -274,7 +274,8 @@ class TestConcurrencyStrict:
 
         with FakeModel(script) as fake:
             with concurrent.futures.ThreadPoolExecutor(max_workers=count) as pool:
-                results = list(pool.map(lambda _: worker(fake), range(count)))
+                futures = [pool.submit(worker, fake) for _ in range(count)]
+                results = [future.result() for future in futures]
             captures = list(fake.captures)
 
         assert sorted(results) == sorted(f"step-{i}" for i in range(count))
