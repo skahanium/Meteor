@@ -1,0 +1,92 @@
+"""智能体运行期句柄（AgentHandle）与单轮执行结果（RunResult）。
+
+``AgentSpec``（在 ``types.py``）是静态声明；``AgentHandle``（在这里）把规格与运行期
+协作对象（模型、工具表、事件日志、上下文装配器、事件流、取消令牌）绑定在一起，
+作为 ``run_agent(agent)`` 的唯一核心参数（原则 6 / ADR-0004）。
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import TypeVar
+
+from meteor.agent.events import EventStream, build_snapshot
+from meteor.cancel import CancelToken
+from meteor.context.assembler import ContextAssembler, DefaultContextAssembler
+from meteor.context.log import EventLog, InMemoryLog
+from meteor.model.base import ModelProvider
+from meteor.tools.base import ToolRegistry
+from meteor.tools.truncate import DEFAULT_MAX_OUTPUT_CHARS
+from meteor.types import (
+    AgentSnapshot,
+    AgentSpec,
+    AgentStatus,
+    LogEvent,
+    Message,
+    Usage,
+    UserMessageEvent,
+)
+
+__all__ = ["AgentHandle", "RunResult"]
+
+_E = TypeVar("_E", bound=LogEvent)
+
+
+@dataclass(frozen=True)
+class RunResult:
+    """一次 ``run_agent`` 调用的最终结果摘要。"""
+
+    turn_id: str
+    text: str
+    finish_reason: str
+    steps: int
+    usage: Usage
+    cancelled: bool = False
+
+
+@dataclass
+class AgentHandle:
+    """运行中的单个智能体（单智能体 = 树里只有一个节点）。"""
+
+    id: str
+    spec: AgentSpec
+    model: ModelProvider
+    tools: ToolRegistry
+    parent_id: str | None = None
+    log: EventLog = field(default_factory=InMemoryLog)
+    assembler: ContextAssembler = field(default_factory=DefaultContextAssembler)
+    events: EventStream = field(default_factory=EventStream)
+    cancel: CancelToken = field(default_factory=CancelToken)
+    max_output_chars: int = DEFAULT_MAX_OUTPUT_CHARS
+
+    status: AgentStatus = field(default="idle", init=False)
+    step: int = field(default=0, init=False)
+    active_tool_calls: tuple[str, ...] = field(default=(), init=False)
+
+    def record(self, event: _E) -> _E:
+        """先记日志再发事件，保证日志序号与对外事件严格一致。"""
+        stamped = self.log.append(event)
+        self.events.emit(stamped)
+        return stamped
+
+    def add_user_message(self, text: str) -> UserMessageEvent:
+        """向会话日志写入一条用户输入事件并广播给前端。"""
+        return self.record(
+            UserMessageEvent(
+                agent_id=self.id,
+                parent_id=self.parent_id,
+                message=Message.user(text),
+            )
+        )
+
+    def snapshot(self) -> AgentSnapshot:
+        """生成当前智能体状态快照（ADR-0011 要求 3）。"""
+        return build_snapshot(
+            agent_id=self.id,
+            parent_id=self.parent_id,
+            name=self.spec.name,
+            log=self.log,
+            status=self.status,
+            step=self.step,
+            active_tool_calls=self.active_tool_calls,
+        )
