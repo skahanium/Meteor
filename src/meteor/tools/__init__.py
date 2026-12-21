@@ -1,13 +1,32 @@
-"""工具层：工具接口定义、手写 JSON Schema 校验、输出截断与统一执行管道。
+"""工具层：工具接口定义、手写 JSON Schema 校验、输出截断、执行管道与内置原语。
 
 核心立场（解耦地图 #3 / #4）：**安全与规范在管道里，不在工具里**。
 内置原语与未来自造工具（L2）、MCP 工具共用同一条执行管道。
 """
 
 from meteor.tools.base import Tool, ToolContext, ToolExecute, ToolRegistry, ToolResult
+from meteor.tools.bash import BASH_SCHEMA, DEFAULT_BASH_TIMEOUT, MAX_BASH_TIMEOUT, make_bash_tool
 from meteor.tools.pipeline import execute_tool_call
+from meteor.tools.read_file import (
+    DEFAULT_READ_LIMIT,
+    MAX_READ_LIMIT,
+    READ_FILE_SCHEMA,
+    make_read_file_tool,
+)
+from meteor.tools.shell import (
+    PosixBashProvider,
+    ShellProvider,
+    WindowsPowerShellProvider,
+    default_shell_provider,
+)
 from meteor.tools.truncate import DEFAULT_MAX_OUTPUT_CHARS, truncate_output
 from meteor.tools.validate import validate_args
+
+
+def create_builtin_registry(shell: ShellProvider | None = None) -> ToolRegistry:
+    """创建 M1 阶段的内置最小原语注册表（``read_file`` + ``bash``，顺序稳定）。"""
+    return ToolRegistry((make_read_file_tool(), make_bash_tool(shell=shell)))
+
 
 __all__ = [
     "Tool",
@@ -19,4 +38,17 @@ __all__ = [
     "truncate_output",
     "validate_args",
     "execute_tool_call",
+    "ShellProvider",
+    "PosixBashProvider",
+    "WindowsPowerShellProvider",
+    "default_shell_provider",
+    "DEFAULT_READ_LIMIT",
+    "MAX_READ_LIMIT",
+    "READ_FILE_SCHEMA",
+    "make_read_file_tool",
+    "DEFAULT_BASH_TIMEOUT",
+    "MAX_BASH_TIMEOUT",
+    "BASH_SCHEMA",
+    "make_bash_tool",
+    "create_builtin_registry",
 ]
