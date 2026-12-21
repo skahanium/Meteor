@@ -8,19 +8,17 @@
 |---|---|---|
 | 准备 | 项目骨架、工具链、文档体系 | 已完成 |
 | M0 | 假模型服务器 + 请求抓包 + 重放 | **已完成** |
-| M1 | 最小循环 + 一个工具 + 流式输出 + 取消 | 未开始 |
+| M1 | 最小循环 + 最小原语（bash / read_file）+ DeepSeek 流式 + 取消 | 未开始 |
 | M2 | 事件日志 + 恢复 | 未开始 |
 | M3 | 工具管道 + 权限规则 + 审批 | 未开始 |
 | M4 | 上下文装配 + 压缩 | 未开始 |
 | M5 | 可靠性：重试、预算、中断、截断保护、可逆性 | 未开始 |
-| M6 | hooks → skills → MCP；拦截第 2 级（操作系统沙箱） | 未开始 |
+| M6 | hooks → skills → MCP；拦截第 2 级（macOS Seatbelt + 降级验证） | 未开始 |
 | M7 | 多智能体完整；自造工具 L2；拦截第 3 级接口 | 未开始 |
 
 ## 每个阶段做什么、学什么
 
 ### M0 · 假模型与抓包
-
-施工计划见 [`notes/m0-plan.md`](../notes/m0-plan.md)。
 
 **做什么**：实现一个假的 Chat Completions 服务器（按剧本回复、录制每个请求），
 加上一个能打印"模型这一轮看到了什么"的工具。
@@ -33,10 +31,10 @@
 **交付**（2026-12-20 完成）：
 
 - `script.py`：剧本加载与校验、导出、往返自检；
-- `fake_model.py`：非流式与流式回复、抓包、五种故障；
-- `capture.py`：X 光渲染器（前缀对比、token 账本）；
-- 120 个测试，类型检查 error 0 / warning 0；
-- 长期文档：[测试指南](../30-guide/testing.md)；
+- `fake_model.py`：非流式与流式回复（含流式故障）、原子并发序号、前缀缓存模拟与 usage 覆盖、抓包；
+- `capture.py`：X 光渲染器（含 `tools`/`model` 前缀失效检测、缓存命中率账本）；
+- 138 个测试（全套 ~1.6s），类型检查 error 0 / warning 0；
+- 长期文档：[测试指南](30-guide/testing.md)；
 - 原理 02 的实验数据换成了 Meteor 自己的抓包。
 
 **额外要求**：抓包必须记录 usage 的**缓存拆分**（缓存读取 / 缓存写入 / 未命中）。
@@ -45,7 +43,7 @@
 
 ### M1 · 最小循环
 
-**做什么**：`run_agent` 循环 + 一个 bash 工具 + 流式输出 + `asyncio` 取消 + 终端 REPL。
+**做什么**：`run_agent` 循环 + `bash` 与 `read_file` 最小原语（[ADR-0016](20-design/decisions/0016-core-tool-surface.md)）+ DeepSeek Chat Completions 适配器（含 `ReasoningBlock`、`cache_key`、回环绕过代理，[ADR-0002](20-design/decisions/0002-first-model-protocol.md)）+ 流式输出 + `asyncio` 取消 + 终端 REPL。
 手写参数校验。同时做 JSON 模式作为第二个事件消费者（见 [ADR-0011](20-design/decisions/0011-frontend-architecture.md)）。
 
 **目标**：循环能一屏读完，并且**从第一天就是"每个智能体一个循环"的形状**。
@@ -61,8 +59,8 @@
 
 ### M3 · 工具管道与权限
 
-**做什么**：完整的工具管道（校验 → 权限 → 执行 → 截断 → 记录）、
-收窄（控制传给子进程什么）、判定（allow / deny / ask）、审批接缝（失效即拒绝）。
+**做什么**：补齐结构化写原语（`write_file` / `edit_file`）、完整的工具管道（校验 → 权限 → 执行 → 截断 → 记录）、
+收窄（控制传给子进程什么）、判定（allow / deny / ask）、`bash` 二段式显式授权接缝、审批接缝（失效即拒绝）。
 
 **学到**：拦截与恢复各管什么（[能力边界](20-design/boundary.md)）；
 第 1 级为什么可靠、它做不到什么。
@@ -78,8 +76,9 @@
 
 **做什么**：系统提示分段、工具输出截断策略、上下文清理的**机制**（标记、清扫、活锁检测、摘要事件）。
 
-**M4 要先做一个小实验**：用假模型和脚本化模型，对同一任务比较"框架按阈值清理"与"模型自管"
-的完成率、轮数、token 成本。**这个实验的结果决定 [ADR-0014](20-design/decisions/0014-context-edit-scheduling.md)
+**M4 要先做一个 2×2 小实验**：用支持前缀缓存模拟的假模型与 DeepSeek，对同一任务比较
+"清扫决策（LazySweep vs 模型自管）× 标记来源（确定性规则标记 vs 模型显式标记）"的完成率、轮数、
+**带缓存拆分的真实输入成本**与活锁次数。**这个实验的结果决定 [ADR-0014](20-design/decisions/0014-context-edit-scheduling.md)
 里"由谁做"的结论**——现在它是待定的。
 
 **学到**：前缀稳定与缓存；清理为什么不删历史（[原理 02](10-concepts/02-context-assembly.md)）。
@@ -102,7 +101,7 @@
 
 ### M6 · 扩展与沙箱
 
-**做什么**：hooks、skills、MCP 支持；拦截第 2 级（操作系统沙箱，按平台）。
+**做什么**：hooks、skills、MCP 支持；统一 `SandboxProvider` 接口 + 主平台（macOS Seatbelt）完整实现与逃逸测试，其他平台验证自动降级到第 1 级并明确提示（[ADR-0007](20-design/decisions/0007-sandbox-stages.md)）。
 
 **做 skills 时注意**（来自调研）：技能库常常没用——一项覆盖 54 种设置的研究里，
 只有 9 种有显著改善。三个条件必须同时满足：路由、遵循、范围。
@@ -121,7 +120,8 @@
 
 **额外要求**：
 
-- **独立写目录**：子智能体写 `.meteor/agents/<id>/`，父智能体是唯一能写工作区的角色
+- **两档写隔离**：默认档（研究/文档）写 `.meteor/agents/<id>/`；工程档（改代码并自跑测试）用独立 `git worktree`（`.meteor/worktrees/<id>/`）；
+  无论哪一档，父智能体都是唯一能写主工作区的角色，审查后合并
   （[ADR-0004](20-design/decisions/0004-multi-agent-first-class.md) 的"并发与写目录"）；
 - **回传格式**：结果 + 关键依据 + 改动清单；
 - **委派工具的描述要劝阻滥用**（[ADR-0004](20-design/decisions/0004-multi-agent-first-class.md) 的"委派的成本"）：

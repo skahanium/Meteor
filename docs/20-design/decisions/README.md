@@ -54,16 +54,17 @@ ADR 是一篇短文档，记录一个**长期影响代码结构的决定**：
 | 编号 | 标题 | 状态 |
 |---|---|---|
 | [0001](0001-architecture-baseline.md) | 架构基线：取四家之长，不照搬任何一家 | 已定稿 |
-| [0002](0002-first-model-protocol.md) | 第一个模型适配器做 Chat Completions | 已定稿 |
+| [0002](0002-first-model-protocol.md) | 第一个模型适配器做 Chat Completions（DeepSeek 优先，暂缓本地模型） | 已定稿 |
 | [0003](0003-python-and-dependencies.md) | Python + 零 AI 框架，但用成熟的基础库 | 已定稿 |
-| [0004](0004-multi-agent-first-class.md) | 多智能体是一等公民（含委派成本、并发写目录） | 已定稿 |
+| [0004](0004-multi-agent-first-class.md) | 多智能体是一等公民（含委派成本、两档写隔离） | 已定稿 |
 | [0005](0005-self-built-tools.md) | 自造工具的四个层级与边界 | 已定稿 |
 | [0006](0006-trust-boundary.md) | 边界内完全信任模型（含提示注入、判定失效语义） | 已定稿 |
 | [0007](0007-sandbox-stages.md) | 拦截按"谁来强制"分三级，workspace-write 为默认 | 已定稿 |
 | [0008](0008-log-is-source-of-truth.md) | 日志是唯一事实来源，上下文是投影 | 已定稿 |
 | [0009](0009-docs-first.md) | 文档驱动开发 | 已定稿 |
 | [0011](0011-frontend-architecture.md) | 前端架构：核心只发事件，REPL 先行、TUI 后补 | 已定稿 |
-| [0014](0014-context-edit-scheduling.md) | 上下文清理：什么时候做（已定）；由谁做（**待 M4 实测**） | 部分待定 |
+| [0014](0014-context-edit-scheduling.md) | 上下文清理：标记分层与清扫时机（已定）；由谁做（**待 M4 实测**） | 部分待定 |
+| [0016](0016-core-tool-surface.md) | 核心工具面：最小结构化原语 + Shell 逃生舱 | 已定稿 |
 
 编号 0010、0012、0013、0015 曾存在，后被并入其他文档（0010→0003，
 0012 和 0015→0004，0013→0006）。**编号不复用。**

@@ -140,6 +140,14 @@ macOS 用 Seatbelt，Linux 用 Landlock / bubblewrap，Windows 用受限令牌 +
 **判定与沙箱各管一段**：判定管"这次操作该不该做"，沙箱管"这个进程实际上能碰什么"。
 只有判定，进程仍可能绕过；只有沙箱，模型会不断撞墙而不知道原因。
 
+**结构化原语与 `bash` 的审批配合**（详见 [ADR-0016](decisions/0016-core-tool-surface.md)）：
+
+- 对 `read_file` / `write_file` / `edit_file`：参数里直接带路径，进程内判定在执行前精确给出 allow / deny / ask；
+- 对 `bash`：**不假装能靠字符串解析防绕过，也不幻想在子进程跑一半时暂停弹窗**——
+  `bash` 启动时由沙箱静态限定在工作区与临时目录内；越界被拒后（或模型已知需越界时），
+  模型通过 `grant_paths` / `grant_hosts` 等显式字段申请**具体值**的一次性授权，
+  获批后由 harness 在本次子进程沙箱规则中临时放行，不扩大永久规则。
+
 ### 限制多严：三档模式
 
 | 模式 | 含义 |
@@ -223,18 +231,18 @@ Meteor 的规定（详见 [ADR-0006](decisions/0006-trust-boundary.md) 的"判�
 
 # 附
 
-## 七、跨平台
+## 七、跨平台（轻层跨平台 + 沙箱分批落地）
 
-| 事项 | macOS / Linux | Windows |
-|---|---|---|
-| 沙箱后端 | Seatbelt / Landlock、bubblewrap | 受限令牌 + ACL |
-| 执行命令的 shell | bash | PowerShell |
-| 文件锁 | `fcntl` | 需要别的办法（`msvcrt` 或锁文件） |
-| 杀进程树 | `killpg` | `taskkill /T` |
-| 凭证文件权限 | `chmod 0600`（只有本人可读写） | ACL 访问控制列表（`chmod` 在 Windows 上无意义） |
-| 路径大小写 | 敏感（通常） | 不敏感 |
+| 事项 | macOS / Linux | Windows | 落地节奏 |
+|---|---|---|---|
+| 沙箱后端 | macOS Seatbelt / Linux Landlock、bubblewrap | 受限令牌 + ACL | M6 先打透 **macOS Seatbelt**；Linux / Windows 降级到第 1 级并明确告知，留作后续扩展 |
+| 执行命令的 shell | bash | PowerShell | M1 抽象提供者 |
+| 文件锁 | `fcntl` | `msvcrt` 或锁文件 | M2 留平台接缝 |
+| 杀进程树 | `killpg` | `taskkill /T` | M1/M5 留平台接缝 |
+| 凭证文件权限 | `chmod 0600`（只有本人可读写） | ACL 访问控制列表 | M1/M3 留平台接缝 |
+| 路径大小写 | 敏感（通常） | 不敏感 | 第一天起统一 `pathlib` |
 
-架构上**第一天就抽象掉**这些差异，否则后补会改得很痛。
+轻层差异在架构上**第一天就抽象掉**，重型平台沙箱则按主平台先行、其余显式降级，不拖慢核心主线。
 
 ## 八、这份边界的由来
 

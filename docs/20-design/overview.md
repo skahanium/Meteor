@@ -52,11 +52,16 @@ class ModelProvider(Protocol):
         self, request: ModelRequest, cancel: CancelToken
     ) -> AsyncIterator[ModelStreamEvent]: ...
 
+# 消息内容块（推理块作为一等公民，适配 DeepSeek 等 2026 推理模型）
+ContentBlock = TextBlock | ReasoningBlock | ToolCallBlock | ToolResultBlock
+
 @dataclass(frozen=True)
 class ModelRequest:
     system: tuple[SystemSection, ...]   # 稳定前缀，分段
-    messages: tuple[Message, ...]       # 只追加的历史（投影结果）
-    tools: tuple[ToolSpec, ...]         # 工具说明书
+    messages: tuple[Message, ...]       # 只追加的历史（投影结果，含 ContentBlock）
+    tools: tuple[ToolSpec, ...]         # 工具说明书（最小结构化原语 + 自造工具）
+    cache_key: str | None = None        # 会话/智能体缓存亲和标识
+    cache_breakpoints: tuple[int, ...] = ()  # 建议缓存断点（供支持的厂商使用）
 ```
 
 换厂商 = 换个实现，循环一行都不用改。
@@ -159,8 +164,9 @@ class AgentHandle:        # 运行中的智能体
    这是用子智能体的首要理由（隔离上下文）；
 4. **边界与预算沿树继承**：子节点的边界 = 父边界 ∩ 子规格，**永远不能更宽**；
    预算有树级总量和每节点上限；取消向下传播；
-5. **每个智能体有独立的写目录**：根智能体写工作区，子智能体写 `.meteor/agents/<id>/`；
-   父智能体是唯一能写工作区的角色，负责合并子智能体的产出
+5. **子智能体采用两档写隔离**：默认档（研究/文档型）写 `.meteor/agents/<id>/`；
+   工程档（改代码并自跑测试，需父节点显式委派）在 Git 仓库下使用独立 `.meteor/worktrees/<id>/`；
+   无论哪一档，父智能体都是唯一能写主工作区的角色，负责审查并合并产出
    （见 [ADR-0004](decisions/0004-multi-agent-first-class.md) 的"并发与写目录"）；
 6. **委派有成本**：子智能体返回"结果 + 关键依据 + 改动清单"，
    委派工具的描述要劝阻在短任务上滥用（见 [ADR-0004](decisions/0004-multi-agent-first-class.md) 的"委派的成本"）。

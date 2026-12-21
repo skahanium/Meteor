@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 600" width="880" height="600" role="img" aria-labelledby="t d">
   <title id="t">多智能体树</title>
-  <desc id="d">根智能体在左，通过委派派生三个子智能体。子智能体各写自己的私有目录，回传结果、关键依据和改动清单。边界、预算、日志沿连线继承，只窄不宽；取消沿连线向下传播。</desc>
+  <desc id="d">根智能体在左，通过委派派生三个子智能体。子智能体按两档写隔离（私有目录或独立 worktree），回传结果、关键依据和改动清单。边界、预算、日志沿连线继承，只窄不宽；取消沿连线向下传播。</desc>
   <defs>
     <marker id="dl" viewBox="0 0 10 10" refX="5" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0 L10 5 L0 10z" fill="#8250df"/></marker>
     <marker id="bk" viewBox="0 0 10 10" refX="5" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0 L10 5 L0 10z" fill="#0969da"/></marker>
@@ -31,14 +31,14 @@
 
     <!-- 子智能体 -->
     <rect x="440" y="92" width="230" height="88" rx="8" fill="#fff8c5" stroke="#d4a72c" stroke-width="1.5"/>
-    <text x="458" y="120" font-size="14" font-weight="600" fill="#9a6700">子智能体 A</text>
+    <text x="458" y="120" font-size="14" font-weight="600" fill="#9a6700">子智能体 A（默认档）</text>
     <text x="458" y="142" font-size="12" fill="#1f2328">写：.meteor/agents/A/</text>
-    <text x="458" y="162" font-size="12" fill="#57606a">默认只读 + 仅工作区</text>
+    <text x="458" y="162" font-size="12" fill="#57606a">研究/文档 · 只读工作区</text>
 
     <rect x="440" y="222" width="230" height="88" rx="8" fill="#fff8c5" stroke="#d4a72c" stroke-width="1.5"/>
-    <text x="458" y="250" font-size="14" font-weight="600" fill="#9a6700">子智能体 B</text>
-    <text x="458" y="272" font-size="12" fill="#1f2328">写：.meteor/agents/B/</text>
-    <text x="458" y="292" font-size="12" fill="#57606a">父节点显式放宽</text>
+    <text x="458" y="250" font-size="14" font-weight="600" fill="#9a6700">子智能体 B（工程档）</text>
+    <text x="458" y="272" font-size="12" fill="#1f2328">写：.meteor/worktrees/B/</text>
+    <text x="458" y="292" font-size="12" fill="#57606a">独立 worktree 改码并自测</text>
 
     <rect x="440" y="352" width="230" height="88" rx="8" fill="#fff8c5" stroke="#d4a72c" stroke-width="1.5"/>
     <text x="458" y="380" font-size="14" font-weight="600" fill="#9a6700">子智能体 C</text>
