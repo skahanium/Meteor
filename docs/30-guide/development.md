@@ -59,6 +59,7 @@ pdm run meteor -p "看看目录里有什么" --json   # 单次任务，输出 JS
 | `pdm add -d pytest` | 加一个开发依赖（`-d` = dev group） |
 | `pdm remove <包名>` | 删依赖 |
 | `pdm run pytest` | 在项目环境里跑测试 |
+| `pdm run basedpyright` | 全项目类型检查（提交前要求 0 errors / 0 warnings） |
 | `pdm run pytest -v tests/test_agent_loop.py` | 只跑一个测试文件 |
 | `pdm run meteor` | 启动终端 REPL（等价于 `pdm run python -m meteor`） |
 | `pdm run meteor -p "任务"` | 单次任务模式 |
@@ -84,8 +85,11 @@ pdm run meteor -p "看看目录里有什么" --json   # 单次任务，输出 JS
 编辑器（Zed 用 basedpyright）会对 Python 做类型检查。命令行跑完整的 basedpyright：
 
 ```bash
-basedpyright        # 全项目类型检查；提交前要求 0 errors / 0 warnings
+pdm run basedpyright        # 全项目类型检查；提交前要求 0 errors / 0 warnings
 ```
+
+`basedpyright` 是 dev 依赖（`pdm add -G dev basedpyright`），`pdm install` 会一并装上。
+它自带 Node 运行时（依赖 `nodejs-wheel-binaries`），**不需要系统里另装 Node**。
 
 只查语法时用标准库即可：
 
@@ -155,6 +159,18 @@ A：pdm 会用它能找到的解释器。可以用 `pdm python install 3.13` 让
 **Q：`use_uv` 提示实验性功能？**
 A：正常。pdm 的 uv 集成目前标注为实验性（原因见
 [ADR-0003](../20-design/decisions/0003-python-and-dependencies.md) 的"项目管理"一节），当前版本工作正常。
+
+**Q：装依赖特别慢，或者 `uv tool run basedpyright` 超时？**
+A：先看 pdm 用的是哪个源——`pdm config pypi.url`。本机配的是清华源
+（`https://pypi.tuna.tsinghua.edu.cn/simple`），**国内源不经过代理**，实测装
+`basedpyright` + 它的 Node 运行时只要几秒。反过来，官方源（`pypi.org` /
+`registry.npmjs.org`）在这个网络下要走代理才稳，直接连会掉到几十 KB/s。
+所以：**国内源别开代理，官方源必须开代理**，混用会互相拖慢。
+
+**Q：`npx basedpyright` 报出上千个"假"类型错误，连 `dataclass` 都判错？**
+A：那是 `~/.npm/_npx/` 里留下了一份**没下完的残缺包**（标准库存根不全，缺 `typing.pyi`）。
+判断依据：真实类型错误不会涉及标准库本身，错误数也不会上千。
+删掉对应的缓存目录重装；本项目不需要 `npx`——`pdm run basedpyright` 自带完整存根。
 
 **Q：怎么临时加一个依赖试试，不写进 `pyproject.toml`？**
 A：`pdm run pip install <包名>`（仅用于试验；确定要用就 `pdm add`）。
