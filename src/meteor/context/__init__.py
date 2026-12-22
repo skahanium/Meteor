@@ -10,6 +10,7 @@ from meteor.context.assembler import (
     ContextAssembler,
     DefaultContextAssembler,
 )
+from meteor.context.fork import ForkError, ForkPoint, ForkView
 from meteor.context.recovery import validate_log
 from meteor.context.log import (
     LOG_HEADER_MARKER,
@@ -30,6 +31,9 @@ __all__ = [
     "LogCorruptedError",
     "LOG_HEADER_MARKER",
     "validate_log",
+    "ForkPoint",
+    "ForkView",
+    "ForkError",
     "DEFAULT_IDENTITY_PROMPT",
     "ContextAssembler",
     "DefaultContextAssembler",

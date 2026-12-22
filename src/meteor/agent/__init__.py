@@ -6,6 +6,7 @@
 """
 
 from meteor.agent.events import EventListener, EventStream, build_snapshot
+from meteor.agent.fork import ForkedAgent, fork_agent
 from meteor.agent.handle import AgentHandle, RunResult
 from meteor.agent.loop import run_agent
 from meteor.agent.recovery import RecoveryError, RestoredAgent, restore_agent
@@ -18,6 +19,8 @@ __all__ = [
     "RunResult",
     "run_agent",
     "restore_agent",
+    "fork_agent",
+    "ForkedAgent",
     "RecoveryError",
     "RestoredAgent",
 ]

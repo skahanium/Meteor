@@ -1,0 +1,265 @@
+"""分叉：从某条事件起投影另一条路径（M2-5 / ADR-0017）。
+
+**分叉 = 复制前缀 + 后续独立追加**。原日志一字不动——ADR-0017 选的就是这条路：
+每个会话文件永远是一条干净的线性历史，不引入分支索引，
+于是恢复、审计、投影的代码一行都不用为分支特判。
+
+两种用法：
+
+* ``new_session=True``（默认）：把前缀复制进一个**新会话目录**，返回的句柄写新日志。
+  原会话可以继续跑，新会话独立演进。
+* ``new_session=False``：不落盘，返回一个只读 ``ForkView`` 上的句柄——
+  适合"先试着跑一轮看看"，不想要就不要。
+
+**分叉点必须落在干净边界上。** 截断到一半的 turn 会留下悬空 ``tool_call_id``
+或没有收尾的 turn——带着这样的历史继续对话，多数厂商会直接拒绝整个请求。
+所以两种模式都在建任何东西**之前**校验前缀，不干净就报清晰错误并提示改用
+turn 边界（``before_user_message``）。
+
+复制源只读（``FileSessionLog`` 打开已存在的文件，复制只读它的内存镜像）；
+复制后再校验一次并与原前缀逐条比对，漏事件或顺序错都会当场发现。
+"""
+
+from __future__ import annotations
+
+import shutil
+from dataclasses import dataclass
+from pathlib import Path
+
+from meteor.agent.events import EventStream
+from meteor.agent.handle import AgentHandle
+from meteor.context.assembler import ContextAssembler, DefaultContextAssembler
+from meteor.context.fork import ForkError, ForkPoint, ForkView
+from meteor.context.log import FileSessionLog
+from meteor.context.recovery import validate_log
+from meteor.model.base import ModelProvider
+from meteor.session import SessionInfo, new_session
+from meteor.tools.base import ToolRegistry
+from meteor.tools.truncate import DEFAULT_MAX_OUTPUT_CHARS
+from meteor.types import AgentSpec, Boundary, LogEvent
+
+__all__ = ["ForkedAgent", "fork_agent"]
+
+
+@dataclass(frozen=True)
+class ForkedAgent:
+    """分叉出的句柄与它的来源信息。
+
+    与 ``RestoredAgent`` 同样的理由：返回的不只是一个句柄，还要让调用方
+    知道"我在哪条分支上"（``fork_point`` / ``base_session_id``），
+    以及关掉自己打开的日志文件。
+    """
+
+    agent: AgentHandle
+    #: 分叉出的新会话身份；``new_session=False`` 时为 None（未落盘）。
+    session: SessionInfo | None
+    base_session_id: str
+    fork_point: ForkPoint
+    #: 复制进新日志的事件条数（未落盘时是视图里的条数）。
+    copied_events: int
+    #: 打开日志时产生的告警（尾部半行等）。
+    warnings: tuple[str, ...] = ()
+
+    @property
+    def agent_id(self) -> str:
+        return self.agent.id
+
+    @property
+    def session_id(self) -> str | None:
+        """新会话 id；未落盘时为 None。"""
+        return self.session.session_id if self.session is not None else None
+
+    def close(self) -> None:
+        """关闭新日志文件（未落盘时无操作；重复调用安全）。"""
+        log = self.agent.log
+        if isinstance(log, FileSessionLog):
+            log.close()
+
+    def __enter__(self) -> AgentHandle:
+        return self.agent
+
+    def __exit__(self, *exc_info: object) -> None:
+        self.close()
+
+
+def fork_agent(
+    base: SessionInfo,
+    fork_point: ForkPoint,
+    *,
+    model: ModelProvider,
+    tools: ToolRegistry,
+    spec: AgentSpec | None = None,
+    agent_id: str = "root",
+    events: EventStream | None = None,
+    assembler: ContextAssembler | None = None,
+    max_output_chars: int = DEFAULT_MAX_OUTPUT_CHARS,
+    new_session: bool = True,
+    state_dir: Path | None = None,
+    session_id: str | None = None,
+) -> ForkedAgent:
+    """从 ``base`` 会话分叉出一条新路径。
+
+    Args:
+        base: 源会话身份（原日志不会被修改）。
+        fork_point: 分叉点（按 ``seq`` 或按第 N 条用户消息）。
+        model: 模型提供者。
+        tools: 工具注册表。
+        spec: 智能体规格；缺省时沿用源会话的 model / workspace。
+        agent_id: 分叉出的智能体 id。
+        events: 事件流；缺省新建。
+        assembler: 上下文投影器；缺省 ``DefaultContextAssembler``。
+        max_output_chars: 工具输出截断上限。
+        new_session: 为真时把前缀复制进一个新会话目录（后续写入新日志）；
+            为假时只返回一个只读视图上的句柄，不落盘。
+        state_dir: 新会话的状态目录；缺省沿用源会话所在的状态目录。
+        session_id: 显式指定新会话 id；缺省自动生成。
+
+    Returns:
+        ``ForkedAgent``：``.agent`` 是可继续对话的句柄，``.session`` 是新会话身份
+        （未落盘时为 None）。用 ``with`` 或 ``.close()`` 关闭新日志。
+
+    Raises:
+        ForkError: 分叉点越界，或前缀不干净（截断在 turn 中间）。
+        meteor.session.SessionError: 新会话 id 已被占用，或会话目录落在工作区之内。
+        meteor.context.log.SessionLogError: 源日志格式版本不匹配或中间行损坏。
+    """
+    source = FileSessionLog(Path(base.events_path), create=False)
+    try:
+        prefix = fork_point.resolve(source.all_events())
+    finally:
+        source.close()
+
+    # 先校验再建任何东西：半成品会话目录会被 list_sessions 当成有效会话。
+    _reject_unclean_prefix(prefix, base=base, fork_point=fork_point)
+
+    resolved_spec = spec if spec is not None else _spec_from_base(base, agent_id)
+    stream = events if events is not None else EventStream()
+    ctx = assembler if assembler is not None else DefaultContextAssembler()
+
+    if not new_session:
+        view = ForkView(prefix)
+        handle = AgentHandle(
+            id=agent_id,
+            spec=resolved_spec,
+            model=model,
+            tools=tools,
+            log=view,
+            events=stream,
+            assembler=ctx,
+            max_output_chars=max_output_chars,
+        )
+        return ForkedAgent(
+            agent=handle,
+            session=None,
+            base_session_id=base.session_id,
+            fork_point=fork_point,
+            copied_events=len(prefix),
+        )
+
+    info = _create_fork_session(base, resolved_spec, state_dir=state_dir, session_id=session_id)
+    log = FileSessionLog(info.events_path)
+    try:
+        _copy_prefix(log, prefix, base=base, fork_point=fork_point)
+    except BaseException:
+        # 复制失败不能留下半成品会话目录：那会被 list_sessions 当成有效会话。
+        log.close()
+        shutil.rmtree(info.path, ignore_errors=True)
+        raise
+
+    handle = AgentHandle(
+        id=agent_id,
+        spec=resolved_spec,
+        model=model,
+        tools=tools,
+        log=log,
+        events=stream,
+        assembler=ctx,
+        max_output_chars=max_output_chars,
+    )
+    return ForkedAgent(
+        agent=handle,
+        session=info,
+        base_session_id=base.session_id,
+        fork_point=fork_point,
+        copied_events=len(prefix),
+        warnings=tuple(log.warnings),
+    )
+
+
+def _reject_unclean_prefix(
+    prefix: tuple[LogEvent, ...], *, base: SessionInfo, fork_point: ForkPoint
+) -> None:
+    """前缀必须能继续对话：悬空 ``tool_call_id`` 与半轮都要拒绝。"""
+    problems = validate_log(prefix)
+    if not problems:
+        return
+    raise ForkError(
+        f"分叉点不干净：{fork_point.describe()}（源会话 {base.session_id!r}）"
+        + f"截断出的前缀有 {len(problems)} 个问题，会留下悬空 tool_call_id 或半轮：\n"
+        + "\n".join(f"  - {item}" for item in problems)
+        + "\n请改用 turn 边界，例如 ForkPoint.before_user_message(N)。"
+    )
+
+
+def _create_fork_session(
+    base: SessionInfo,
+    spec: AgentSpec,
+    *,
+    state_dir: Path | None,
+    session_id: str | None,
+) -> SessionInfo:
+    """为分叉建一个新会话目录（默认与源会话同属一个状态目录）。"""
+    resolved_state = state_dir if state_dir is not None else base.path.parent.parent
+    return new_session(
+        model=spec.model,
+        workspace=spec.boundary.workspace,
+        state_dir=resolved_state,
+        session_id=session_id,
+    )
+
+
+def _copy_prefix(
+    log: FileSessionLog,
+    prefix: tuple[LogEvent, ...],
+    *,
+    base: SessionInfo,
+    fork_point: ForkPoint,
+) -> None:
+    """把前缀逐条写进新日志，并确认没有漏事件、没有错顺序。
+
+    写入走 ``append()``，由新日志重新分配序号。前缀已校验为从 1 严格连续，
+    因此重分配后的序号必然与原来相同——``to_dict()`` 逐条相等既是内容比对，
+    也是序号比对。
+    """
+    for event in prefix:
+        log.append(event)
+
+    copied = log.all_events()
+    if len(copied) != len(prefix):
+        raise ForkError(
+            f"分叉自检失败：源前缀 {len(prefix)} 条，新日志 {len(copied)} 条"
+            + f"（{fork_point.describe()}，源会话 {base.session_id!r}）"
+        )
+    for original, written in zip(prefix, copied):
+        if original.to_dict() != written.to_dict():
+            raise ForkError(
+                f"分叉自检失败：seq={original.seq} 的事件复制后不一致"
+                + f"（{fork_point.describe()}，源会话 {base.session_id!r}）"
+            )
+
+    problems = validate_log(copied)
+    if problems:
+        raise ForkError(
+            f"分叉自检失败：复制前缀（{fork_point.describe()}，源会话 {base.session_id!r}）"
+            + f"后校验发现 {len(problems)} 个问题：\n"
+            + "\n".join(f"  - {item}" for item in problems)
+        )
+
+
+def _spec_from_base(base: SessionInfo, agent_id: str) -> AgentSpec:
+    """沿用源会话记录的 model / workspace 重建规格。"""
+    return AgentSpec(
+        name=agent_id,
+        model=base.model,
+        boundary=Boundary(workspace=base.workspace),
+    )
