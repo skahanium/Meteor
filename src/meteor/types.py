@@ -614,7 +614,7 @@ def _decode_metadata_value(value: Any) -> Any:
 #: 事件类型 → 事件类。只包含**持久化**事件（``LogEvent`` 的 9 个成员）；
 #: 流式增量事件（``text_delta`` / ``reasoning_delta``）刻意不在其中——
 #: 它们描述传输过程而非发生过什么，写进日志会让恢复重建出碎片消息。
-EVENT_REGISTRY: dict[str, type[BaseEvent]] = {
+EVENT_REGISTRY: dict[str, type[LogEvent]] = {
     cls.event_type: cls
     for cls in (
         TurnStartedEvent,
@@ -630,11 +630,13 @@ EVENT_REGISTRY: dict[str, type[BaseEvent]] = {
 }
 
 
-def event_from_dict(row: Any) -> BaseEvent:
+def event_from_dict(row: Any) -> LogEvent:
     """把 ``to_dict()`` 的产物还原成事件对象（与 ``to_dict`` 严格互逆）。
 
     入参声明为 ``Any``：落盘读回的行来自外部数据，类型不可信，
     必须在函数内自检并给出可读错误，而不是让调用方先做 ``cast``。
+    返回类型是 ``LogEvent`` 而非 ``BaseEvent``：只注册了持久化事件，
+    流式增量事件在入口就被拒绝，所以返回值必然属于 ``LogEvent``。
 
     Raises:
         ValueError: 行不是对象、缺 ``type``、``type`` 未注册（未知事件或流式增量事件）、

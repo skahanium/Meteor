@@ -39,7 +39,7 @@ M2 让它落盘、可恢复、可分叉，且恢复后的投影与原进程逐�
 |---|---|---|---|
 | M2-0 | 开工前准备（原理 04 + ADR-0017 + 本计划） | 本文件 | 已完成 |
 | M2-1 | 事件编解码对称化（`to_dict` ↔ `from_dict`，metadata 类型保真） | [step-01-event-codec.md](m2/step-01-event-codec.md) | **已完成** |
-| M2-2 | `FileSessionLog`：append-only JSONL 落盘 | [step-02-file-session-log.md](m2/step-02-file-session-log.md) | 未开始 |
+| M2-2 | `FileSessionLog`：append-only JSONL 落盘 | [step-02-file-session-log.md](m2/step-02-file-session-log.md) | **已完成** |
 | M2-3 | 会话身份与目录约定（`Session`、`session.json`、路径解析） | [step-03-session-identity.md](m2/step-03-session-identity.md) | 未开始 |
 | M2-4 | 恢复：读日志 → 重建句柄 → 投影校验 | [step-04-recovery.md](m2/step-04-recovery.md) | 未开始 |
 | M2-5 | 分叉：`ForkView`（只读视图）+ 复制前缀 | [step-05-fork.md](m2/step-05-fork.md) | 未开始 |
