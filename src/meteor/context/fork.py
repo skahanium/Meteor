@@ -24,7 +24,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import NoReturn
 
-from meteor.types import LogEvent, TurnStartedEvent, UserMessageEvent
+from meteor.types import LogEvent, UserMessageEvent
 
 __all__ = ["ForkError", "ForkPoint", "ForkView"]
 
@@ -40,11 +40,11 @@ class ForkPoint:
     两种定位方式（互斥）：
 
     * ``up_to_seq``：保留 ``seq <= up_to_seq`` 的事件（按序号截断）；
-    * ``user_message_index``：保留"第 N 条用户消息**所在 turn 之前**"的事件
+    * ``user_message_index``：保留"第 N 条用户消息**之前**"的事件
       （N 从 1 起；``--fork-at 1`` 表示从第一次提问之前分叉，
       新会话不含第一次任务之后的任何事件）。
-      切点回退到该 turn 的 ``TurnStartedEvent``——只按用户消息的 ``seq`` 截断
-      会留下一个没有收尾的半轮。
+      真实循环里用户消息写在本轮 ``turn_started`` 之前，所以按它切出的前缀
+      天然是完整的 turn；不干净的前缀由 ``validate_log`` 兜底拒绝。
 
     两者都为空表示"从空历史开始"（等价于全新会话）。
     """
@@ -103,30 +103,25 @@ class ForkPoint:
         return tuple(event for event in events if event.seq <= (self.up_to_seq or 0))
 
     def _resolve_by_user_message(self, events: Sequence[LogEvent]) -> tuple[LogEvent, ...]:
-        """保留"第 N 条用户消息所在 turn 之前"的完整历史。
+        """保留"第 N 条用户消息**之前**"的全部事件。
 
-        一个 turn 从 ``TurnStartedEvent`` 开始，用户消息在它之后。
-        只按 ``seq < user_seq`` 截断会把这一轮的 ``turn_started`` 留下，
-        恢复时就是一个没有收尾的半轮——所以切点要**回退到该 turn 的起点**。
+        直接按 ``seq < user_seq`` 截断，不回退到 turn 起点——实测过真实循环的写入顺序：
+        ``add_user_message()`` 在 ``run_agent()`` **之前**调用，所以日志里是
+        ``user_message`` → ``turn_started`` → … → ``turn_finished``。
+        用户消息本身就是这一轮的起点，按它切出来的前缀天然是完整的 turn。
+
+        切完的干净与否由 ``fork_agent`` 用 ``validate_log`` 兜底：
+        手工构造或被改动的日志若留下悬空 ``tool_call_id`` 或半轮，会被拒绝。
         """
         assert self.user_message_index is not None
-        user_seqs = [event.seq for event in events if isinstance(event, UserMessageEvent)]
-        if self.user_message_index > len(user_seqs):
+        users = [event for event in events if isinstance(event, UserMessageEvent)]
+        if self.user_message_index > len(users):
             raise ForkError(
-                f"分叉点越界：日志里只有 {len(user_seqs)} 条用户消息，"
+                f"分叉点越界：日志里只有 {len(users)} 条用户消息，"
                 + f"无法定位第 {self.user_message_index} 条"
             )
-        cut = user_seqs[self.user_message_index - 1]
-        # 回退到该用户消息所属 turn 的起点（含起点，不含这一轮的任何事件）。
-        start = cut
-        for index in range(len(events) - 1, -1, -1):
-            event = events[index]
-            if event.seq > cut:
-                continue
-            if isinstance(event, TurnStartedEvent) and event.seq <= cut:
-                start = event.seq
-                break
-        return tuple(event for event in events if event.seq < start)
+        cut = users[self.user_message_index - 1].seq
+        return tuple(event for event in events if event.seq < cut)
 
     def describe(self) -> str:
         """人可读的分叉点描述（写进日志与前端事件，便于排障）。"""

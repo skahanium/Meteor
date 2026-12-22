@@ -30,7 +30,7 @@ from meteor.agent.events import EventStream
 from meteor.agent.handle import AgentHandle
 from meteor.context.assembler import ContextAssembler, DefaultContextAssembler
 from meteor.context.fork import ForkError, ForkPoint, ForkView
-from meteor.context.log import FileSessionLog
+from meteor.context.log import FileSessionLog, read_events_readonly
 from meteor.context.recovery import validate_log
 from meteor.model.base import ModelProvider
 from meteor.session import SessionInfo, new_session
@@ -123,14 +123,14 @@ def fork_agent(
         meteor.session.SessionError: 新会话 id 已被占用，或会话目录落在工作区之内。
         meteor.context.log.SessionLogError: 源日志格式版本不匹配或中间行损坏。
     """
-    source = FileSessionLog(Path(base.events_path), create=False)
-    try:
-        prefix = fork_point.resolve(source.all_events())
-    finally:
-        source.close()
+    # 源日志**只读**：FileSessionLog 打开时会修复尾部半行（截断文件），
+    # 而分叉从没被授权修别人的日志——"原日志一字不动"是硬要求。
+    source_events, source_warnings = read_events_readonly(base.events_path)
+    prefix = fork_point.resolve(source_events)
 
     # 先校验再建任何东西：半成品会话目录会被 list_sessions 当成有效会话。
     _reject_unclean_prefix(prefix, base=base, fork_point=fork_point)
+    warnings = tuple(source_warnings)
 
     resolved_spec = spec if spec is not None else _spec_from_base(base, agent_id)
     stream = events if events is not None else EventStream()
@@ -154,6 +154,7 @@ def fork_agent(
             base_session_id=base.session_id,
             fork_point=fork_point,
             copied_events=len(prefix),
+            warnings=warnings,
         )
 
     info = _create_fork_session(base, resolved_spec, state_dir=state_dir, session_id=session_id)
@@ -182,7 +183,7 @@ def fork_agent(
         base_session_id=base.session_id,
         fork_point=fork_point,
         copied_events=len(prefix),
-        warnings=tuple(log.warnings),
+        warnings=warnings,
     )
 
 

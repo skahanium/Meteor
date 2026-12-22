@@ -54,11 +54,15 @@ def _stamp(events: list[LogEvent]) -> list[LogEvent]:
 
 
 def _two_turns() -> list[LogEvent]:
-    """两轮各带一次工具往返的健康日志（手工构造，便于精确控制分叉点）。"""
+    """两轮各带一次工具往返的健康日志（手工构造，便于精确控制分叉点）。
+
+    顺序与真实循环一致：``add_user_message()`` 在 ``run_agent()`` **之前**调用，
+    所以是 ``user_message`` → ``turn_started`` → … → ``turn_finished``。
+    """
     events: list[LogEvent] = []
     for turn, call_id, text in (("t1", "c1", "第一轮答"), ("t2", "c2", "第二轮答")):
-        events.append(TurnStartedEvent(agent_id="root", turn_id=turn))
         events.append(UserMessageEvent(agent_id="root", message=Message.user(f"{turn} 问")))
+        events.append(TurnStartedEvent(agent_id="root", turn_id=turn))
         call = ToolCallBlock(id=call_id, name="read_file", arguments_raw='{"path": "a.py"}')
         events.append(
             AssistantMessageEvent(
@@ -129,15 +133,16 @@ class TestForkPointResolution:
     def test_before_second_user_message_cuts_first_turn(self) -> None:
         events = _two_turns()
         prefix = ForkPoint.before_user_message(2).resolve(events)
-        # 第一轮完整保留（turn_started..turn_finished），第二轮一条不留。
+        # 第一轮完整保留（第一问 → turn_finished），第二轮一条不留。
         assert [e.seq for e in prefix] == [1, 2, 3, 4, 5, 6]
         assert all(
             not (isinstance(e, UserMessageEvent) and e.message.text == "t2 问")
             for e in prefix
         )
+        assert validate_log(prefix) == []
 
-    def test_cut_does_not_leave_dangling_turn_started(self) -> None:
-        """切点必须回退到 turn 起点：只按用户消息 seq 截断会留下没收尾的半轮。"""
+    def test_cut_leaves_a_clean_prefix(self) -> None:
+        """按用户消息切出的前缀必须干净：能直接继续对话。"""
         events = _two_turns()
         prefix = ForkPoint.before_user_message(2).resolve(events)
         assert not any(isinstance(e, TurnStartedEvent) and e.turn_id == "t2" for e in prefix)
@@ -303,6 +308,32 @@ class TestForkDoesNotTouchOriginal:
         with FileSessionLog(info.events_path, create=False) as reopened:
             assert reopened.all_events() == tuple(events)
 
+    def test_source_with_half_line_is_not_repaired(self, tmp_path: Path) -> None:
+        """源日志有尾部半行时，分叉**不能**顺手修它——分叉只是读，没被授权改。
+
+        ``FileSessionLog`` 打开即修复半行（会截断文件），所以分叉必须走只读路径。
+        """
+        info = _write_session(tmp_path, _two_turns())
+        with info.events_path.open("a", encoding="utf-8") as fh:
+            fh.write('{"type": "user_message", "agent_id": "root", "seq": 99, "mess')
+        before = _hash(info.events_path)
+        size_before = info.events_path.stat().st_size
+
+        forked = fork_agent(
+            info,
+            ForkPoint.before_user_message(2),
+            model=_NullModel(),
+            tools=create_builtin_registry(),
+        )
+        try:
+            assert forked.copied_events > 0
+            assert any("残行" in item for item in forked.warnings), "半行必须留痕"
+        finally:
+            forked.close()
+
+        assert _hash(info.events_path) == before, "源日志必须一字不动（含半行）"
+        assert info.events_path.stat().st_size == size_before
+
     def test_fork_writes_to_new_session_directory(self, tmp_path: Path) -> None:
         info = _write_session(tmp_path, _two_turns())
         forked = fork_agent(
@@ -330,11 +361,11 @@ class TestUncleanForkPointRejected:
         """截断在 turn 中间会留下悬空 tool_call_id，必须拒绝。"""
         events = _two_turns()
         info = _write_session(tmp_path, events)
-        # seq=3 是第一轮的工具调用提议，seq=4 才是它的结果。
+        # 真实形态下 seq=4 是第一轮的工具调用提议，seq=5 才是它的结果。
         with pytest.raises(ForkError) as exc_info:
             fork_agent(
                 info,
-                ForkPoint.at_seq(3),
+                ForkPoint.at_seq(4),
                 model=_NullModel(),
                 tools=create_builtin_registry(),
             )
@@ -351,7 +382,7 @@ class TestUncleanForkPointRejected:
         with pytest.raises(ForkError):
             fork_agent(
                 info,
-                ForkPoint.at_seq(3),
+                ForkPoint.at_seq(4),
                 model=_NullModel(),
                 tools=create_builtin_registry(),
             )
@@ -375,6 +406,21 @@ class TestUncleanForkPointRejected:
 # --------------------------------------------------------------------------- #
 # 新会话可再恢复、可再分叉
 # --------------------------------------------------------------------------- #
+
+
+class TestViewModeCannotAppend:
+    def test_view_mode_rejects_new_events(self, tmp_path: Path) -> None:
+        """只读视图上继续对话必须报错，而不是静默丢数据。"""
+        info = _write_session(tmp_path, _two_turns())
+        forked = fork_agent(
+            info,
+            ForkPoint.before_user_message(2),
+            model=_NullModel(),
+            tools=create_builtin_registry(),
+            new_session=False,
+        )
+        with pytest.raises(NotImplementedError, match="只读"):
+            forked.agent.add_user_message("视图上继续")
 
 
 class TestForkedSessionIsFirstClass:
@@ -498,10 +544,12 @@ class TestViewModeDoesNotPersist:
 
 
 class TestForkEndToEnd:
-    async def test_forked_branch_continues_without_original_future(
-        self, tmp_path: Path
-    ) -> None:
-        """真实跑两轮 → 从第 1 条用户消息分叉 → 新分支看不到第二轮。"""
+    async def test_real_loop_log_forks_at_second_user_message(self, tmp_path: Path) -> None:
+        """真实跑两轮 → 从第 2 条用户消息分叉 → 新分支保留完整第一轮、不含第二轮。
+
+        这条用例锁死"夹具与真实循环一致"：真实日志里 ``add_user_message()``
+        在 ``run_agent()`` 之前调用，所以用户消息写在本轮 ``turn_started`` 之前。
+        """
         workspace = tmp_path / "ws"
         workspace.mkdir()
         (workspace / "notes.md").write_text("牛奶\n", encoding="utf-8")
@@ -510,7 +558,11 @@ class TestForkEndToEnd:
         )
         script = parse_replies(
             [
-                {"tool_calls": [{"id": "c1", "name": "read_file", "arguments": {"path": "notes.md"}}]},
+                {
+                    "tool_calls": [
+                        {"id": "c1", "name": "read_file", "arguments": {"path": "notes.md"}}
+                    ]
+                },
                 {"text": "第一轮答"},
                 {"text": "第二轮答"},
             ]
@@ -534,6 +586,61 @@ class TestForkEndToEnd:
                 await run_agent(agent)
                 log.close()
 
+        before = _hash(info.events_path)
+        forked = fork_agent(
+            info,
+            ForkPoint.before_user_message(2),
+            model=_NullModel(),
+            tools=create_builtin_registry(),
+            spec=spec,
+        )
+        try:
+            assert _hash(info.events_path) == before, "原日志一字不动"
+            events = forked.agent.log.all_events()
+            texts = [e.message.text for e in events if isinstance(e, UserMessageEvent)]
+            assert texts == ["第一问"], "只保留第一轮的用户消息"
+            assert validate_log(events) == [], "分叉出的前缀必须干净"
+            assert any(
+                isinstance(e, ToolResultEvent) and "牛奶" in e.result.content for e in events
+            ), "第一轮的工具结果必须保留"
+        finally:
+            forked.close()
+
+    async def test_fork_from_first_user_message_is_empty(self, tmp_path: Path) -> None:
+        """``--fork-at 1``：新会话不含第一次任务之后的任何事件。"""
+        workspace = tmp_path / "ws"
+        workspace.mkdir()
+        (workspace / "notes.md").write_text("牛奶\n", encoding="utf-8")
+        info = new_session(
+            model="deepseek-chat", workspace=workspace, state_dir=tmp_path / "state"
+        )
+        script = parse_replies(
+            [
+                {
+                    "tool_calls": [
+                        {"id": "c1", "name": "read_file", "arguments": {"path": "notes.md"}}
+                    ]
+                },
+                {"text": "第一轮答"},
+            ]
+        )
+        spec = AgentSpec(
+            name="root", model="deepseek-chat", boundary=Boundary(workspace=workspace)
+        )
+        with FakeModel(script) as fake:
+            async with ChatCompletionsProvider(base_url=fake.base_url) as provider:
+                log = FileSessionLog(info.events_path)
+                agent = AgentHandle(
+                    id="root",
+                    spec=spec,
+                    model=provider,
+                    tools=create_builtin_registry(),
+                    log=log,
+                )
+                agent.add_user_message("第一问")
+                await run_agent(agent)
+                log.close()
+
         forked = fork_agent(
             info,
             ForkPoint.before_user_message(1),
@@ -543,11 +650,6 @@ class TestForkEndToEnd:
         )
         try:
             assert forked.copied_events == 0
-            texts = [
-                e.message.text
-                for e in forked.agent.log.all_events()
-                if isinstance(e, UserMessageEvent)
-            ]
-            assert texts == [], "从第一次提问之前分叉，不含任何历史"
+            assert forked.agent.log.all_events() == ()
         finally:
             forked.close()

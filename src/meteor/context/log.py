@@ -46,6 +46,7 @@ __all__ = [
     "LogFormatError",
     "LogCorruptedError",
     "LOG_HEADER_MARKER",
+    "read_events_readonly",
 ]
 
 _E = TypeVar("_E", bound=LogEvent)
@@ -108,6 +109,86 @@ class InMemoryLog:
 
     def __len__(self) -> int:
         return len(self._events)
+
+
+def read_events_readonly(path: str | Path) -> tuple[tuple[LogEvent, ...], tuple[str, ...]]:
+    """**只读**读出一份日志的事件与告警，**绝不修改文件**。
+
+    分叉要从源日志复制前缀，而"原日志一字不动"是硬要求（ADR-0017）。
+    ``FileSessionLog`` 打开时会修复尾部半行（截断文件）——对恢复是对的，
+    对分叉却是越权：分叉只是读，从没被授权修别人的日志。
+    所以分叉必须走这里。
+
+    Returns:
+        ``(事件, 告警)``：事件按 ``seq`` 升序；告警描述被跳过的尾部半行等。
+
+    Raises:
+        LogFormatError: 首行不是 Meteor 日志头，或格式版本不匹配。
+        LogCorruptedError: 中间行损坏（静默跳过等于伪造历史）。
+        FileNotFoundError: 文件不存在。
+    """
+    file_path = Path(path)
+    if not file_path.is_file():
+        raise FileNotFoundError(f"会话日志不存在：{file_path}")
+
+    raw_text = file_path.read_text(encoding="utf-8")
+    lines = raw_text.split("\n")
+    warnings: list[str] = []
+
+    header_seen = False
+    parsed: list[LogEvent] = []
+    for number, line in enumerate(lines, start=1):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if not header_seen:
+            _validate_header_line(stripped, number, file_path.name)
+            header_seen = True
+            continue
+        try:
+            row = json.loads(stripped)
+        except json.JSONDecodeError as exc:
+            if number == len(lines):
+                # 末行不完整是崩溃的正常产物：跳过并告警，但不改文件。
+                warnings.append(f"跳过崩溃留下的尾部残行（第 {number} 行）：{file_path.name}")
+                break
+            raise LogCorruptedError(
+                f"{file_path.name} 第 {number} 行不是合法 JSON：{exc.msg}"
+            ) from exc
+        try:
+            parsed.append(event_from_dict(row))
+        except ValueError as exc:
+            if number == len(lines):
+                warnings.append(f"跳过崩溃留下的尾部残行（第 {number} 行）：{file_path.name}")
+                break
+            raise LogCorruptedError(
+                f"{file_path.name} 第 {number} 行不是合法事件：{exc}"
+            ) from exc
+
+    if not header_seen:
+        return (), tuple(warnings)
+
+    parsed.sort(key=lambda event: event.seq)
+    return tuple(parsed), tuple(warnings)
+
+
+def _validate_header_line(line: str, number: int, name: str) -> None:
+    """校验日志头（模块级版本，供 ``read_events_readonly`` 与类共用）。"""
+    try:
+        row: Any = json.loads(line)
+    except json.JSONDecodeError as exc:
+        raise LogFormatError(f"{name} 第 {number} 行（日志头）不是合法 JSON：{exc.msg}") from exc
+    if not isinstance(row, dict) or row.get("__meteor__") != LOG_HEADER_MARKER:
+        raise LogFormatError(
+            f"{name} 首行不是 Meteor 会话日志头"
+            + f"（缺少 \"__meteor__\": \"{LOG_HEADER_MARKER}\"）"
+        )
+    version = row.get("version")
+    if version != LOG_FORMAT_VERSION:
+        raise LogFormatError(
+            f"{name} 的日志格式版本不匹配：文件为 {version!r}，"
+            + f"当前支持 {LOG_FORMAT_VERSION}"
+        )
 
 
 class FileSessionLog:
@@ -303,20 +384,5 @@ class FileSessionLog:
         self._seq = max((event.seq for event in parsed), default=0)
 
     def _validate_header(self, line: str, number: int) -> None:
-        try:
-            row: Any = json.loads(line)
-        except json.JSONDecodeError as exc:
-            raise LogFormatError(
-                f"{self._path.name} 第 {number} 行（日志头）不是合法 JSON：{exc.msg}"
-            ) from exc
-        if not isinstance(row, dict) or row.get("__meteor__") != LOG_HEADER_MARKER:
-            raise LogFormatError(
-                f"{self._path.name} 首行不是 Meteor 会话日志头"
-                + f"（缺少 \"__meteor__\": \"{LOG_HEADER_MARKER}\"）"
-            )
-        version = row.get("version")
-        if version != LOG_FORMAT_VERSION:
-            raise LogFormatError(
-                f"{self._path.name} 的日志格式版本不匹配：文件为 {version!r}，"
-                + f"当前支持 {LOG_FORMAT_VERSION}"
-            )
+        """校验日志头：与模块级 ``_validate_header_line`` 是同一份逻辑。"""
+        _validate_header_line(line, number, self._path.name)

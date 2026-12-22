@@ -83,16 +83,19 @@ Windows 上用 `%LOCALAPPDATA%\meteor\sessions\<id>\`（轻层跨平台，见 AD
 
 ## 分叉点的切法（实现时的补充决定）
 
-`--fork-at <N>` 按"第 N 条用户消息"定位时，切点**回退到该 turn 的
-`TurnStartedEvent`**，而不是简单按"序号小于用户消息的 seq"截断。
+`--fork-at <N>` 按"第 N 条用户消息"定位，切点就是**该用户消息的 seq**
+（前缀 = `seq < user_seq`），不需要回退到 turn 起点。
 
-理由：一个 turn 从 `TurnStartedEvent` 开始，用户消息在它之后。
-只按用户消息的 seq 截断会把这一轮的 `turn_started` 留在前缀里，
-恢复时就是一个没有收尾的半轮——带着它继续对话，多半会被厂商拒绝。
+理由：真实循环里 `add_user_message()` 在 `run_agent()` **之前**调用，
+日志顺序是 `user_message` → `turn_started` → … → `turn_finished`。
+用户消息本身就是这一轮的起点，按它切出的前缀天然是完整的 turn。
 
-同理，**截断在 turn 中间的分叉点一律拒绝**（`ForkError`），
-不留下悬空 `tool_call_id` 或半轮；校验发生在创建新会话目录**之前**，
-失败不留半成品目录。
+**截断在 turn 中间的分叉点一律拒绝**（`ForkError`）——那会留下悬空
+`tool_call_id` 或半轮。校验发生在创建新会话目录**之前**，失败不留半成品目录。
+
+**读源日志必须只读。** `FileSessionLog` 打开时会修复尾部半行（截断文件），
+这在恢复时是对的，在分叉时却是越权：分叉只是读，从没被授权修别人的日志。
+所以分叉走 `read_events_readonly()`，`原日志一字不动`由文件哈希断言守住。
 
 ## 落盘时机的附带决定
 
