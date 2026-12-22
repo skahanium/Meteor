@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -15,10 +16,22 @@ import meteor
 from meteor.agent.handle import AgentHandle
 from meteor.app.json_mode import run_json_mode
 from meteor.app.repl import ReplRenderer, run_repl
+from meteor.app.session_wiring import (
+    SessionStartup,
+    SessionWiringError,
+    describe_sessions,
+    fork_session,
+    resume_latest_session,
+    resume_session,
+    start_new_session,
+)
 from meteor.app.turn import run_turn_with_sigint
 from meteor.config import Config, load_config
+from meteor.context.fork import ForkError, ForkPoint
+from meteor.context.log import SessionLogError
 from meteor.model.base import ModelError
 from meteor.model.chat_completions import ChatCompletionsProvider, is_loopback_url
+from meteor.session import SessionInfo, SessionNotFoundError, list_sessions, load_session
 from meteor.tools import create_builtin_registry
 from meteor.types import AgentSpec, Boundary, Budget
 
@@ -45,6 +58,34 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--timeout", type=float, help="单次模型请求超时秒数（默认 60）")
     parser.add_argument("--config", type=Path, help="指定 TOML 配置文件路径")
     parser.add_argument(
+        "--session",
+        help="续写指定会话（会话 id，见 --list-sessions）",
+    )
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="续写最近一个会话",
+    )
+    parser.add_argument(
+        "--fork-at",
+        type=int,
+        dest="fork_at",
+        metavar="N",
+        help="从第 N 条用户消息之前分叉出新会话（原会话不动）",
+    )
+    parser.add_argument(
+        "--list-sessions",
+        action="store_true",
+        dest="list_sessions",
+        help="列出会话（按时间倒序）并退出",
+    )
+    parser.add_argument(
+        "--state-dir",
+        type=Path,
+        dest="state_dir",
+        help="会话状态目录（默认按 XDG / LOCALAPPDATA 规范）",
+    )
+    parser.add_argument(
         "--version",
         action="version",
         version=f"meteor {meteor.__version__}",
@@ -53,7 +94,11 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def create_agent(config: Config, provider: ChatCompletionsProvider) -> AgentHandle:
-    """按配置组装根智能体句柄（单智能体 = 树里只有一个节点）。"""
+    """按配置组装根智能体句柄（单智能体 = 树里只有一个节点）。
+
+    M1 的内存日志版本：测试与一次性任务仍可用它，不落盘。
+    真实会话走 ``session_wiring``（从第一轮就落盘）。
+    """
     spec = AgentSpec(
         name="root",
         model=config.model,
@@ -67,6 +112,104 @@ def create_agent(config: Config, provider: ChatCompletionsProvider) -> AgentHand
         tools=create_builtin_registry(),
         max_output_chars=config.max_output_chars,
     )
+
+
+def _spec_for(config: Config) -> AgentSpec:
+    return AgentSpec(
+        name="root",
+        model=config.model,
+        boundary=Boundary(workspace=config.workspace),
+        budget=Budget(max_steps=config.max_steps),
+    )
+
+
+def _session_meta_line(startup: SessionStartup) -> dict[str, object]:
+    """恢复/分叉时给 JSON 模式的 ``session_restored`` 事件（让脚本知道自己在哪条分支上）。"""
+    payload: dict[str, object] = {
+        # 与其他事件一样自描述并带血缘字段（ADR-0011 要求 1、2），
+        # 消费者才能用同一套逻辑处理全部输出行。
+        "type": "session_restored",
+        "agent_id": startup.agent.id,
+        "parent_id": startup.agent.parent_id,
+        "kind": startup.kind,
+        "session_id": startup.info.session_id,
+        "restored_events": startup.restored_events,
+        "model": startup.info.model,
+        "workspace": str(startup.info.workspace),
+    }
+    if startup.fork_point is not None:
+        payload["fork_point"] = startup.fork_point
+    if startup.base_session_id is not None:
+        payload["base_session_id"] = startup.base_session_id
+    if startup.warnings:
+        payload["warnings"] = list(startup.warnings)
+    if startup.problems:
+        payload["problems"] = list(startup.problems)
+    return payload
+
+
+def _startup_for(
+    args: argparse.Namespace, config: Config, provider: ChatCompletionsProvider
+) -> SessionStartup:
+    """按 CLI 参数决定新建 / 恢复 / 分叉。
+
+    三种来源互斥：``--fork-at`` 优先于 ``--session``，``--session`` 优先于 ``--resume``。
+    """
+    tools = create_builtin_registry()
+    spec = _spec_for(config)
+    state_dir = args.state_dir
+
+    if args.fork_at is not None:
+        base = _resolve_base_session(args, config, state_dir)
+        return fork_session(
+            base,
+            ForkPoint.before_user_message(args.fork_at),
+            provider=provider,
+            tools=tools,
+            spec=spec,
+            state_dir=state_dir,
+        )
+    if args.session:
+        return resume_session(
+            args.session,
+            provider=provider,
+            tools=tools,
+            spec=spec,
+            state_dir=state_dir,
+        )
+    if args.resume:
+        return resume_latest_session(
+            provider=provider,
+            tools=tools,
+            spec=spec,
+            state_dir=state_dir,
+            workspace=config.workspace,
+        )
+    return start_new_session(
+        model=config.model,
+        workspace=config.workspace,
+        provider=provider,
+        tools=tools,
+        spec=spec,
+        state_dir=state_dir,
+    )
+
+
+def _resolve_base_session(
+    args: argparse.Namespace, config: Config, state_dir: Path | None
+) -> SessionInfo:
+    """分叉的源会话：``--session <id>`` 指定，否则取最近一个。"""
+    if args.session:
+        try:
+            return load_session(args.session, state_dir=state_dir)
+        except SessionNotFoundError as exc:
+            raise SessionWiringError(str(exc)) from exc
+    sessions = list_sessions(state_dir=state_dir, workspace=config.workspace)
+    if not sessions:
+        raise SessionWiringError(
+            "没有可分叉的会话：先用不带 --fork-at 的方式跑一次，或用 --session <id> 指定。"
+        )
+    return sessions[0]
 
 
 async def async_main(
@@ -95,6 +238,12 @@ async def async_main(
         err_stream.write(f"配置错误：{exc}\n")
         return 2
 
+    if args.list_sessions:
+        out_stream.write(
+            describe_sessions(state_dir=args.state_dir, workspace=config.workspace)
+        )
+        return 0
+
     if not config.workspace.is_dir():
         err_stream.write(f"配置错误：工作区目录不存在或不是目录：{config.workspace}\n")
         return 2
@@ -111,6 +260,10 @@ async def async_main(
         err_stream.write("错误：--json 模式需要通过 -p/--prompt 提供任务内容。\n")
         return 2
 
+    if args.session and args.resume:
+        err_stream.write("错误：--session 与 --resume 只能二选一。\n")
+        return 2
+
     async with ChatCompletionsProvider(
         base_url=config.base_url,
         api_key=config.api_key,
@@ -118,28 +271,60 @@ async def async_main(
         timeout=config.timeout,
         harness_role=config.harness_role,
     ) as provider:
-        agent = create_agent(config, provider)
+        # 每次运行都落盘：M2 的验收场景是"建会话 → 中断 → 恢复"，
+        # 不落盘的话 --resume / --fork-at 永远没有可用的源会话。
+        # 新建会话时也先发一条 session_restored 事件，脚本始终知道自己在哪条分支上。
+        try:
+            startup = _startup_for(args, config, provider)
+        except (SessionWiringError, ForkError, SessionLogError) as exc:
+            err_stream.write(f"会话错误：{exc}\n")
+            return 2
 
-        if args.json_mode:
-            assert prompt is not None
-            exit_code, _ = await run_json_mode(agent, prompt, stream=out_stream)
-            return exit_code
+        try:
+            return await _run_with_session(startup, args, prompt, out_stream)
+        finally:
+            startup.close()
 
-        console = Console(file=out_stream)
-        if prompt is not None:
-            renderer = ReplRenderer(console)
-            unsubscribe = agent.events.add_listener(renderer)
+
+async def _run_with_session(
+    startup: SessionStartup, args: argparse.Namespace, prompt: str | None, out_stream: TextIO
+) -> int:
+    """会话路径：先声明自己在哪条分支上，再跑任务。"""
+    agent = startup.agent
+    if args.json_mode:
+        assert prompt is not None
+        # 只在恢复/分叉时先发 session_restored（施工单要求），让脚本知道自己在哪条分支上。
+        # 新建会话不发：M1 的 JSON 模式行为零回归，首条事件仍然是 user_message。
+        if startup.kind != "new":
+            out_stream.write(
+                json.dumps(_session_meta_line(startup), ensure_ascii=False) + "\n"
+            )
+            out_stream.flush()
+        exit_code, _ = await run_json_mode(agent, prompt, stream=out_stream)
+        return exit_code
+
+    console = Console(file=out_stream)
+    console.print(
+        f"[dim]会话 {startup.info.session_id}"
+        + (f"（{startup.kind}，{startup.restored_events} 条事件）" if startup.kind != "new" else "")
+        + "[/dim]"
+    )
+    for warning in startup.warnings:
+        console.print(f"[yellow]注意：{warning}[/yellow]")
+    if prompt is not None:
+        renderer = ReplRenderer(console)
+        unsubscribe = agent.events.add_listener(renderer)
+        try:
+            agent.add_user_message(prompt)
             try:
-                agent.add_user_message(prompt)
-                try:
-                    result = await run_turn_with_sigint(agent)
-                except ModelError:
-                    return 1
-                return 130 if result.cancelled else 0
-            finally:
-                unsubscribe()
+                result = await run_turn_with_sigint(agent)
+            except ModelError:
+                return 1
+            return 130 if result.cancelled else 0
+        finally:
+            unsubscribe()
 
-        return await run_repl(agent, console=console)
+    return await run_repl(agent, console=console)
 
 
 def main(argv: Sequence[str] | None = None) -> int:

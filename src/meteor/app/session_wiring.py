@@ -1,0 +1,256 @@
+"""会话接线：把"新建 / 恢复 / 分叉"收敛成一个前端可调用的入口（ADR-0011）。
+
+**前端只调这里的公开函数，不读日志内部**——这是 M2-6 的核心纪律。
+REPL 的 ``/sessions``、``/fork`` 与 CLI 的 ``--resume`` / ``--fork-at`` 都走这里，
+于是"前端为了会话功能去碰 ``FileSessionLog`` 私有结构"这种耦合从结构上就不会发生。
+
+为什么单独一个模块而不是塞进 ``cli.py``：REPL 也要用（``/fork <N>``），
+而 ``cli.py`` 是入口、REPL 是前端，两者平级；把共享逻辑放在第三个模块里，
+谁都不必导入谁。
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+
+from meteor.agent.fork import ForkedAgent, fork_agent
+from meteor.agent.handle import AgentHandle
+from meteor.agent.recovery import RestoredAgent, restore_agent
+from meteor.context.fork import ForkPoint
+from meteor.context.log import FileSessionLog, read_events_readonly
+from meteor.model.base import ModelProvider
+from meteor.session import SessionInfo, SessionNotFoundError, list_sessions, load_session, new_session
+from meteor.tools.base import ToolRegistry
+from meteor.types import AgentSpec, Boundary
+
+__all__ = [
+    "SessionStartup",
+    "SessionWiringError",
+    "start_new_session",
+    "resume_session",
+    "resume_latest_session",
+    "fork_session",
+    "describe_sessions",
+]
+
+
+class SessionWiringError(Exception):
+    """会话接线失败（会话不存在、没有可恢复的会话、配置读不回来等）。"""
+
+
+@dataclass(frozen=True)
+class SessionStartup:
+    """一次启动的会话结果：句柄 + 身份 + 诊断信息。
+
+    统一三种来源（新建 / 恢复 / 分叉），让 CLI 与 REPL 用同一套代码处理，
+    而不是各写一遍"如果是恢复就…如果是分叉就…"的分支。
+    """
+
+    agent: AgentHandle
+    info: SessionInfo
+    #: "new" | "restored" | "forked"
+    kind: str
+    #: 恢复/分叉时的事件条数；新建为 0。
+    restored_events: int = 0
+    fork_point: str | None = None
+    base_session_id: str | None = None
+    warnings: tuple[str, ...] = ()
+    problems: tuple[str, ...] = ()
+    #: 打开的日志；调用方负责关闭（新建与分叉落盘时非空）。
+    log_owner: object | None = None
+
+    def close(self) -> None:
+        """关闭自己打开的日志（重复调用安全）。"""
+        owner = self.log_owner
+        close = getattr(owner, "close", None)
+        if callable(close):
+            close()
+
+
+def _spec_from_info(info: SessionInfo, agent_id: str) -> AgentSpec:
+    return AgentSpec(
+        name=agent_id, model=info.model, boundary=Boundary(workspace=info.workspace)
+    )
+
+
+def start_new_session(
+    *,
+    model: str,
+    workspace: Path,
+    provider: ModelProvider,
+    tools: ToolRegistry,
+    spec: AgentSpec | None = None,
+    agent_id: str = "root",
+    state_dir: Path | None = None,
+    session_id: str | None = None,
+) -> SessionStartup:
+    """新建会话并返回可对话的句柄（后续事件落盘）。
+
+    日志用 ``FileSessionLog`` 打开——**从第一轮就落盘**，
+    这样"建会话 → 中断 → 恢复"才成立（M2 的验收场景）。
+    """
+    info = new_session(
+        model=model,
+        workspace=workspace,
+        state_dir=state_dir,
+        session_id=session_id,
+    )
+    resolved = spec if spec is not None else _spec_from_info(info, agent_id)
+    log = FileSessionLog(info.events_path)
+    handle = AgentHandle(
+        id=agent_id,
+        spec=resolved,
+        model=provider,
+        tools=tools,
+        log=log,
+    )
+    return SessionStartup(agent=handle, info=info, kind="new", log_owner=log)
+
+
+def resume_session(
+    session_id: str,
+    *,
+    provider: ModelProvider,
+    tools: ToolRegistry,
+    spec: AgentSpec | None = None,
+    agent_id: str = "root",
+    state_dir: Path | None = None,
+    strict: bool = True,
+    allow_truncated_tail: bool = True,
+) -> SessionStartup:
+    """按 ID 恢复会话（``--session <id>``）。"""
+    try:
+        info = load_session(session_id, state_dir=state_dir)
+    except SessionNotFoundError as exc:
+        raise SessionWiringError(str(exc)) from exc
+    return _restore(
+        info,
+        provider=provider,
+        tools=tools,
+        spec=spec,
+        agent_id=agent_id,
+        strict=strict,
+        allow_truncated_tail=allow_truncated_tail,
+    )
+
+
+def resume_latest_session(
+    *,
+    provider: ModelProvider,
+    tools: ToolRegistry,
+    spec: AgentSpec | None = None,
+    agent_id: str = "root",
+    state_dir: Path | None = None,
+    workspace: Path | None = None,
+    strict: bool = True,
+    allow_truncated_tail: bool = True,
+) -> SessionStartup:
+    """恢复最近一个会话（``--resume``）；没有会话时报清晰错误。"""
+    sessions = list_sessions(state_dir=state_dir, workspace=workspace)
+    if not sessions:
+        raise SessionWiringError(
+            "没有可恢复的会话"
+            + (f"（工作区 {workspace}）" if workspace is not None else "")
+            + "。先用不带 --resume 的方式跑一次，或用 --session <id> 指定。"
+        )
+    return _restore(
+        sessions[0],
+        provider=provider,
+        tools=tools,
+        spec=spec,
+        agent_id=agent_id,
+        strict=strict,
+        allow_truncated_tail=allow_truncated_tail,
+    )
+
+
+def _restore(
+    info: SessionInfo,
+    *,
+    provider: ModelProvider,
+    tools: ToolRegistry,
+    spec: AgentSpec | None,
+    agent_id: str,
+    strict: bool,
+    allow_truncated_tail: bool,
+) -> SessionStartup:
+    restored: RestoredAgent = restore_agent(
+        info,
+        model=provider,
+        tools=tools,
+        spec=spec,
+        agent_id=agent_id,
+        strict=strict,
+        allow_truncated_tail=allow_truncated_tail,
+    )
+    return SessionStartup(
+        agent=restored.agent,
+        info=info,
+        kind="restored",
+        restored_events=len(restored.agent.log.all_events()),
+        warnings=restored.warnings,
+        problems=restored.problems,
+        log_owner=restored,
+    )
+
+
+def fork_session(
+    base: SessionInfo,
+    point: ForkPoint,
+    *,
+    provider: ModelProvider,
+    tools: ToolRegistry,
+    spec: AgentSpec | None = None,
+    agent_id: str = "root",
+    state_dir: Path | None = None,
+    session_id: str | None = None,
+) -> SessionStartup:
+    """从 ``base`` 分叉出一条新会话（``--fork-at <N>``）。"""
+    forked: ForkedAgent = fork_agent(
+        base,
+        point,
+        model=provider,
+        tools=tools,
+        spec=spec,
+        agent_id=agent_id,
+        state_dir=state_dir,
+        session_id=session_id,
+    )
+    assert forked.session is not None  # new_session=True 时必然有
+    return SessionStartup(
+        agent=forked.agent,
+        info=forked.session,
+        kind="forked",
+        restored_events=forked.copied_events,
+        fork_point=point.describe(),
+        base_session_id=forked.base_session_id,
+        warnings=forked.warnings,
+        log_owner=forked,
+    )
+
+
+def describe_sessions(*, state_dir: Path | None = None, workspace: Path | None = None) -> str:
+    """把会话列表渲染成**可解析**的文本（``--list-sessions``）。
+
+    每行一个会话，制表符分隔：``<created>\t<session_id>\t<model>\t<events>``。
+    按创建时间倒序（最近的在前）。输出可被 ``cut`` / ``awk`` 直接处理。
+    """
+    sessions = list_sessions(state_dir=state_dir, workspace=workspace)
+    if not sessions:
+        return "（没有会话）\n"
+    lines = ["# created\tsession_id\tmodel\tevents"]
+    for info in sessions:
+        lines.append(
+            f"{info.created}\t{info.session_id}\t{info.model}\t{_count_events(info)}"
+        )
+    return "\n".join(lines) + "\n"
+
+
+def _count_events(info: SessionInfo) -> int:
+    """只读数一下会话有多少条事件（不打开可写日志）。"""
+    try:
+        events, _ = read_events_readonly(info.events_path)
+    except (FileNotFoundError, ValueError):
+        return 0
+    return len(events)

@@ -43,7 +43,7 @@ M2 让它落盘、可恢复、可分叉，且恢复后的投影与原进程逐�
 | M2-3 | 会话身份与目录约定（`Session`、`session.json`、路径解析） | [step-03-session-identity.md](m2/step-03-session-identity.md) | **已完成** |
 | M2-4 | 恢复：读日志 → 重建句柄 → 投影校验 | [step-04-recovery.md](m2/step-04-recovery.md) | **已完成** |
 | M2-5 | 分叉：`ForkView`（只读视图）+ 复制前缀 | [step-05-fork.md](m2/step-05-fork.md) | **已完成** |
-| M2-6 | CLI 接线与双前端支持 | [step-06-cli-wiring.md](m2/step-06-cli-wiring.md) | 未开始 |
+| M2-6 | CLI 接线与双前端支持 | [step-06-cli-wiring.md](m2/step-06-cli-wiring.md) | **已完成** |
 | M2-7 | 收尾：故障注入、文档回写、清理 | [step-07-closure.md](m2/step-07-closure.md) | 未开始 |
 
 依赖是严格线性的：编解码 → 落盘 → 身份 → 恢复 → 分叉 → 接线。

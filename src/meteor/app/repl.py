@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import sys
+from pathlib import Path
 from typing import Any
 
 from prompt_toolkit import PromptSession
@@ -20,7 +21,10 @@ from rich.console import Console
 from rich.markup import escape as escape_markup
 
 from meteor.agent.handle import AgentHandle
+from meteor.app.session_wiring import SessionWiringError, describe_sessions, fork_session
 from meteor.app.turn import run_turn_with_sigint
+from meteor.context.fork import ForkError, ForkPoint
+from meteor.session import SessionInfo
 from meteor.cancel import CancelToken
 from meteor.model.base import ModelError
 from meteor.types import (
@@ -134,6 +138,8 @@ async def run_repl(
     *,
     console: Console | None = None,
     session: Any | None = None,
+    state_dir: Path | None = None,
+    session_info: SessionInfo | None = None,
 ) -> int:
     """启动交互式终端 REPL；输入 ``/exit`` 或按 Ctrl-D 退出。
 
@@ -159,7 +165,10 @@ async def run_repl(
         f"[bold]Meteor[/bold] · model=[cyan]{model_label}[/cyan] · "
         + f"workspace=[dim]{ws_label}[/dim]"
     )
-    out.print("[dim]命令：/snapshot 查看状态快照，/help 查看帮助，/exit 或 Ctrl-D 退出。[/dim]")
+    out.print(
+        "[dim]命令：/snapshot 状态快照，/sessions 列会话，/fork <N> 分叉，"
+        + "/help 帮助，/exit 或 Ctrl-D 退出。[/dim]"
+    )
 
     try:
         while True:
@@ -181,8 +190,22 @@ async def run_repl(
             if text == "/help":
                 out.print(
                     "[dim]/snapshot  打印当前智能体状态快照\n"
+                    + "/sessions  列出全部会话（按时间倒序）\n"
+                    + "/fork <N>  从第 N 条用户消息之前分叉，原会话不动\n"
                     + "/exit      退出 REPL（或 Ctrl-D）\n"
                     + "Ctrl-C     生成或执行工具期间按下可取消当前轮[/dim]"
+                )
+                continue
+            if text == "/sessions":
+                out.print(
+                    describe_sessions(state_dir=state_dir, workspace=agent.spec.boundary.workspace),
+                    markup=False,
+                    highlight=False,
+                )
+                continue
+            if text.startswith("/fork"):
+                agent, session_info = _handle_fork(
+                    agent, session_info, text, out, state_dir
                 )
                 continue
             if text == "/snapshot":
@@ -200,3 +223,47 @@ async def run_repl(
                 agent.cancel.cancel("用户按下 Ctrl-C")
     finally:
         unsubscribe()
+
+
+def _handle_fork(
+    agent: AgentHandle,
+    session_info: SessionInfo | None,
+    text: str,
+    out: Console,
+    state_dir: Path | None,
+) -> tuple[AgentHandle, SessionInfo | None]:
+    """处理 ``/fork <N>``：从第 N 条用户消息之前分叉，原会话不动。
+
+    返回**新的活动句柄与会话身份**——调用方继续用它对话，事件写在新分支上。
+    不替换旧句柄的字段（那等于绕过 ``AgentHandle`` 的构造约束），
+    也不从日志路径反推会话 id（会话身份来自 ``session.json``）。
+
+    只调 ``fork_session`` 这个公开入口，不读日志内部。
+    """
+    parts = text.split()
+    if len(parts) != 2 or not parts[1].isdigit():
+        out.print("[yellow]用法：/fork <N>（N 从 1 起，表示第几条用户消息之前）[/yellow]")
+        return agent, session_info
+    if session_info is None:
+        out.print("[yellow]当前会话没有落盘，无法分叉（内存日志没有可复制的文件）。[/yellow]")
+        return agent, session_info
+
+    index = int(parts[1])
+    try:
+        forked = fork_session(
+            session_info,
+            ForkPoint.before_user_message(index),
+            provider=agent.model,
+            tools=agent.tools,
+            spec=agent.spec,
+            state_dir=state_dir,
+        )
+    except (ForkError, SessionWiringError, ValueError) as exc:
+        out.print(f"[red]分叉失败：{escape_markup(str(exc))}[/red]")
+        return agent, session_info
+
+    out.print(
+        f"[green]已分叉[/green] 到会话 {escape_markup(forked.info.session_id)}"
+        + f"（{forked.restored_events} 条事件，源 {escape_markup(str(forked.base_session_id))}）"
+    )
+    return forked.agent, forked.info
