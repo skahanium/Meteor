@@ -428,3 +428,112 @@ class TestReadFileMetadataIsPath:
         assert restored.result.metadata is not None
         assert isinstance(restored.result.metadata["path"], Path)
         assert restored == event
+
+
+class TestContentBlockStrictContract:
+    """事件层严格，内容块与工具结果层也必须同样严格。
+
+    静默把缺失字段补成空串是恢复路径的隐患：损坏的块会被读成空文本或空
+    ``tool_call_id``，模型照常接收，而日志校验完全发现不了。
+    """
+
+    def _user_msg(self, block: Any) -> dict[str, Any]:
+        return {
+            "type": "user_message",
+            "agent_id": "root",
+            "seq": 1,
+            "message": {"role": "user", "content": [block]},
+        }
+
+    def _assistant_msg(self, block: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "type": "assistant_message",
+            "agent_id": "root",
+            "seq": 1,
+            "finish_reason": "stop",
+            "message": {"role": "assistant", "content": [block]},
+        }
+
+    @pytest.mark.parametrize(
+        ("block", "missing"),
+        [
+            ({"type": "text"}, "text"),
+            ({"type": "reasoning"}, "text"),
+            ({"type": "tool_call"}, "id"),
+            ({"type": "tool_call", "id": "c1"}, "name"),
+            ({"type": "tool_call", "id": "c1", "name": "bash"}, "arguments_raw"),
+        ],
+    )
+    def test_missing_block_field_is_rejected(self, block: dict[str, Any], missing: str) -> None:
+        row = self._user_msg(block) if block["type"] != "tool_call" else self._assistant_msg(block)
+        with pytest.raises(ValueError) as exc_info:
+            event_from_dict(row)
+        assert missing in str(exc_info.value)
+
+    def test_extra_block_field_is_rejected(self) -> None:
+        with pytest.raises(ValueError) as exc_info:
+            event_from_dict(self._user_msg({"type": "text", "text": "hi", "surprise": 1}))
+        assert "surprise" in str(exc_info.value)
+
+    def test_non_string_block_field_is_rejected(self) -> None:
+        with pytest.raises(ValueError, match="必须是字符串"):
+            event_from_dict(self._user_msg({"type": "text", "text": 42}))
+
+    def test_non_dict_block_is_rejected(self) -> None:
+        with pytest.raises(ValueError, match="内容块必须是对象"):
+            event_from_dict(self._user_msg(["not", "a", "block"]))
+
+
+class TestToolResultStrictContract:
+    def _row(self, result: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "type": "tool_result",
+            "agent_id": "root",
+            "seq": 1,
+            "name": "read_file",
+            "result": result,
+        }
+
+    @pytest.mark.parametrize("missing", ["tool_call_id", "content"])
+    def test_missing_result_field_is_rejected(self, missing: str) -> None:
+        result = {"tool_call_id": "c1", "content": "x"}
+        del result[missing]
+        with pytest.raises(ValueError) as exc_info:
+            event_from_dict(self._row(result))
+        assert missing in str(exc_info.value)
+
+    def test_non_bool_is_error_is_rejected(self) -> None:
+        """``bool('yes')`` 会静默变成 True——错误标志必须严格是布尔值。"""
+        with pytest.raises(ValueError, match="is_error"):
+            event_from_dict(
+                self._row({"tool_call_id": "c1", "content": "x", "is_error": "yes"})
+            )
+
+    def test_non_dict_metadata_is_rejected(self) -> None:
+        with pytest.raises(ValueError, match="metadata"):
+            event_from_dict(
+                self._row({"tool_call_id": "c1", "content": "x", "metadata": "字符串"})
+            )
+
+    def test_null_metadata_is_accepted(self) -> None:
+        restored = event_from_dict(
+            self._row({"tool_call_id": "c1", "content": "x", "metadata": None})
+        )
+        assert isinstance(restored, ToolResultEvent)
+        assert restored.result.metadata is None
+
+    def test_embedded_tool_result_block_is_equally_strict(self) -> None:
+        """消息内容块里的 tool_result 走同一条严格路径。"""
+        with pytest.raises(ValueError) as exc_info:
+            event_from_dict(
+                {
+                    "type": "user_message",
+                    "agent_id": "root",
+                    "seq": 1,
+                    "message": {
+                        "role": "tool",
+                        "content": [{"type": "tool_result", "content": "x"}],
+                    },
+                }
+            )
+        assert "tool_call_id" in str(exc_info.value)

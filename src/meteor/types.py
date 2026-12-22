@@ -723,11 +723,14 @@ def _require(row: dict[str, Any], name: str, raw_type: str) -> Any:
     return row[name]
 
 
-def _require_str(row: dict[str, Any], name: str, raw_type: str) -> str:
-    value = _require(row, name, raw_type)
+def _require_str(row: dict[str, Any], name: str, where: str) -> str:
+    """取出必填字符串字段。``where`` 是错误信息里的位置描述（事件类型名或内容块位置）。"""
+    if name not in row:
+        raise ValueError(f"{where} 缺少必填字段 {name!r}")
+    value = row[name]
     if not isinstance(value, str):
         raise ValueError(
-            f"事件 {raw_type!r} 的字段 {name!r} 必须是字符串，实际为 {type(value).__name__}"
+            f"{where} 的字段 {name!r} 必须是字符串，实际为 {type(value).__name__}"
         )
     return value
 
@@ -763,36 +766,73 @@ def _message_from_dict(raw: Any, raw_type: str) -> Message:
 
 
 def _block_from_dict(raw: Any, role: str) -> ContentBlock:
+    """还原一个内容块。**严格契约**：缺字段、类型不对、多余字段一律报错。
+
+    静默把缺失字段补成空串是恢复路径的隐患——损坏的块会被读成空文本或空
+    ``tool_call_id``，模型照常接收，而日志校验完全发现不了。
+    """
     if not isinstance(raw, dict):
         raise ValueError(f"内容块必须是对象，实际为 {type(raw).__name__}")
     kind = raw.get("type")
+    where = f"消息（角色 {role!r}）的内容块 {kind!r}"
+
     if kind == "text":
-        return TextBlock(text=str(raw.get("text", "")))
+        _reject_unexpected_fields(raw, {"type", "text"}, where)
+        return TextBlock(text=_require_str(raw, "text", where))
+
     if kind == "reasoning":
+        _reject_unexpected_fields(raw, {"type", "text", "opaque"}, where)
         opaque = raw.get("opaque")
         if opaque is not None and not isinstance(opaque, str):
-            raise ValueError(f"推理块的 'opaque' 必须是字符串或缺省，实际为 {type(opaque).__name__}")
-        return ReasoningBlock(text=str(raw.get("text", "")), opaque=opaque)
+            raise ValueError(f"{where} 的 'opaque' 必须是字符串或缺省，实际为 {type(opaque).__name__}")
+        return ReasoningBlock(text=_require_str(raw, "text", where), opaque=opaque)
+
     if kind == "tool_call":
+        _reject_unexpected_fields(raw, {"type", "id", "name", "arguments_raw"}, where)
         return ToolCallBlock(
-            id=str(raw.get("id", "")),
-            name=str(raw.get("name", "")),
-            arguments_raw=str(raw.get("arguments_raw", "")),
+            id=_require_str(raw, "id", where),
+            name=_require_str(raw, "name", where),
+            arguments_raw=_require_str(raw, "arguments_raw", where),
         )
+
     if kind == "tool_result":
-        return _tool_result_from_dict(raw, "message.content")
+        _reject_unexpected_fields(
+            raw, {"type", "tool_call_id", "content", "is_error", "metadata"}, where
+        )
+        return _tool_result_from_dict(raw, where)
+
     raise ValueError(f"内容块类型 {kind!r} 不认识（消息角色 {role!r}）")
 
 
-def _tool_result_from_dict(raw: Any, raw_type: str) -> ToolResultBlock:
-    if not isinstance(raw, dict):
+def _reject_unexpected_fields(raw: dict[str, Any], allowed: set[str], where: str) -> None:
+    unexpected = set(raw) - allowed
+    if unexpected:
         raise ValueError(
-            f"事件 {raw_type!r} 的工具结果必须是对象，实际为 {type(raw).__name__}"
+            f"{where} 出现未定义的字段：{'、'.join(sorted(unexpected))}"
+            + f"（可能是日志格式版本不匹配，当前版本 {LOG_FORMAT_VERSION}）"
         )
+
+
+def _tool_result_from_dict(raw: Any, where: str) -> ToolResultBlock:
+    """还原工具结果块。**严格契约**：与事件层同样严格，不静默补默认值。"""
+    if not isinstance(raw, dict):
+        raise ValueError(f"{where} 的工具结果必须是对象，实际为 {type(raw).__name__}")
+
+    is_error = raw.get("is_error", False)
+    if not isinstance(is_error, bool):
+        raise ValueError(
+            f"{where} 的 'is_error' 必须是布尔值，实际为 {type(is_error).__name__}"
+        )
+
     metadata = raw.get("metadata")
+    if metadata is not None and not isinstance(metadata, dict):
+        raise ValueError(
+            f"{where} 的 'metadata' 必须是对象或 null，实际为 {type(metadata).__name__}"
+        )
+
     return ToolResultBlock(
-        tool_call_id=str(raw.get("tool_call_id", "")),
-        content=str(raw.get("content", "")),
-        is_error=bool(raw.get("is_error", False)),
+        tool_call_id=_require_str(raw, "tool_call_id", where),
+        content=_require_str(raw, "content", where),
+        is_error=is_error,
         metadata=decode_metadata(metadata) if isinstance(metadata, dict) else None,
     )
