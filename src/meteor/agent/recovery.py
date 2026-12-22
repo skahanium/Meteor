@@ -63,11 +63,15 @@ class RestoredAgent:
 
     agent: AgentHandle
     log: FileSessionLog
+    #: 会话身份（来自 ``session.json``）——**不是** ``agent.id``。
+    #: 多智能体日志里一个会话含多个智能体，两者不能混用。
+    session_id: str
     problems: tuple[str, ...] = ()
     warnings: tuple[str, ...] = ()
 
     @property
-    def session_id(self) -> str:
+    def agent_id(self) -> str:
+        """恢复出的智能体 id（``AgentHandle.id`` 的简写）。"""
         return self.agent.id
 
     def close(self) -> None:
@@ -92,6 +96,7 @@ def restore_agent(
     assembler: ContextAssembler | None = None,
     max_output_chars: int = DEFAULT_MAX_OUTPUT_CHARS,
     strict: bool = True,
+    allow_truncated_tail: bool = True,
 ) -> RestoredAgent:
     """读会话日志 → 校验不变量 → 返回可直接继续对话的 ``AgentHandle``。
 
@@ -111,6 +116,10 @@ def restore_agent(
         max_output_chars: 工具输出截断上限。
         strict: 为真时校验发现问题就拒绝恢复并抛 ``RecoveryError``；
             为假时照常恢复，把问题留给调用方自己看。
+        allow_truncated_tail: 为真（默认）时接受"尾部半行被丢弃"——
+            半行是崩溃的正常产物，ADR-0017 明确它不算数据损坏；
+            为假时只要打开日志产生了 ``warnings`` 就拒绝恢复，
+            适合"我要一份完整历史，缺一条都不行"的场景。
 
     Returns:
         ``RestoredAgent``：``.agent`` 是可继续对话的句柄（``add_user_message()``
@@ -133,6 +142,12 @@ def restore_agent(
     log = FileSessionLog(events_path, create=False)
 
     try:
+        if log.warnings and not allow_truncated_tail:
+            raise RecoveryError(
+                f"会话 {info.session_id!r} 的日志不完整，拒绝恢复"
+                + "（传 allow_truncated_tail=True 可接受丢弃尾部半行）：\n"
+                + "\n".join(f"  - {item}" for item in log.warnings)
+            )
         problems = validate_log(log.all_events())
         if problems and strict:
             raise RecoveryError(
@@ -164,6 +179,7 @@ def restore_agent(
     return RestoredAgent(
         agent=handle,
         log=log,
+        session_id=info.session_id,
         problems=tuple(problems),
         warnings=tuple(log.warnings),
     )

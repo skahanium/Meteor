@@ -705,3 +705,110 @@ class _NullModel:
 
     def stream(self, request: Any, cancel: Any) -> Any:  # pragma: no cover - 恢复不调用
         raise AssertionError("恢复阶段不应调用模型")
+
+# --------------------------------------------------------------------------- #
+# 自查补的回归用例
+# --------------------------------------------------------------------------- #
+
+
+class TestSessionIdIsNotAgentId:
+    def test_session_id_comes_from_session_metadata(self, tmp_path: Path) -> None:
+        """``RestoredAgent.session_id`` 必须是会话 id，不是智能体 id。
+
+        多智能体日志里一个会话含多个智能体，两者混用会让 ``--resume`` 找错目录。
+        """
+        info = _session(tmp_path)
+        FileSessionLog(info.events_path).close()
+        restored = restore_agent(info, model=_NullModel(), tools=create_builtin_registry())
+        try:
+            assert restored.session_id == info.session_id
+            assert restored.agent_id == "root"
+            assert restored.session_id != restored.agent_id
+        finally:
+            restored.close()
+
+
+class TestValidateLogAssumesOrderedInput:
+    def test_out_of_order_input_is_reported_as_seq_gap(self) -> None:
+        """校验假定输入按 ``seq`` 升序：乱序如实报成不连续，而不是替调用方排序。"""
+        events = _stamp(_healthy())
+        shuffled = [events[0], events[2], events[1], *events[3:]]
+        problems = validate_log(shuffled)
+        assert any("seq 不连续" in item for item in problems)
+
+    def test_single_missing_event_reports_one_problem_not_a_cascade(self) -> None:
+        """丢一条只报一处，不会因为后续全部错位而刷屏。"""
+        log = InMemoryLog()
+        events = [
+            log.append(UserMessageEvent(agent_id="root", message=Message.user(f"m{i}")))
+            for i in range(6)
+        ]
+        problems = validate_log(events[:2] + events[3:])
+        assert len(problems) == 1
+        assert "期望 3" in problems[0]
+
+
+class TestTruncatedTailPolicy:
+    def _with_half_line(self, tmp_path: Path) -> Any:
+        info = _session(tmp_path)
+        log = FileSessionLog(info.events_path)
+        log.append(UserMessageEvent(agent_id="root", message=Message.user("完整的一条")))
+        log.close()
+        # 模拟写一行到一半被杀。
+        with info.events_path.open("a", encoding="utf-8") as fh:
+            fh.write('{"type": "user_message", "agent_id": "root", "seq": 2, "mess')
+        return info
+
+    def test_half_line_is_accepted_by_default(self, tmp_path: Path) -> None:
+        """默认接受：半行是崩溃的正常产物（ADR-0017），不算数据损坏。"""
+        info = self._with_half_line(tmp_path)
+        restored = restore_agent(info, model=_NullModel(), tools=create_builtin_registry())
+        try:
+            assert len(restored.agent.log.all_events()) == 1
+            assert restored.warnings, "丢弃半行必须留痕"
+            assert any("半行" in item for item in restored.warnings)
+        finally:
+            restored.close()
+
+    def test_half_line_can_be_rejected(self, tmp_path: Path) -> None:
+        """需要完整历史时传 allow_truncated_tail=False 拒绝恢复。"""
+        info = self._with_half_line(tmp_path)
+        with pytest.raises(RecoveryError, match="不完整"):
+            restore_agent(
+                info,
+                model=_NullModel(),
+                tools=create_builtin_registry(),
+                allow_truncated_tail=False,
+            )
+
+
+class TestRestoredHandlePersists:
+    def test_new_events_are_written_to_disk(self, tmp_path: Path) -> None:
+        """恢复后继续对话，新事件真的落盘（不只是内存镜像）。"""
+        info = _session(tmp_path)
+        FileSessionLog(info.events_path).close()
+        restored = restore_agent(info, model=_NullModel(), tools=create_builtin_registry())
+        try:
+            restored.agent.add_user_message("你好")
+        finally:
+            restored.close()
+
+        lines = info.events_path.read_text(encoding="utf-8").strip().split("\n")
+        assert len(lines) == 2  # 日志头 + 一条用户消息
+        assert json.loads(lines[-1])["type"] == "user_message"
+
+    def test_close_is_idempotent(self, tmp_path: Path) -> None:
+        info = _session(tmp_path)
+        FileSessionLog(info.events_path).close()
+        restored = restore_agent(info, model=_NullModel(), tools=create_builtin_registry())
+        restored.close()
+        restored.close()  # 重复关闭安全
+
+    def test_context_manager_closes_log(self, tmp_path: Path) -> None:
+        info = _session(tmp_path)
+        FileSessionLog(info.events_path).close()
+        with restore_agent(info, model=_NullModel(), tools=create_builtin_registry()) as agent:
+            assert agent.id == "root"
+        # 退出 with 之后日志已关闭：再追加必须报错，而不是静默丢数据。
+        with pytest.raises(Exception):
+            agent.log.append(UserMessageEvent(agent_id="root", message=Message.user("x")))

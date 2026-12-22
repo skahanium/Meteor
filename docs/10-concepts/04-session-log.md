@@ -106,6 +106,11 @@ M1 的 `read_file` 正是靠 `metadata["path"]` 给 M4 的活锁检测供路径�
    重建句柄的 `restore_agent()` 在 `agent/recovery.py`（要构造 `AgentHandle`，
    不能放在 `context/` 里反向依赖循环层）。校验**只报告不抛异常**，
    是否拒绝恢复由调用方决定（`strict` 开关）。
+
+   尾部半行单独有一档：`FileSessionLog` 打开时丢弃半行并记入 `warnings`，
+   这是崩溃的正常产物（ADR-0017）；恢复默认接受它，需要"一条都不能少"时
+   传 `allow_truncated_tail=False` 拒绝。格式版本不匹配与中间行损坏则没有
+   开关——真损坏没有"带病继续"的选项。
 5. **分叉复制前缀，原日志不动**：每个会话文件永远是一条干净的线性历史，
    不引入分支索引（见 [ADR-0017](../20-design/decisions/0017-session-storage-and-fork.md)）。
 6. **存放位置**：`~/.local/state/meteor/sessions/<id>/`（工作区之外，权限 `0o700`）。

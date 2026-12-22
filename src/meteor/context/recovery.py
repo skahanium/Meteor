@@ -34,11 +34,14 @@ from meteor.types import (
 
 __all__ = ["validate_log"]
 
+
 def validate_log(events: Iterable[LogEvent]) -> list[str]:
     """逐条检查日志不变量，返回**可读的问题描述列表**。
 
     Args:
-        events: 按日志顺序给出的事件（``EventLog.all_events()`` 的结果即可）。
+        events: 按**日志顺序**给出的事件（``EventLog.all_events()`` 的结果即可）。
+            校验假定输入已按 ``seq`` 升序——它检查的正是"序号是否连续"，
+            不能替调用方排序：乱序输入会被如实报成 ``seq`` 不连续。
 
     Returns:
         问题描述列表；健康日志返回空列表。每个元素是一条独立、完整、
