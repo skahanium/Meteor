@@ -21,4 +21,6 @@
 
 | 文档 | 生命周期 |
 |---|---|
-| [research-notes.md](research-notes.md) | 外部调研证据汇编（结论已回写进 ADR-0004/0006/0014 与边界文档，M2 整理时可删） |
+| [m2-plan.md](m2-plan.md) | M2 阶段结束时删除（结论回写原理 04、ADR-0008/0017 与调试指南） |
+| [m2/](m2/) | M2 各步骤施工单，随 `m2-plan.md` 一并删除 |
+| [research-notes.md](research-notes.md) | 外部调研证据汇编（结论已回写进 ADR-0004/0006/0014 与边界文档，M2 收尾时删） |

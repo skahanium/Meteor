@@ -73,10 +73,19 @@
 
 ### M2 · 事件日志
 
-**做什么**：append-only 日志（带 `agent_id` / `parent_id`）、从日志投影上下文、会话恢复。
+**做什么**：事件编解码对称化（`to_dict` ↔ `from_dict`，metadata 类型保真）、
+append-only JSONL 落盘（`FileSessionLog`）、会话身份与目录约定、
+恢复（读日志 → 重建句柄 → 不变量校验）、分叉（复制前缀，原日志不动）、CLI 接线。
 
-**学到**：为什么日志是唯一事实来源（[ADR-0008](20-design/decisions/0008-log-is-source-of-truth.md)）；
-重放与恢复。
+**明确不做**：日志轮转/保留策略、跨进程并发写、凭证落盘、原文件内分支索引、TUI 会话树。
+
+**学到**：为什么日志是唯一事实来源（[ADR-0008](20-design/decisions/0008-log-is-source-of-truth.md)、
+[原理 04](10-concepts/04-session-log.md)）；重放、恢复与分叉都是"换一种投影方式"。
+
+**施工计划**：[`notes/m2-plan.md`](../notes/m2-plan.md)（M2 结束时删除）。
+
+**最高验收标准**：**恢复后投影等价**——多轮多工具会话落盘后由新进程读回，
+投影出的 `ModelRequest` 与原进程逐字段相同。
 
 ### M3 · 工具管道与权限
 

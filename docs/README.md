@@ -48,12 +48,13 @@
 3. [`10-concepts/01-agent-loop.md`](10-concepts/01-agent-loop.md) —— agent 的最小骨架，以及 Meteor 真实循环长什么样。
 4. [`10-concepts/02-context-assembly.md`](10-concepts/02-context-assembly.md) —— 模型每一轮到底看到了什么。
 5. [`10-concepts/03-tools.md`](10-concepts/03-tools.md) —— 工具：模型提议、框架执行，以及为什么安全在管道里。
-6. [`20-design/overview.md`](20-design/overview.md) —— Meteor 的分层和关键接口。
-7. [`20-design/boundary.md`](20-design/boundary.md) —— 能力边界：哪些信任、哪些要批准、哪些永不。
-8. [`20-design/decisions/README.md`](20-design/decisions/README.md) —— 每个设计决定背后的理由（按需读，不必全读）。
-9. [`90-roadmap.md`](90-roadmap.md) —— 建设顺序。
+6. [`10-concepts/04-session-log.md`](10-concepts/04-session-log.md) —— 会话日志：为什么日志是唯一事实来源，以及落盘的五个坑。
+7. [`20-design/overview.md`](20-design/overview.md) —— Meteor 的分层和关键接口。
+8. [`20-design/boundary.md`](20-design/boundary.md) —— 能力边界：哪些信任、哪些要批准、哪些永不。
+9. [`20-design/decisions/README.md`](20-design/decisions/README.md) —— 每个设计决定背后的理由（按需读，不必全读）。
+10. [`90-roadmap.md`](90-roadmap.md) —— 建设顺序。
 
-读完 1–7 就能说清 Meteor 的分层、边界和关键决定；动手前再读
+读完 1–8 就能说清 Meteor 的分层、边界和关键决定；动手前再读
 [`30-guide/development.md`](30-guide/development.md)，跑起来之后遇到问题读
 [`30-guide/debugging.md`](30-guide/debugging.md)。
 
