@@ -12,7 +12,10 @@
 * **多智能体与事件流**（ADR-0004 / ADR-0008 / ADR-0011）：每条事件都携带
   ``agent_id``、``parent_id``、``seq``、``ts`` 且自描述，支持直接序列化为 JSONL；
 * **运行时句柄不在本模块**：持有 ``ModelProvider`` / ``EventLog`` 等运行期协作对象的
-  ``AgentHandle`` 放在 ``agent/`` 层，避免底层词汇表反向依赖上层接口。
+  ``AgentHandle`` 放在 ``agent/`` 层，避免底层词汇表反向依赖上层接口；
+* **编解码对称**（ADR-0008 / ADR-0017）：``to_dict()`` 与 ``event_from_dict()`` 严格互逆，
+  ``metadata`` 里的 ``Path`` / ``tuple`` 用 ``__type__`` 标签保真——
+  只有写没有读的系统，落盘等于单向倾倒。
 """
 
 from __future__ import annotations
@@ -62,6 +65,12 @@ __all__ = [
     "LogEvent",
     "AgentEvent",
     "snapshot_to_dict",
+    "LOG_FORMAT_VERSION",
+    "METADATA_TYPE_KEY",
+    "EVENT_REGISTRY",
+    "encode_metadata",
+    "decode_metadata",
+    "event_from_dict",
 ]
 
 Role = Literal["system", "user", "assistant", "tool", "harness"]
@@ -502,7 +511,8 @@ def _serialize(value: Any) -> Any:
             "is_error": value.is_error,
         }
         if value.metadata is not None:
-            result["metadata"] = _serialize(value.metadata)
+            # metadata 里可能有 Path / tuple，必须走带类型标签的编码（ADR-0008）。
+            result["metadata"] = encode_metadata(value.metadata)
         return result
     if isinstance(value, BaseEvent):
         return value.to_dict()
@@ -518,3 +528,271 @@ def _serialize(value: Any) -> Any:
 def snapshot_to_dict(snapshot: AgentSnapshot) -> dict[str, Any]:
     """把 ``AgentSnapshot`` 转为自描述 JSON 兼容字典。"""
     return {"type": "agent_snapshot", **_serialize(snapshot)}
+
+
+# --------------------------------------------------------------------------- #
+# 事件编解码（ADR-0008 / ADR-0017）
+# --------------------------------------------------------------------------- #
+
+#: 会话日志格式版本号（M2-2 写进日志首行）。格式变了就 +1，旧日志据此拒绝或迁移。
+LOG_FORMAT_VERSION = 1
+
+#: metadata 类型标签的键名。固定前缀，避免与真实数据撞名。
+METADATA_TYPE_KEY = "__type__"
+
+
+def encode_metadata(metadata: dict[str, Any]) -> dict[str, Any]:
+    """把 metadata 编码成 JSON 兼容字典，**保留 Path 与 tuple 的类型信息**。
+
+    只对 ``metadata`` 打标签：工具结果里的普通字符串/数字不需要，
+    否则日志会膨胀且难读（见 M2-1 施工单的取舍）。
+
+    标签形式固定为 ``{"__type__": "path", "value": "..."}`` /
+    ``{"__type__": "tuple", "value": [...]}``，递归处理嵌套的 dict / list / tuple。
+    """
+    encoded: dict[str, Any] = {}
+    for key, value in metadata.items():
+        encoded[str(key)] = _encode_metadata_value(value)
+    return encoded
+
+
+def _encode_metadata_value(value: Any) -> Any:
+    if isinstance(value, Path):
+        return {METADATA_TYPE_KEY: "path", "value": str(value)}
+    if isinstance(value, tuple):
+        return {
+            METADATA_TYPE_KEY: "tuple",
+            "value": [_encode_metadata_value(item) for item in value],
+        }
+    if isinstance(value, list):
+        return [_encode_metadata_value(item) for item in value]
+    if isinstance(value, dict):
+        return {str(k): _encode_metadata_value(v) for k, v in value.items()}
+    if isinstance(value, BaseEvent):
+        return value.to_dict()
+    if hasattr(value, "__dataclass_fields__"):
+        return {
+            item.name: _encode_metadata_value(getattr(value, item.name))
+            for item in fields(value)
+        }
+    return value
+
+
+def decode_metadata(raw: dict[str, Any]) -> dict[str, Any]:
+    """把编码后的 metadata 还原，**恢复 Path 与 tuple 的真实类型**。
+
+    Raises:
+        ValueError: 遇到不认识的 ``__type__`` 标签——宁可报错也不猜，
+            猜错会让恢复后的会话带着变形的元数据继续跑。
+    """
+    decoded: dict[str, Any] = {}
+    for key, value in raw.items():
+        decoded[str(key)] = _decode_metadata_value(value)
+    return decoded
+
+
+def _decode_metadata_value(value: Any) -> Any:
+    if isinstance(value, dict):
+        tag = value.get(METADATA_TYPE_KEY)
+        if tag is None:
+            return {str(k): _decode_metadata_value(v) for k, v in value.items()}
+        if tag == "path":
+            return Path(str(value.get("value", "")))
+        if tag == "tuple":
+            inner = value.get("value", [])
+            if not isinstance(inner, list):
+                raise ValueError(
+                    f"metadata 的 tuple 标签必须带 list 类型的 value，实际为 {type(inner).__name__}"
+                )
+            return tuple(_decode_metadata_value(item) for item in inner)
+        raise ValueError(f"metadata 出现不认识的类型标签 {tag!r}（可能是日志格式版本不匹配）")
+    if isinstance(value, list):
+        return [_decode_metadata_value(item) for item in value]
+    return value
+
+
+#: 事件类型 → 事件类。只包含**持久化**事件（``LogEvent`` 的 9 个成员）；
+#: 流式增量事件（``text_delta`` / ``reasoning_delta``）刻意不在其中——
+#: 它们描述传输过程而非发生过什么，写进日志会让恢复重建出碎片消息。
+EVENT_REGISTRY: dict[str, type[BaseEvent]] = {
+    cls.event_type: cls
+    for cls in (
+        TurnStartedEvent,
+        UserMessageEvent,
+        AssistantMessageEvent,
+        ToolCallStartedEvent,
+        ToolResultEvent,
+        HarnessMessageEvent,
+        TurnFinishedEvent,
+        AgentCancelledEvent,
+        ErrorEvent,
+    )
+}
+
+
+def event_from_dict(row: Any) -> BaseEvent:
+    """把 ``to_dict()`` 的产物还原成事件对象（与 ``to_dict`` 严格互逆）。
+
+    入参声明为 ``Any``：落盘读回的行来自外部数据，类型不可信，
+    必须在函数内自检并给出可读错误，而不是让调用方先做 ``cast``。
+
+    Raises:
+        ValueError: 行不是对象、缺 ``type``、``type`` 未注册（未知事件或流式增量事件）、
+            缺少必填字段、或出现未定义的多余字段。错误信息一律带上类型名或字段名，
+            绝不抛出裸 ``KeyError``——恢复路径需要可读的问题描述。
+    """
+    if not isinstance(row, dict):
+        raise ValueError(f"事件行必须是 JSON 对象，实际为 {type(row).__name__}")
+
+    raw_type = row.get("type")
+    if not isinstance(raw_type, str) or not raw_type:
+        raise ValueError(f"事件行缺少字符串字段 'type'：{row!r:.120}")
+    cls = EVENT_REGISTRY.get(raw_type)
+    if cls is None:
+        known = "、".join(sorted(EVENT_REGISTRY))
+        raise ValueError(f"事件类型 {raw_type!r} 未注册（不是可持久化事件）；已注册：{known}")
+
+    common = _common_event_fields(row, raw_type)
+    # type 是判别标签而非事件字段：必须与公共头一起排除，否则会被误判成多余字段。
+    reserved = {*common, "type"}
+    payload = {key: value for key, value in row.items() if key not in reserved}
+    kwargs: dict[str, Any] = dict(common)
+
+    if cls in (UserMessageEvent, HarnessMessageEvent):
+        kwargs["message"] = _message_from_dict(_require(row, "message", raw_type), raw_type)
+    elif cls is AssistantMessageEvent:
+        kwargs["message"] = _message_from_dict(_require(row, "message", raw_type), raw_type)
+        kwargs["finish_reason"] = _require_str(row, "finish_reason", raw_type)
+        kwargs["usage"] = _usage_from_dict(row.get("usage"), raw_type)
+    elif cls is TurnStartedEvent:
+        kwargs["turn_id"] = _require_str(row, "turn_id", raw_type)
+    elif cls is TurnFinishedEvent:
+        kwargs["turn_id"] = _require_str(row, "turn_id", raw_type)
+        kwargs["finish_reason"] = _require_str(row, "finish_reason", raw_type)
+        kwargs["usage"] = _usage_from_dict(row.get("usage"), raw_type)
+    elif cls is ToolCallStartedEvent:
+        kwargs["tool_call_id"] = _require_str(row, "tool_call_id", raw_type)
+        kwargs["name"] = _require_str(row, "name", raw_type)
+        kwargs["arguments_raw"] = _require_str(row, "arguments_raw", raw_type)
+    elif cls is ToolResultEvent:
+        kwargs["name"] = _require_str(row, "name", raw_type)
+        kwargs["result"] = _tool_result_from_dict(_require(row, "result", raw_type), raw_type)
+        duration = row.get("duration_ms", 0)
+        if not isinstance(duration, int) or isinstance(duration, bool):
+            raise ValueError(f"事件 {raw_type!r} 的字段 'duration_ms' 必须是整数，实际为 {duration!r}")
+        kwargs["duration_ms"] = duration
+    elif cls is AgentCancelledEvent:
+        kwargs["reason"] = _require_str(row, "reason", raw_type)
+    elif cls is ErrorEvent:
+        kwargs["code"] = _require_str(row, "code", raw_type)
+        kwargs["message"] = _require_str(row, "message", raw_type)
+
+    # 未知的多余字段直接报错：日志格式是严格契约，悄悄丢弃等于伪造历史。
+    known_fields = {item.name for item in fields(cls)}
+    unexpected = set(payload) - known_fields
+    if unexpected:
+        raise ValueError(
+            f"事件 {raw_type!r} 出现未定义的字段：{'、'.join(sorted(unexpected))}"
+            + f"（可能是日志格式版本不匹配，当前版本 {LOG_FORMAT_VERSION}）"
+        )
+
+    return cls(**kwargs)
+
+
+def _common_event_fields(row: dict[str, Any], raw_type: str) -> dict[str, Any]:
+    agent_id = _require_str(row, "agent_id", raw_type)
+    parent_id = row.get("parent_id")
+    if parent_id is not None and not isinstance(parent_id, str):
+        raise ValueError(
+            f"事件 {raw_type!r} 的字段 'parent_id' 必须是字符串或 null，实际为 {parent_id!r}"
+        )
+    seq = row.get("seq", 0)
+    if not isinstance(seq, int) or isinstance(seq, bool):
+        raise ValueError(f"事件 {raw_type!r} 的字段 'seq' 必须是整数，实际为 {seq!r}")
+    ts = row.get("ts")
+    if ts is None:
+        ts = utc_now()
+    elif not isinstance(ts, str):
+        raise ValueError(f"事件 {raw_type!r} 的字段 'ts' 必须是字符串，实际为 {ts!r}")
+    return {"agent_id": agent_id, "parent_id": parent_id, "seq": seq, "ts": ts}
+
+
+def _require(row: dict[str, Any], name: str, raw_type: str) -> Any:
+    if name not in row:
+        raise ValueError(f"事件 {raw_type!r} 缺少必填字段 {name!r}")
+    return row[name]
+
+
+def _require_str(row: dict[str, Any], name: str, raw_type: str) -> str:
+    value = _require(row, name, raw_type)
+    if not isinstance(value, str):
+        raise ValueError(
+            f"事件 {raw_type!r} 的字段 {name!r} 必须是字符串，实际为 {type(value).__name__}"
+        )
+    return value
+
+
+def _usage_from_dict(raw: Any, raw_type: str) -> Usage:
+    if raw is None:
+        return Usage()
+    if not isinstance(raw, dict):
+        raise ValueError(f"事件 {raw_type!r} 的字段 'usage' 必须是对象，实际为 {type(raw).__name__}")
+    values: dict[str, int] = {}
+    for name in ("prompt_tokens", "completion_tokens", "total_tokens", "cached_tokens", "cache_creation_tokens"):
+        value = raw.get(name, 0)
+        if not isinstance(value, int) or isinstance(value, bool):
+            raise ValueError(
+                f"事件 {raw_type!r} 的 usage.{name} 必须是整数，实际为 {value!r}"
+            )
+        values[name] = value
+    return Usage(**values)
+
+
+def _message_from_dict(raw: Any, raw_type: str) -> Message:
+    if not isinstance(raw, dict):
+        raise ValueError(f"事件 {raw_type!r} 的字段 'message' 必须是对象，实际为 {type(raw).__name__}")
+    role = _require_str(raw, "role", f"{raw_type}.message")
+    if role not in ("system", "user", "assistant", "tool", "harness"):
+        raise ValueError(f"消息角色 {role!r} 不认识")
+    content = raw.get("content")
+    if not isinstance(content, list):
+        raise ValueError(
+            f"消息 {raw_type}.message 的 'content' 必须是内容块数组，实际为 {type(content).__name__}"
+        )
+    return Message(role=role, content=tuple(_block_from_dict(block, role) for block in content))
+
+
+def _block_from_dict(raw: Any, role: str) -> ContentBlock:
+    if not isinstance(raw, dict):
+        raise ValueError(f"内容块必须是对象，实际为 {type(raw).__name__}")
+    kind = raw.get("type")
+    if kind == "text":
+        return TextBlock(text=str(raw.get("text", "")))
+    if kind == "reasoning":
+        opaque = raw.get("opaque")
+        if opaque is not None and not isinstance(opaque, str):
+            raise ValueError(f"推理块的 'opaque' 必须是字符串或缺省，实际为 {type(opaque).__name__}")
+        return ReasoningBlock(text=str(raw.get("text", "")), opaque=opaque)
+    if kind == "tool_call":
+        return ToolCallBlock(
+            id=str(raw.get("id", "")),
+            name=str(raw.get("name", "")),
+            arguments_raw=str(raw.get("arguments_raw", "")),
+        )
+    if kind == "tool_result":
+        return _tool_result_from_dict(raw, "message.content")
+    raise ValueError(f"内容块类型 {kind!r} 不认识（消息角色 {role!r}）")
+
+
+def _tool_result_from_dict(raw: Any, raw_type: str) -> ToolResultBlock:
+    if not isinstance(raw, dict):
+        raise ValueError(
+            f"事件 {raw_type!r} 的工具结果必须是对象，实际为 {type(raw).__name__}"
+        )
+    metadata = raw.get("metadata")
+    return ToolResultBlock(
+        tool_call_id=str(raw.get("tool_call_id", "")),
+        content=str(raw.get("content", "")),
+        is_error=bool(raw.get("is_error", False)),
+        metadata=decode_metadata(metadata) if isinstance(metadata, dict) else None,
+    )

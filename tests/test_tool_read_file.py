@@ -56,14 +56,17 @@ class TestReadFileBasics:
         assert "   2 | 鸡蛋" in result.content
         assert "   3 | 咖啡豆" in result.content
         assert "后方还有" not in result.content
+        # metadata["path"] 自 M2-1 起是 Path 对象（供 M4 活锁检测跨平台比较）
+        assert result.metadata is not None
         assert result.metadata == {
-            "path": str(target.resolve()),
+            "path": target.resolve(),
             "offset": 1,
             "limit": 200,
             "start_line": 1,
             "end_line": 3,
             "total_lines": 3,
         }
+        assert isinstance(result.metadata["path"], Path)
 
     async def test_reads_absolute_path_and_paginates(self, tmp_path: Path) -> None:
         target = tmp_path / "lines.txt"

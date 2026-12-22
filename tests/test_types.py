@@ -254,11 +254,16 @@ class TestEventSerialization:
 
         assert len(seen_types) == len(events)
 
-        # 验证 Path 与推理块已正确序列化
+        # 验证推理块已正确序列化
         assistant_dict = events[4].to_dict()
         assert assistant_dict["message"]["content"][0]["type"] == "reasoning"
+        # metadata 里的 Path 自 M2-1 起带类型标签（保证读回仍是 Path），
+        # 往返保真由 tests/test_event_codec.py 专门断言。
         tool_result_dict = events[6].to_dict()
-        assert tool_result_dict["result"]["metadata"]["path"] == "a.py"
+        assert tool_result_dict["result"]["metadata"]["path"] == {
+            "__type__": "path",
+            "value": "a.py",
+        }
 
     def test_snapshot_to_dict_serializable(self) -> None:
         snap = AgentSnapshot(

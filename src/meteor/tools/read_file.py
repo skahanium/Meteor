@@ -4,7 +4,9 @@
 
 * **M3 判定与审批**：参数里直接携带结构化 ``path``，管道可在执行前精确判定；
 * **M4 标记与活锁检测**：``ToolResult.metadata`` 记录规范化后的 ``path`` 与行号区间，
-  供重复读取标记与"清理后 2 轮重读"活锁检测使用；
+  供重复读取标记与"清理后 2 轮重读"活锁检测使用。
+  **``path`` 必须是 ``pathlib.Path`` 而非字符串**：M2-1 的类型标签让 ``Path`` 能无损
+  落盘与读回，字符串则会在跨平台比较时出问题（Windows 大小写不敏感、POSIX 敏感）。
 * **上下文保护**：默认分页读取（每页 200 行）、拒绝把二进制文件倾倒进上下文。
 """
 
@@ -59,20 +61,20 @@ def _read_file_sync(resolved: Path, display_path: str, offset: int, limit: int) 
         return ToolResult(
             content=f"错误：文件不存在：{display_path}",
             is_error=True,
-            metadata={"path": str(resolved)},
+            metadata={"path": resolved},
         )
     if resolved.is_dir():
         return ToolResult(
             content=f"错误：{display_path} 是目录，不是文件。请先查看目录内容再指定具体文件。",
             is_error=True,
-            metadata={"path": str(resolved)},
+            metadata={"path": resolved},
         )
 
     if not resolved.is_file():
         return ToolResult(
             content=f"错误：{display_path} 不是普通文件（可能是管道或设备文件），无法读取。",
             is_error=True,
-            metadata={"path": str(resolved)},
+            metadata={"path": resolved},
         )
 
     selected: list[str] = []
@@ -86,7 +88,7 @@ def _read_file_sync(resolved: Path, display_path: str, offset: int, limit: int) 
                 return ToolResult(
                     content=f"错误：{display_path} 看起来是二进制文件（共 {size} 字节），无法按文本读取。",
                     is_error=True,
-                    metadata={"path": str(resolved), "binary": True, "size_bytes": size},
+                    metadata={"path": resolved, "binary": True, "size_bytes": size},
                 )
         with resolved.open("r", encoding="utf-8", errors="replace", newline=None) as tfh:
             for lineno, raw_line in enumerate(tfh, start=1):
@@ -97,14 +99,14 @@ def _read_file_sync(resolved: Path, display_path: str, offset: int, limit: int) 
         return ToolResult(
             content=f"错误：无法读取文件 {display_path}：{exc}",
             is_error=True,
-            metadata={"path": str(resolved)},
+            metadata={"path": resolved},
         )
     if total_lines == 0:
         return ToolResult(
             content=f"{display_path} | 空文件（共 0 行）",
             is_error=False,
             metadata={
-                "path": str(resolved),
+                "path": resolved,
                 "offset": offset,
                 "limit": limit,
                 "start_line": 0,
@@ -118,7 +120,7 @@ def _read_file_sync(resolved: Path, display_path: str, offset: int, limit: int) 
             content=f"错误：起始行 offset={offset} 超出文件总行数（{display_path} 共 {total_lines} 行）。",
             is_error=True,
             metadata={
-                "path": str(resolved),
+                "path": resolved,
                 "offset": offset,
                 "limit": limit,
                 "total_lines": total_lines,
@@ -141,7 +143,7 @@ def _read_file_sync(resolved: Path, display_path: str, offset: int, limit: int) 
         content="\n".join(parts),
         is_error=False,
         metadata={
-            "path": str(resolved),
+            "path": resolved,
             "offset": offset,
             "limit": limit,
             "start_line": offset,
