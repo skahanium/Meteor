@@ -34,11 +34,12 @@
 | `config.py` | 配置加载：CLI > 环境变量 > TOML > 默认值 | M1 |
 | `context/log.py` | 只追加的事件日志接缝（`EventLog`）；M1 内存实现，M2 落盘与恢复/分叉 | M1 起（M2 落盘） |
 | `context/assembler.py` | 日志 → 模型消息的确定性投影；系统提示分段；压缩边界 | M1 起（M4 压缩） |
+| `context/recovery.py` | 恢复时的日志不变量校验（`validate_log`）：`seq` 连续、`tool_call_id` 配对、turn 成对、血缘自洽；只报告不抛异常 | M2 |
 | `model/` | `ModelProvider` 接口 + Chat Completions（DeepSeek）适配器；重试/降级包装 | M1（M5 加固） |
 | `tools/` | 工具定义 + 执行管道：校验 → 权限 → 执行 → 截断 → 记录；内置最小原语 | M1 起 |
 | `permission/` | 规则集（allow / deny / ask）+ 审批接缝，失败即关闭 | M3 |
 | `sandbox/` | 边界定义 + 沙箱提供者（三阶段） | M3 起 |
-| `agent/` | 智能体句柄、事件流、状态快照、核心循环；M7 补齐树、委派、消息、预算 | M1 起（M7 完整） |
+| `agent/` | 智能体句柄、事件流、状态快照、核心循环、恢复（`restore_agent`）；M7 补齐树、委派、消息、预算 | M1 起（M2 恢复，M7 完整） |
 | `app/` | CLI 入口、JSON 模式、终端 REPL、共享取消辅助 `turn.py` | M1 起 |
 | `testing/` | 假模型服务器 + 抓包 + 重放 | M0 |
 

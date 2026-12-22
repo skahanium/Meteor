@@ -10,6 +10,7 @@ from meteor.context.assembler import (
     ContextAssembler,
     DefaultContextAssembler,
 )
+from meteor.context.recovery import validate_log
 from meteor.context.log import (
     LOG_HEADER_MARKER,
     EventLog,
@@ -28,6 +29,7 @@ __all__ = [
     "LogFormatError",
     "LogCorruptedError",
     "LOG_HEADER_MARKER",
+    "validate_log",
     "DEFAULT_IDENTITY_PROMPT",
     "ContextAssembler",
     "DefaultContextAssembler",

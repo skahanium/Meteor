@@ -102,6 +102,10 @@ M1 的 `read_file` 正是靠 `metadata["path"]` 给 M4 的活锁检测供路径�
 4. **恢复是一次不变量校验**：读回日志后逐条检查 `seq` 连续、
    `tool_call_id` 全部配对、`TurnStarted` / `TurnFinished` 成对、血缘自洽。
    有问题就报告，不让它带着病继续跑。
+   实现上分成两半：纯校验 `validate_log()` 在 `context/recovery.py`（只依赖日志层），
+   重建句柄的 `restore_agent()` 在 `agent/recovery.py`（要构造 `AgentHandle`，
+   不能放在 `context/` 里反向依赖循环层）。校验**只报告不抛异常**，
+   是否拒绝恢复由调用方决定（`strict` 开关）。
 5. **分叉复制前缀，原日志不动**：每个会话文件永远是一条干净的线性历史，
    不引入分支索引（见 [ADR-0017](../20-design/decisions/0017-session-storage-and-fork.md)）。
 6. **存放位置**：`~/.local/state/meteor/sessions/<id>/`（工作区之外，权限 `0o700`）。

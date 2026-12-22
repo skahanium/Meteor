@@ -61,3 +61,25 @@ def test_app_renderers_do_not_access_private_agent_internals() -> None:
                 assert node.attr not in ("_events", "_stream_reply", "_execute_tool_batch"), (
                     f"{rel} 违规访问了核心私有属性 {node.attr}"
                 )
+
+def test_recovery_validation_stays_in_log_layer() -> None:
+    """M2-4：日志校验必须留在 context/ 层，恢复重建句柄才放在 agent/ 层。
+
+    ``context/recovery.py`` 若导入 ``agent/``，日志层就反向依赖了循环层——
+    分层纪律失效，而校验本是纯函数，本不需要任何运行期协作对象。
+    """
+    imports = _imports_in_file(Path("src/meteor/context/recovery.py"))
+    forbidden = ("meteor.agent", "meteor.model", "meteor.tools", "meteor.app")
+    for mod in imports:
+        for bad in forbidden:
+            assert not (mod == bad.rstrip(".") or mod.startswith(bad)), (
+                f"架构分层违规：context/recovery.py 不应导入 {mod}"
+            )
+
+
+def test_restore_module_does_not_touch_frontends() -> None:
+    """恢复是核心能力：``agent/recovery.py`` 不依赖任何前端（app/）。"""
+    imports = _imports_in_file(Path("src/meteor/agent/recovery.py"))
+    assert not any(mod == "meteor.app" or mod.startswith("meteor.app") for mod in imports), (
+        f"架构分层违规：agent/recovery.py 不应导入前端：{sorted(imports)}"
+    )
