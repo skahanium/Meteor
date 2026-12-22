@@ -245,6 +245,21 @@ class TestMetadataTypeFidelity:
             decode_metadata({"x": {METADATA_TYPE_KEY: "tuple", "value": "not-a-list"}})
 
 
+    def test_malformed_path_tag_raises(self) -> None:
+        with pytest.raises(ValueError, match="path 标签"):
+            decode_metadata({"p": {METADATA_TYPE_KEY: "path"}})
+        with pytest.raises(ValueError, match="path 标签"):
+            decode_metadata({"p": {METADATA_TYPE_KEY: "path", "value": 123}})
+        with pytest.raises(ValueError, match="未定义字段"):
+            decode_metadata({"p": {METADATA_TYPE_KEY: "path", "value": "/a", "extra": 1}})
+
+    def test_tuple_tag_missing_value_or_extra_field_raises(self) -> None:
+        with pytest.raises(ValueError, match="缺少必填字段"):
+            decode_metadata({"t": {METADATA_TYPE_KEY: "tuple"}})
+        with pytest.raises(ValueError, match="未定义字段"):
+            decode_metadata({"t": {METADATA_TYPE_KEY: "tuple", "value": [1], "extra": 1}})
+
+
 class TestStrictRejection:
     def test_streaming_delta_event_is_rejected(self) -> None:
         for raw_type in ("text_delta", "reasoning_delta"):

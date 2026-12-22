@@ -32,6 +32,7 @@
 | `types.py` | 词汇表：内容块、消息、模型请求、事件、智能体规格、边界、预算 | M1 |
 | `cancel.py` | 树形协作取消令牌（沿智能体树与工具任务向下传播） | M1 |
 | `config.py` | 配置加载：CLI > 环境变量 > TOML > 默认值 | M1 |
+| `session.py` | 会话身份与目录约定（`SessionInfo`、`session.json`，工作区之外硬约束） | M2 |
 | `context/log.py` | 只追加的事件日志接缝（`EventLog`）；M1 内存实现，M2 落盘与恢复/分叉 | M1 起（M2 落盘） |
 | `context/assembler.py` | 日志 → 模型消息的确定性投影；系统提示分段；压缩边界 | M1 起（M4 压缩） |
 | `context/recovery.py` | 恢复时的日志不变量校验（`validate_log`）：`seq` 连续、`tool_call_id` 配对、turn 成对、血缘自洽；只报告不抛异常 | M2 |
@@ -41,7 +42,7 @@
 | `permission/` | 规则集（allow / deny / ask）+ 审批接缝，失败即关闭 | M3 |
 | `sandbox/` | 边界定义 + 沙箱提供者（三阶段） | M3 起 |
 | `agent/` | 智能体句柄、事件流、状态快照、核心循环、恢复（`restore_agent`）、分叉（`fork_agent`）；M7 补齐树、委派、消息、预算 | M1 起（M2 恢复/分叉，M7 完整） |
-| `app/` | CLI 入口、JSON 模式、终端 REPL、共享取消辅助 `turn.py` | M1 起 |
+| `app/` | CLI 入口、会话接线 `session_wiring.py`、JSON 模式、终端 REPL、共享取消辅助 `turn.py` | M1 起（M2 接线） |
 | `testing/` | 假模型服务器 + 抓包 + 重放 | M0 |
 
 ## 三、三个关键接口
@@ -203,9 +204,12 @@ src/meteor/
   types.py          词汇表（所有模块共享的类型）
   cancel.py         树形协作取消令牌
   config.py         配置加载
+  session.py        会话身份、元信息与目录约定（工作区之外硬约束）
   context/          事件日志接缝 + 上下文投影
-    log.py          EventLog 协议与内存实现
+    log.py          EventLog 协议、InMemoryLog、FileSessionLog 与只读解析
     assembler.py    日志 → ModelRequest 的确定性投影
+    recovery.py     恢复时的日志不变量校验（validate_log）
+    fork.py         分叉点解析（ForkPoint）与只读视图（ForkView）
   model/            模型提供者接口与适配器
     base.py         ModelProvider 协议与异常体系
     chat_completions.py   DeepSeek 流式适配器
@@ -223,8 +227,11 @@ src/meteor/
     handle.py       AgentHandle / RunResult
     events.py       事件流与状态快照
     loop.py         核心循环 run_agent
+    recovery.py     从落盘日志重建句柄（restore_agent / RestoredAgent）
+    fork.py         复制前缀建新分支（fork_agent / ForkedAgent）
   app/              前端
     cli.py          命令行入口
+    session_wiring.py  新建 / 恢复 / 分叉的公开接线入口
     turn.py         共享的 Ctrl-C 取消辅助
     json_mode.py    JSON 模式消费者
     repl.py         终端 REPL 消费者

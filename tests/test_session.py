@@ -291,3 +291,21 @@ class TestIntegrationWithFileSessionLog:
         info = new_session(model="m", workspace=workspace, state_dir=state_dir)
         with pytest.raises(FrozenInstanceError):
             setattr(info, "model", "other")
+
+
+class TestSessionIdValidation:
+    @pytest.mark.parametrize("bad_id", ["", "   ", ".", "..", "../escape", "a/b", "a\\b"])
+    def test_rejects_invalid_or_traversal_session_id(
+        self, bad_id: str, workspace: Path, state_dir: Path
+    ) -> None:
+        with pytest.raises(SessionError, match="非法"):
+            session_path(bad_id, state_dir=state_dir)
+        with pytest.raises(SessionError, match="非法"):
+            new_session(
+                model="deepseek-chat",
+                workspace=workspace,
+                state_dir=state_dir,
+                session_id=bad_id,
+            )
+        with pytest.raises(SessionError, match="非法"):
+            load_session(bad_id, state_dir=state_dir)

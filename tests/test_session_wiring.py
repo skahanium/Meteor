@@ -384,3 +384,191 @@ class _ScriptedSession:
         if not self._inputs:
             raise EOFError
         return self._inputs.pop(0)
+
+class TestReviewRegressions:
+    async def test_repl_fork_rebinds_renderer_and_writes_new_branch(
+        self, tmp_path: Path
+    ) -> None:
+        """REPL 执行 /fork 1 后继续对话：新分支输出能正常渲染、写入新日志、原日志不动。"""
+        from meteor.app.session_wiring import start_new_session
+        from meteor.model import ChatCompletionsProvider
+        from meteor.tools import create_builtin_registry
+        from meteor.types import AgentSpec, Boundary
+
+        ws = _ws(tmp_path)
+        state = _state(tmp_path)
+        script = parse_replies(
+            [
+                {"text": "原分支第一答"},
+                {"text": "新分支的回答"},
+            ]
+        )
+        with FakeModel(script) as fake:
+            async with ChatCompletionsProvider(base_url=fake.base_url) as provider:
+                startup = start_new_session(
+                    model="deepseek-chat",
+                    workspace=ws,
+                    provider=provider,
+                    tools=create_builtin_registry(),
+                    spec=AgentSpec(
+                        name="root", model="deepseek-chat", boundary=Boundary(workspace=ws)
+                    ),
+                    state_dir=state,
+                )
+                try:
+                    buffer = io.StringIO()
+                    console = Console(file=buffer, width=200)
+                    code = await run_repl(
+                        startup.agent,
+                        console=console,
+                        session=_ScriptedSession(
+                            ["第一问", "/fork 1", "分支上的提问", "/exit"]
+                        ),
+                        state_dir=state,
+                        session_info=startup.info,
+                    )
+                    assert code == 0
+                    rendered = buffer.getvalue()
+                    assert "原分支第一答" in rendered
+                    assert "已分叉" in rendered
+                    # 关键：若没有重新绑定 renderer 到新分支的 EventStream，这句根本不会打印出来。
+                    assert "新分支的回答" in rendered
+                finally:
+                    startup.close()
+
+            captures = list(fake.captures)
+        assert len(captures) == 2
+        branch_sent = json.dumps(captures[1].request["messages"], ensure_ascii=False)
+        assert "第一问" not in branch_sent
+        assert "分支上的提问" in branch_sent
+
+        sessions = list_sessions(state_dir=state)
+        assert len(sessions) == 2
+
+    async def test_cli_resume_preserves_session_model_and_cli_overrides_it(
+        self, tmp_path: Path
+    ) -> None:
+        """--resume 默认沿用 session.json 里的 model；显式传 --model 时 CLI 优先。"""
+        with FakeModel(parse_replies([{"text": "首轮"}])) as fake:
+            code = await async_main(
+                ["-p", "问1", "--json", "--model", "deepseek-reasoner", *_argv(tmp_path, fake)],
+                stdout=io.StringIO(),
+            )
+            assert code == 0
+
+        # 不传 --model：应沿用 deepseek-reasoner
+        with FakeModel(parse_replies([{"text": "续轮"}])) as fake2:
+            out2 = io.StringIO()
+            code2 = await async_main(
+                ["-p", "问2", "--json", "--resume", *_argv(tmp_path, fake2)],
+                stdout=out2,
+            )
+            assert code2 == 0
+            assert fake2.captures[0].request["model"] == "deepseek-reasoner"
+            assert _json_lines(out2.getvalue())[0]["model"] == "deepseek-reasoner"
+
+        # 显式传 --model：CLI 优先级高于 session.json
+        with FakeModel(parse_replies([{"text": "覆盖"}])) as fake3:
+            out3 = io.StringIO()
+            code3 = await async_main(
+                [
+                    "-p",
+                    "问3",
+                    "--json",
+                    "--resume",
+                    "--model",
+                    "deepseek-chat",
+                    *_argv(tmp_path, fake3),
+                ],
+                stdout=out3,
+            )
+            assert code3 == 0
+            assert fake3.captures[0].request["model"] == "deepseek-chat"
+            assert _json_lines(out3.getvalue())[0]["model"] == "deepseek-chat"
+
+    async def test_cli_catches_recovery_and_session_errors_cleanly(
+        self, tmp_path: Path
+    ) -> None:
+        """脏日志（RecoveryError）、坏元信息（SessionMetaError）、工作区内 state_dir 都应返回退出码 2。"""
+        ws = _ws(tmp_path)
+        state = _state(tmp_path)
+
+        # 1) state_dir 落在工作区内 → SessionLocationError → 退出码 2
+        with FakeModel([]) as fake:
+            err = io.StringIO()
+            code = await async_main(
+                [
+                    "-p",
+                    "hi",
+                    "--base-url",
+                    fake.base_url,
+                    "--workspace",
+                    str(ws),
+                    "--state-dir",
+                    str(ws / "bad-state"),
+                ],
+                stdout=io.StringIO(),
+                stderr=err,
+            )
+        assert code == 2
+        assert "工作区" in err.getvalue()
+
+        # 2) 脏日志（缺 TurnFinishedEvent）→ RecoveryError → 退出码 2
+        with FakeModel(parse_replies([{"text": "答"}])) as fake:
+            await async_main(["-p", "问", "--json", *_argv(tmp_path, fake)], stdout=io.StringIO())
+        info = list_sessions(state_dir=state)[0]
+        lines = info.events_path.read_text(encoding="utf-8").splitlines()
+        info.events_path.write_text("\n".join(lines[:-1]) + "\n", encoding="utf-8")
+
+        with FakeModel([]) as fake:
+            err = io.StringIO()
+            code = await async_main(
+                ["-p", "继续", "--resume", *_argv(tmp_path, fake)],
+                stdout=io.StringIO(),
+                stderr=err,
+            )
+        assert code == 2
+        assert "会话错误" in err.getvalue()
+
+        # 3) 损坏 session.json → SessionMetaError → 退出码 2
+        info.meta_path.write_text("{坏掉", encoding="utf-8")
+        with FakeModel([]) as fake:
+            err = io.StringIO()
+            code = await async_main(
+                ["-p", "继续", "--session", info.session_id, *_argv(tmp_path, fake)],
+                stdout=io.StringIO(),
+                stderr=err,
+            )
+        assert code == 2
+        assert "会话错误" in err.getvalue()
+
+    async def test_cli_passes_session_info_and_state_dir_to_repl(
+        self, tmp_path: Path, monkeypatch: Any
+    ) -> None:
+        """从 CLI 启动 REPL 时，必须传入 session_info 与 state_dir，否则 /fork 永远报未落盘。"""
+        captured: dict[str, Any] = {}
+
+        async def _fake_run_repl(
+            agent: Any,
+            *,
+            console: Any = None,
+            session: Any = None,
+            state_dir: Any = None,
+            session_info: Any = None,
+        ) -> int:
+            captured["agent"] = agent
+            captured["state_dir"] = state_dir
+            captured["session_info"] = session_info
+            return 0
+
+        monkeypatch.setattr("meteor.app.cli.run_repl", _fake_run_repl)
+        with FakeModel([]) as fake:
+            code = await async_main(
+                [*_argv(tmp_path, fake)],
+                stdout=io.StringIO(),
+                stderr=io.StringIO(),
+            )
+        assert code == 0
+        assert captured["state_dir"] == _state(tmp_path)
+        assert captured["session_info"] is not None
+        assert captured["session_info"].session_id

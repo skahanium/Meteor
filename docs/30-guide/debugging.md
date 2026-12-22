@@ -84,6 +84,8 @@ pdm run meteor -p "继续" --json --resume | head -1
 `fork_point`、`base_session_id`，以及 `warnings` / `problems`。
 脚本据此知道自己在哪条分支上；排查时先确认这四项符合预期。
 
+另外注意：`-p/--prompt` 每次只跑**一轮**（自动落盘成会话）；需要多轮对话时，用 `--resume` 跨进程续写，或在交互式 REPL 里连续输入。
+
 ### 3. 分叉后行为不对
 
 - 分叉点是**该用户消息之前**（`--fork-at N`），所以新会话不含第 N 次提问；

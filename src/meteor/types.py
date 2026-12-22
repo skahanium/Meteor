@@ -534,7 +534,7 @@ def snapshot_to_dict(snapshot: AgentSnapshot) -> dict[str, Any]:
 # 事件编解码（ADR-0008 / ADR-0017）
 # --------------------------------------------------------------------------- #
 
-#: 会话日志格式版本号（M2-2 写进日志首行）。格式变了就 +1，旧日志据此拒绝或迁移。
+#: 会话日志格式版本号（写进日志首行）。格式变了就 +1，旧日志据此拒绝或迁移。
 LOG_FORMAT_VERSION = 1
 
 #: metadata 类型标签的键名。固定前缀，避免与真实数据撞名。
@@ -545,7 +545,7 @@ def encode_metadata(metadata: dict[str, Any]) -> dict[str, Any]:
     """把 metadata 编码成 JSON 兼容字典，**保留 Path 与 tuple 的类型信息**。
 
     只对 ``metadata`` 打标签：工具结果里的普通字符串/数字不需要，
-    否则日志会膨胀且难读（见 M2-1 施工单的取舍）。
+    否则日志会膨胀且难读（见 ADR-0008）。
 
     标签形式固定为 ``{"__type__": "path", "value": "..."}`` /
     ``{"__type__": "tuple", "value": [...]}``，递归处理嵌套的 dict / list / tuple。
@@ -597,9 +597,26 @@ def _decode_metadata_value(value: Any) -> Any:
         if tag is None:
             return {str(k): _decode_metadata_value(v) for k, v in value.items()}
         if tag == "path":
-            return Path(str(value.get("value", "")))
+            extra = set(value) - {METADATA_TYPE_KEY, "value"}
+            if extra:
+                raise ValueError(
+                    f"metadata 的 path 标签出现未定义字段：{'、'.join(sorted(extra))}"
+                )
+            raw_path = value.get("value")
+            if not isinstance(raw_path, str):
+                raise ValueError(
+                    f"metadata 的 path 标签必须带 str 类型的 value，实际为 {type(raw_path).__name__}"
+                )
+            return Path(raw_path)
         if tag == "tuple":
-            inner = value.get("value", [])
+            extra = set(value) - {METADATA_TYPE_KEY, "value"}
+            if extra:
+                raise ValueError(
+                    f"metadata 的 tuple 标签出现未定义字段：{'、'.join(sorted(extra))}"
+                )
+            if "value" not in value:
+                raise ValueError("metadata 的 tuple 标签缺少必填字段 'value'")
+            inner = value["value"]
             if not isinstance(inner, list):
                 raise ValueError(
                     f"metadata 的 tuple 标签必须带 list 类型的 value，实际为 {type(inner).__name__}"

@@ -23,6 +23,13 @@ def test_dependency_direction_matches_architecture_layers() -> None:
     rules: dict[str, tuple[str, ...]] = {
         "src/meteor/types.py": ("meteor.",),
         "src/meteor/cancel.py": ("meteor.",),
+        "src/meteor/session.py": (
+            "meteor.agent",
+            "meteor.model",
+            "meteor.tools",
+            "meteor.context",
+            "meteor.app",
+        ),
         "src/meteor/model": ("meteor.agent", "meteor.tools", "meteor.context", "meteor.app"),
         "src/meteor/tools": ("meteor.agent", "meteor.model", "meteor.context", "meteor.app"),
         "src/meteor/context": ("meteor.agent", "meteor.model", "meteor.tools", "meteor.app"),
@@ -83,3 +90,24 @@ def test_restore_module_does_not_touch_frontends() -> None:
     assert not any(mod == "meteor.app" or mod.startswith("meteor.app") for mod in imports), (
         f"架构分层违规：agent/recovery.py 不应导入前端：{sorted(imports)}"
     )
+
+def test_fork_layers_respect_architecture_boundaries() -> None:
+    """M2-5：只读视图留在 context/ 层，复制分叉在 agent/ 层，两者都不依赖前端。"""
+    ctx_imports = _imports_in_file(Path("src/meteor/context/fork.py"))
+    for mod in ctx_imports:
+        for bad in ("meteor.agent", "meteor.model", "meteor.tools", "meteor.app"):
+            assert not (mod == bad or mod.startswith(bad + ".")), (
+                f"架构分层违规：context/fork.py 不应导入 {mod}"
+            )
+
+    agent_imports = _imports_in_file(Path("src/meteor/agent/fork.py"))
+    assert not any(mod == "meteor.app" or mod.startswith("meteor.app.") for mod in agent_imports), (
+        f"架构分层违规：agent/fork.py 不应导入前端：{sorted(agent_imports)}"
+    )
+
+
+def test_app_renderers_do_not_import_file_session_log_directly() -> None:
+    """M2-6：前端渲染器只调公开会话接线 API，不直接碰 FileSessionLog。"""
+    for rel in ("src/meteor/app/json_mode.py", "src/meteor/app/repl.py"):
+        source = Path(rel).read_text(encoding="utf-8")
+        assert "FileSessionLog" not in source, f"{rel} 不应直接引用 FileSessionLog"

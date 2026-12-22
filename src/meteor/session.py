@@ -146,6 +146,19 @@ def sessions_dir(
     return base / "sessions"
 
 
+def _validate_session_id(session_id: str) -> None:
+    """拒绝空串或带路径分隔符的 session_id，防止逃逸出 sessions 目录。"""
+    if (
+        not session_id
+        or not session_id.strip()
+        or "/" in session_id
+        or "\\" in session_id
+        or session_id in (".", "..")
+        or Path(session_id).name != session_id
+    ):
+        raise SessionError(f"非法的会话 ID：{session_id!r}（不能包含路径分隔符或 '..'）")
+
+
 def session_path(
     session_id: str,
     *,
@@ -154,6 +167,7 @@ def session_path(
     platform: str | None = None,
 ) -> Path:
     """返回指定会话的目录路径（不检查是否存在）。"""
+    _validate_session_id(session_id)
     return sessions_dir(state_dir=state_dir, env=env, platform=platform) / session_id
 
 
@@ -212,7 +226,7 @@ def new_session(
         raise SessionError("会话必须记录 model，否则无法恢复")
 
     resolved_workspace = workspace.expanduser().resolve()
-    sid = session_id or (id_factory() if id_factory is not None else _make_session_id(now))
+    sid = session_id if session_id is not None else (id_factory() if id_factory is not None else _make_session_id(now))
     path = session_path(sid, state_dir=state_dir, env=env, platform=platform)
     _ensure_outside_workspace(path, resolved_workspace)
 

@@ -12,9 +12,8 @@
 投影出的 ``ModelRequest`` 与原进程逐字段相同。这条成立，"日志是唯一事实来源"
 才不是一句口号——本模块的测试用逐字段相等来断言它。
 
-诊断信息不另造类型：打开日志时的告警（尾部半行被丢弃等）在
-``handle.log.warnings`` 里，校验问题用 ``validate_log(handle.log.all_events())``
-随时可重算——校验是确定性的纯函数，重算一次比多带一份状态更诚实。
+返回值 ``RestoredAgent`` 显式持有打开的 ``FileSessionLog``（供 ``with`` 或
+``.close()`` 关闭），同时附带恢复时的 ``problems`` 与 ``warnings`` 便于上层展示。
 """
 
 from __future__ import annotations
@@ -31,7 +30,7 @@ from meteor.model.base import ModelProvider
 from meteor.session import SessionInfo
 from meteor.tools.base import ToolRegistry
 from meteor.tools.truncate import DEFAULT_MAX_OUTPUT_CHARS
-from meteor.types import AgentSpec, Boundary
+from meteor.types import AgentSpec, AssistantMessageEvent, Boundary
 
 __all__ = ["RecoveryError", "RestoredAgent", "restore_agent"]
 
@@ -175,6 +174,10 @@ def restore_agent(
         events=events if events is not None else EventStream(),
         assembler=assembler if assembler is not None else DefaultContextAssembler(),
         max_output_chars=max_output_chars,
+    )
+    # 恢复累计步数：让 snapshot().step 与兜底 tool_call_id 接续历史，而不是归零。
+    handle.step = sum(
+        1 for event in log.events_for(agent_id) if isinstance(event, AssistantMessageEvent)
     )
     return RestoredAgent(
         agent=handle,

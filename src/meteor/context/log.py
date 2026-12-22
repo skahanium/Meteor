@@ -131,26 +131,52 @@ def read_events_readonly(path: str | Path) -> tuple[tuple[LogEvent, ...], tuple[
     if not file_path.is_file():
         raise FileNotFoundError(f"会话日志不存在：{file_path}")
 
-    raw_text = file_path.read_text(encoding="utf-8")
-    lines = raw_text.split("\n")
+    raw_bytes = file_path.read_bytes()
+    if not raw_bytes:
+        return (), ()
+
     warnings: list[str] = []
+    # 与 FileSessionLog._repair_tail 保持严格一致：
+    # 只有**缺少末尾换行**的最后一行才可能是写入中途崩溃留下的残行；
+    # 带换行符的损坏行（即使是最后一条事件）说明该行已写完却内容损坏，必须报错。
+    has_unterminated_tail = not raw_bytes.endswith(b"\n")
+    raw_lines = raw_bytes.split(b"\n")
 
     header_seen = False
     parsed: list[LogEvent] = []
-    for number, line in enumerate(lines, start=1):
-        stripped = line.strip()
-        if not stripped:
+    for number, raw_line in enumerate(raw_lines, start=1):
+        is_unterminated_last = has_unterminated_tail and number == len(raw_lines)
+        if not raw_line.strip():
             continue
+        try:
+            stripped = raw_line.decode("utf-8").strip()
+        except UnicodeDecodeError as exc:
+            if is_unterminated_last:
+                warnings.append(
+                    f"跳过崩溃留下的尾部残行（第 {number} 行，{len(raw_line)} 字节）：{file_path.name}"
+                )
+                break
+            raise LogCorruptedError(
+                f"{file_path.name} 第 {number} 行不是合法 UTF-8：{exc.reason}"
+            ) from exc
+
         if not header_seen:
+            if is_unterminated_last:
+                # 仅首行且缺换行：尝试按日志头解析，若完整则接受，残缺则报错
+                _validate_header_line(stripped, number, file_path.name)
+                header_seen = True
+                continue
             _validate_header_line(stripped, number, file_path.name)
             header_seen = True
             continue
+
         try:
             row = json.loads(stripped)
         except json.JSONDecodeError as exc:
-            if number == len(lines):
-                # 末行不完整是崩溃的正常产物：跳过并告警，但不改文件。
-                warnings.append(f"跳过崩溃留下的尾部残行（第 {number} 行）：{file_path.name}")
+            if is_unterminated_last:
+                warnings.append(
+                    f"跳过崩溃留下的尾部残行（第 {number} 行，{len(raw_line)} 字节）：{file_path.name}"
+                )
                 break
             raise LogCorruptedError(
                 f"{file_path.name} 第 {number} 行不是合法 JSON：{exc.msg}"
@@ -158,8 +184,10 @@ def read_events_readonly(path: str | Path) -> tuple[tuple[LogEvent, ...], tuple[
         try:
             parsed.append(event_from_dict(row))
         except ValueError as exc:
-            if number == len(lines):
-                warnings.append(f"跳过崩溃留下的尾部残行（第 {number} 行）：{file_path.name}")
+            if is_unterminated_last:
+                warnings.append(
+                    f"跳过崩溃留下的尾部残行（第 {number} 行，{len(raw_line)} 字节）：{file_path.name}"
+                )
                 break
             raise LogCorruptedError(
                 f"{file_path.name} 第 {number} 行不是合法事件：{exc}"

@@ -812,3 +812,20 @@ class TestRestoredHandlePersists:
         # 退出 with 之后日志已关闭：再追加必须报错，而不是静默丢数据。
         with pytest.raises(Exception):
             agent.log.append(UserMessageEvent(agent_id="root", message=Message.user("x")))
+
+
+class TestRestoredStepCount:
+    def test_restored_handle_preserves_historical_step_count(self, tmp_path: Path) -> None:
+        """恢复后 handle.step 与 snapshot().step 必须接续历史步数，而不是归零。"""
+        info = _session(tmp_path)
+        log = FileSessionLog(info.events_path)
+        for event in _stamp(_healthy()):
+            log.append(event)
+        log.close()
+
+        # _healthy() 包含 4 条 AssistantMessageEvent（每轮工具提议 + 最终回答各 2 条）
+        with restore_agent(
+            info, model=_NullModel(), tools=create_builtin_registry()
+        ) as agent:
+            assert agent.step == 4
+            assert agent.snapshot().step == 4

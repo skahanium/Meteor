@@ -11,9 +11,11 @@ from pathlib import Path
 from typing import TextIO
 
 from rich.console import Console
+from rich.markup import escape as escape_markup
 
 import meteor
 from meteor.agent.handle import AgentHandle
+from meteor.agent.recovery import RecoveryError
 from meteor.app.json_mode import run_json_mode
 from meteor.app.repl import ReplRenderer, run_repl
 from meteor.app.session_wiring import (
@@ -31,7 +33,13 @@ from meteor.context.fork import ForkError, ForkPoint
 from meteor.context.log import SessionLogError
 from meteor.model.base import ModelError
 from meteor.model.chat_completions import ChatCompletionsProvider, is_loopback_url
-from meteor.session import SessionInfo, SessionNotFoundError, list_sessions, load_session
+from meteor.session import (
+    SessionError,
+    SessionInfo,
+    SessionNotFoundError,
+    list_sessions,
+    load_session,
+)
 from meteor.tools import create_builtin_registry
 from meteor.types import AgentSpec, Boundary, Budget
 
@@ -134,8 +142,8 @@ def _session_meta_line(startup: SessionStartup) -> dict[str, object]:
         "kind": startup.kind,
         "session_id": startup.info.session_id,
         "restored_events": startup.restored_events,
-        "model": startup.info.model,
-        "workspace": str(startup.info.workspace),
+        "model": startup.agent.spec.model,
+        "workspace": str(startup.agent.spec.boundary.workspace),
     }
     if startup.fork_point is not None:
         payload["fork_point"] = startup.fork_point
@@ -154,10 +162,13 @@ def _startup_for(
     """按 CLI 参数决定新建 / 恢复 / 分叉。
 
     三种来源互斥：``--fork-at`` 优先于 ``--session``，``--session`` 优先于 ``--resume``。
+    恢复与分叉默认保留 ``session.json`` 记录的 ``model`` / ``workspace``，
+    只有用户在命令行显式传入 ``--model`` / ``--workspace`` 时才覆盖。
     """
     tools = create_builtin_registry()
-    spec = _spec_for(config)
     state_dir = args.state_dir
+    model_override = args.model
+    workspace_override = config.workspace if args.workspace is not None else None
 
     if args.fork_at is not None:
         base = _resolve_base_session(args, config, state_dir)
@@ -166,32 +177,42 @@ def _startup_for(
             ForkPoint.before_user_message(args.fork_at),
             provider=provider,
             tools=tools,
-            spec=spec,
             state_dir=state_dir,
+            model_override=model_override,
+            workspace_override=workspace_override,
+            max_steps=config.max_steps,
+            max_output_chars=config.max_output_chars,
         )
     if args.session:
         return resume_session(
             args.session,
             provider=provider,
             tools=tools,
-            spec=spec,
             state_dir=state_dir,
+            model_override=model_override,
+            workspace_override=workspace_override,
+            max_steps=config.max_steps,
+            max_output_chars=config.max_output_chars,
         )
     if args.resume:
         return resume_latest_session(
             provider=provider,
             tools=tools,
-            spec=spec,
             state_dir=state_dir,
             workspace=config.workspace,
+            model_override=model_override,
+            workspace_override=workspace_override,
+            max_steps=config.max_steps,
+            max_output_chars=config.max_output_chars,
         )
     return start_new_session(
         model=config.model,
         workspace=config.workspace,
         provider=provider,
         tools=tools,
-        spec=spec,
+        spec=_spec_for(config),
         state_dir=state_dir,
+        max_output_chars=config.max_output_chars,
     )
 
 
@@ -273,10 +294,15 @@ async def async_main(
     ) as provider:
         # 每次运行都落盘：M2 的验收场景是"建会话 → 中断 → 恢复"，
         # 不落盘的话 --resume / --fork-at 永远没有可用的源会话。
-        # 新建会话时也先发一条 session_restored 事件，脚本始终知道自己在哪条分支上。
         try:
             startup = _startup_for(args, config, provider)
-        except (SessionWiringError, ForkError, SessionLogError) as exc:
+        except (
+            SessionWiringError,
+            SessionError,
+            RecoveryError,
+            ForkError,
+            SessionLogError,
+        ) as exc:
             err_stream.write(f"会话错误：{exc}\n")
             return 2
 
@@ -304,13 +330,15 @@ async def _run_with_session(
         return exit_code
 
     console = Console(file=out_stream)
+    sid_label = escape_markup(startup.info.session_id)
     console.print(
-        f"[dim]会话 {startup.info.session_id}"
+        f"[dim]会话 {sid_label}"
         + (f"（{startup.kind}，{startup.restored_events} 条事件）" if startup.kind != "new" else "")
-        + "[/dim]"
+        + "[/dim]",
+        highlight=False,
     )
     for warning in startup.warnings:
-        console.print(f"[yellow]注意：{warning}[/yellow]")
+        console.print(f"[yellow]注意：{escape_markup(warning)}[/yellow]", highlight=False)
     if prompt is not None:
         renderer = ReplRenderer(console)
         unsubscribe = agent.events.add_listener(renderer)
@@ -324,7 +352,12 @@ async def _run_with_session(
         finally:
             unsubscribe()
 
-    return await run_repl(agent, console=console)
+    return await run_repl(
+        agent,
+        console=console,
+        state_dir=args.state_dir,
+        session_info=startup.info,
+    )
 
 
 def main(argv: Sequence[str] | None = None) -> int:

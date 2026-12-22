@@ -16,7 +16,7 @@
 所以两种模式都在建任何东西**之前**校验前缀，不干净就报清晰错误并提示改用
 turn 边界（``before_user_message``）。
 
-复制源只读（``FileSessionLog`` 打开已存在的文件，复制只读它的内存镜像）；
+复制源严格只读（走 ``read_events_readonly``，连尾部半行都不修改原文件）；
 复制后再校验一次并与原前缀逐条比对，漏事件或顺序错都会当场发现。
 """
 
@@ -36,7 +36,7 @@ from meteor.model.base import ModelProvider
 from meteor.session import SessionInfo, new_session
 from meteor.tools.base import ToolRegistry
 from meteor.tools.truncate import DEFAULT_MAX_OUTPUT_CHARS
-from meteor.types import AgentSpec, Boundary, LogEvent
+from meteor.types import AgentSpec, AssistantMessageEvent, Boundary, LogEvent
 
 __all__ = ["ForkedAgent", "fork_agent"]
 
@@ -148,6 +148,9 @@ def fork_agent(
             assembler=ctx,
             max_output_chars=max_output_chars,
         )
+        handle.step = sum(
+            1 for event in view.events_for(agent_id) if isinstance(event, AssistantMessageEvent)
+        )
         return ForkedAgent(
             agent=handle,
             session=None,
@@ -176,6 +179,9 @@ def fork_agent(
         events=stream,
         assembler=ctx,
         max_output_chars=max_output_chars,
+    )
+    handle.step = sum(
+        1 for event in log.events_for(agent_id) if isinstance(event, AssistantMessageEvent)
     )
     return ForkedAgent(
         agent=handle,

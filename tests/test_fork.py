@@ -653,3 +653,18 @@ class TestForkEndToEnd:
             assert forked.agent.log.all_events() == ()
         finally:
             forked.close()
+
+
+class TestForkedStepCount:
+    def test_forked_handle_preserves_prefix_step_count(self, tmp_path: Path) -> None:
+        """分叉后的 handle.step 与 snapshot().step 反映前缀里的历史助手步数。"""
+        info = _write_session(tmp_path, _two_turns())
+        # 第一轮有 2 条 AssistantMessageEvent（工具调用 + 最终回答）
+        with fork_agent(
+            info,
+            ForkPoint.before_user_message(2),
+            model=_NullModel(),
+            tools=create_builtin_registry(),
+        ) as agent:
+            assert agent.step == 2
+            assert agent.snapshot().step == 2

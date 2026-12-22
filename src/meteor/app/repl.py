@@ -21,10 +21,16 @@ from rich.console import Console
 from rich.markup import escape as escape_markup
 
 from meteor.agent.handle import AgentHandle
-from meteor.app.session_wiring import SessionWiringError, describe_sessions, fork_session
+from meteor.app.session_wiring import (
+    SessionStartup,
+    SessionWiringError,
+    describe_sessions,
+    fork_session,
+)
 from meteor.app.turn import run_turn_with_sigint
 from meteor.context.fork import ForkError, ForkPoint
-from meteor.session import SessionInfo
+from meteor.context.log import SessionLogError
+from meteor.session import SessionError, SessionInfo
 from meteor.cancel import CancelToken
 from meteor.model.base import ModelError
 from meteor.types import (
@@ -158,6 +164,8 @@ async def run_repl(
     )
     renderer = ReplRenderer(out)
     unsubscribe = agent.events.add_listener(renderer)
+    # 只管理 REPL 内部通过 /fork 新打开的会话句柄；调用方传入的初始句柄仍由调用方关闭。
+    owned_fork: SessionStartup | None = None
 
     model_label = escape_markup(agent.spec.model)
     ws_label = escape_markup(str(agent.spec.boundary.workspace))
@@ -203,10 +211,17 @@ async def run_repl(
                     highlight=False,
                 )
                 continue
-            if text.startswith("/fork"):
-                agent, session_info = _handle_fork(
-                    agent, session_info, text, out, state_dir
-                )
+            if text == "/fork" or text.startswith("/fork "):
+                forked = _handle_fork(agent, session_info, text, out, state_dir)
+                if forked is not None:
+                    # 切换活动分支：解除旧渲染订阅 → 绑定新事件流 → 释放上一次 /fork 的日志句柄。
+                    unsubscribe()
+                    if owned_fork is not None:
+                        owned_fork.close()
+                    owned_fork = forked
+                    agent = forked.agent
+                    session_info = forked.info
+                    unsubscribe = agent.events.add_listener(renderer)
                 continue
             if text == "/snapshot":
                 out.print(format_snapshot(agent.snapshot()), markup=False, highlight=False)
@@ -223,6 +238,8 @@ async def run_repl(
                 agent.cancel.cancel("用户按下 Ctrl-C")
     finally:
         unsubscribe()
+        if owned_fork is not None:
+            owned_fork.close()
 
 
 def _handle_fork(
@@ -231,22 +248,21 @@ def _handle_fork(
     text: str,
     out: Console,
     state_dir: Path | None,
-) -> tuple[AgentHandle, SessionInfo | None]:
+) -> SessionStartup | None:
     """处理 ``/fork <N>``：从第 N 条用户消息之前分叉，原会话不动。
 
-    返回**新的活动句柄与会话身份**——调用方继续用它对话，事件写在新分支上。
-    不替换旧句柄的字段（那等于绕过 ``AgentHandle`` 的构造约束），
-    也不从日志路径反推会话 id（会话身份来自 ``session.json``）。
+    返回新分支的 ``SessionStartup``，由调用方重新绑定事件流渲染器并接管
+    新日志句柄的关闭生命周期；失败或参数不合法时返回 None，留在原分支。
 
     只调 ``fork_session`` 这个公开入口，不读日志内部。
     """
     parts = text.split()
     if len(parts) != 2 or not parts[1].isdigit():
         out.print("[yellow]用法：/fork <N>（N 从 1 起，表示第几条用户消息之前）[/yellow]")
-        return agent, session_info
+        return None
     if session_info is None:
         out.print("[yellow]当前会话没有落盘，无法分叉（内存日志没有可复制的文件）。[/yellow]")
-        return agent, session_info
+        return None
 
     index = int(parts[1])
     try:
@@ -257,13 +273,14 @@ def _handle_fork(
             tools=agent.tools,
             spec=agent.spec,
             state_dir=state_dir,
+            max_output_chars=agent.max_output_chars,
         )
-    except (ForkError, SessionWiringError, ValueError) as exc:
+    except (ForkError, SessionWiringError, SessionError, SessionLogError, ValueError) as exc:
         out.print(f"[red]分叉失败：{escape_markup(str(exc))}[/red]")
-        return agent, session_info
+        return None
 
     out.print(
         f"[green]已分叉[/green] 到会话 {escape_markup(forked.info.session_id)}"
         + f"（{forked.restored_events} 条事件，源 {escape_markup(str(forked.base_session_id))}）"
     )
-    return forked.agent, forked.info
+    return forked

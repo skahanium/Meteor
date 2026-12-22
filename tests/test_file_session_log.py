@@ -434,3 +434,38 @@ class TestIntegrationWithAgentLoop:
         with FileSessionLog(path) as reopened:
             assert reopened.all_events() == original
             assert len(reopened) == len(original)
+
+
+class TestReadEventsReadonlySemantics:
+    def test_corrupted_last_line_with_newline_raises(self, tmp_path: Path) -> None:
+        """带换行符的损坏末行说明已经写完却内容损坏，不能当成崩溃半行悄悄跳过。"""
+        from meteor.context import read_events_readonly
+
+        path = tmp_path / "events.jsonl"
+        with FileSessionLog(path) as log:
+            log.append(UserMessageEvent(agent_id="root", message=Message.user("一")))
+
+        with path.open("a", encoding="utf-8") as fh:
+            fh.write('{"type": "text_delta", "agent_id": "root", "seq": 2, "text": "x"}\n')
+
+        with pytest.raises(LogCorruptedError):
+            read_events_readonly(path)
+
+    def test_unterminated_invalid_utf8_tail_is_skipped_without_touching_file(
+        self, tmp_path: Path
+    ) -> None:
+        """写多字节 UTF-8 到一半被杀（无末尾换行）：只读跳过并告警，原文件一字不动。"""
+        from meteor.context import read_events_readonly
+
+        path = tmp_path / "events.jsonl"
+        with FileSessionLog(path) as log:
+            log.append(UserMessageEvent(agent_id="root", message=Message.user("中文")))
+
+        with path.open("ab") as fh:
+            fh.write(b'{"type": "user_message", "text": "\xe4\xb8')
+        before = path.read_bytes()
+
+        events, warnings = read_events_readonly(path)
+        assert len(events) == 1
+        assert any("尾部残行" in w for w in warnings)
+        assert path.read_bytes() == before

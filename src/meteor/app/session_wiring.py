@@ -20,9 +20,16 @@ from meteor.agent.recovery import RestoredAgent, restore_agent
 from meteor.context.fork import ForkPoint
 from meteor.context.log import FileSessionLog, read_events_readonly
 from meteor.model.base import ModelProvider
-from meteor.session import SessionInfo, SessionNotFoundError, list_sessions, load_session, new_session
+from meteor.session import (
+    SessionInfo,
+    SessionNotFoundError,
+    list_sessions,
+    load_session,
+    new_session,
+)
 from meteor.tools.base import ToolRegistry
-from meteor.types import AgentSpec, Boundary
+from meteor.tools.truncate import DEFAULT_MAX_OUTPUT_CHARS
+from meteor.types import AgentSpec, Boundary, Budget
 
 __all__ = [
     "SessionStartup",
@@ -68,9 +75,25 @@ class SessionStartup:
             close()
 
 
-def _spec_from_info(info: SessionInfo, agent_id: str) -> AgentSpec:
+def _resolve_spec(
+    info: SessionInfo,
+    spec: AgentSpec | None,
+    agent_id: str,
+    *,
+    model_override: str | None = None,
+    workspace_override: Path | None = None,
+    max_steps: int | None = None,
+) -> AgentSpec:
+    """合并会话元信息与显式覆盖：CLI 参数 > ``session.json`` > 默认值。"""
+    if spec is not None:
+        return spec
     return AgentSpec(
-        name=agent_id, model=info.model, boundary=Boundary(workspace=info.workspace)
+        name=agent_id,
+        model=model_override if model_override is not None else info.model,
+        boundary=Boundary(
+            workspace=workspace_override if workspace_override is not None else info.workspace
+        ),
+        budget=Budget(max_steps=max_steps) if max_steps is not None else Budget(),
     )
 
 
@@ -84,6 +107,7 @@ def start_new_session(
     agent_id: str = "root",
     state_dir: Path | None = None,
     session_id: str | None = None,
+    max_output_chars: int = DEFAULT_MAX_OUTPUT_CHARS,
 ) -> SessionStartup:
     """新建会话并返回可对话的句柄（后续事件落盘）。
 
@@ -96,7 +120,7 @@ def start_new_session(
         state_dir=state_dir,
         session_id=session_id,
     )
-    resolved = spec if spec is not None else _spec_from_info(info, agent_id)
+    resolved = _resolve_spec(info, spec, agent_id)
     log = FileSessionLog(info.events_path)
     handle = AgentHandle(
         id=agent_id,
@@ -104,6 +128,7 @@ def start_new_session(
         model=provider,
         tools=tools,
         log=log,
+        max_output_chars=max_output_chars,
     )
     return SessionStartup(agent=handle, info=info, kind="new", log_owner=log)
 
@@ -116,6 +141,10 @@ def resume_session(
     spec: AgentSpec | None = None,
     agent_id: str = "root",
     state_dir: Path | None = None,
+    model_override: str | None = None,
+    workspace_override: Path | None = None,
+    max_steps: int | None = None,
+    max_output_chars: int = DEFAULT_MAX_OUTPUT_CHARS,
     strict: bool = True,
     allow_truncated_tail: bool = True,
 ) -> SessionStartup:
@@ -128,8 +157,16 @@ def resume_session(
         info,
         provider=provider,
         tools=tools,
-        spec=spec,
+        spec=_resolve_spec(
+            info,
+            spec,
+            agent_id,
+            model_override=model_override,
+            workspace_override=workspace_override,
+            max_steps=max_steps,
+        ),
         agent_id=agent_id,
+        max_output_chars=max_output_chars,
         strict=strict,
         allow_truncated_tail=allow_truncated_tail,
     )
@@ -143,6 +180,10 @@ def resume_latest_session(
     agent_id: str = "root",
     state_dir: Path | None = None,
     workspace: Path | None = None,
+    model_override: str | None = None,
+    workspace_override: Path | None = None,
+    max_steps: int | None = None,
+    max_output_chars: int = DEFAULT_MAX_OUTPUT_CHARS,
     strict: bool = True,
     allow_truncated_tail: bool = True,
 ) -> SessionStartup:
@@ -154,12 +195,21 @@ def resume_latest_session(
             + (f"（工作区 {workspace}）" if workspace is not None else "")
             + "。先用不带 --resume 的方式跑一次，或用 --session <id> 指定。"
         )
+    info = sessions[0]
     return _restore(
-        sessions[0],
+        info,
         provider=provider,
         tools=tools,
-        spec=spec,
+        spec=_resolve_spec(
+            info,
+            spec,
+            agent_id,
+            model_override=model_override,
+            workspace_override=workspace_override,
+            max_steps=max_steps,
+        ),
         agent_id=agent_id,
+        max_output_chars=max_output_chars,
         strict=strict,
         allow_truncated_tail=allow_truncated_tail,
     )
@@ -170,8 +220,9 @@ def _restore(
     *,
     provider: ModelProvider,
     tools: ToolRegistry,
-    spec: AgentSpec | None,
+    spec: AgentSpec,
     agent_id: str,
+    max_output_chars: int,
     strict: bool,
     allow_truncated_tail: bool,
 ) -> SessionStartup:
@@ -181,6 +232,7 @@ def _restore(
         tools=tools,
         spec=spec,
         agent_id=agent_id,
+        max_output_chars=max_output_chars,
         strict=strict,
         allow_truncated_tail=allow_truncated_tail,
     )
@@ -205,15 +257,28 @@ def fork_session(
     agent_id: str = "root",
     state_dir: Path | None = None,
     session_id: str | None = None,
+    model_override: str | None = None,
+    workspace_override: Path | None = None,
+    max_steps: int | None = None,
+    max_output_chars: int = DEFAULT_MAX_OUTPUT_CHARS,
 ) -> SessionStartup:
     """从 ``base`` 分叉出一条新会话（``--fork-at <N>``）。"""
+    resolved = _resolve_spec(
+        base,
+        spec,
+        agent_id,
+        model_override=model_override,
+        workspace_override=workspace_override,
+        max_steps=max_steps,
+    )
     forked: ForkedAgent = fork_agent(
         base,
         point,
         model=provider,
         tools=tools,
-        spec=spec,
+        spec=resolved,
         agent_id=agent_id,
+        max_output_chars=max_output_chars,
         state_dir=state_dir,
         session_id=session_id,
     )

@@ -106,8 +106,8 @@ append-only JSONL 落盘（`FileSessionLog`）、会话身份与目录约定、
 - **最高验收标准成立**：多轮多工具会话落盘后由新进程读回，
   投影出的 `ModelRequest` 与原进程**逐字段相同**；
 - 真实跑通"建会话 → 中断（尾部半行）→ 恢复 → 分叉"，X 光片确认恢复后的请求带着完整历史；
-- 528 个自动化测试（+ 2 个默认跳过的 DeepSeek 冒烟测试），`basedpyright` 0 error / 0 warning，
-  架构守卫 5 条全过，`loop.py` 仍 280 行；
+- 547 个自动化测试（+ 2 个默认跳过的 DeepSeek 冒烟测试），`basedpyright` 0 error / 0 warning，
+  架构守卫 7 条全过，`loop.py` 仍 280 行；
 - 长期文档：[原理 04 · 会话日志](10-concepts/04-session-log.md)、
   [ADR-0017](20-design/decisions/0017-session-storage-and-fork.md)、
   [调试指南](30-guide/debugging.md) 的"查会话恢复与分叉的问题"一节、
@@ -123,6 +123,11 @@ append-only JSONL 落盘（`FileSessionLog`）、会话身份与目录约定、
 | 分叉切点"回退到 turn 起点"是错的 | 真实循环里用户消息写在本轮 `turn_started` **之前**，回退会把第一问也切掉；改为直接按用户消息 `seq` 切 |
 | 分叉打开源日志会顺手修复尾部半行，**改写了原文件** | 新增 `read_events_readonly()`，分叉只读源日志；原文件哈希断言守住"一字不动" |
 | 日志头校验有两份实现 | `FileSessionLog._validate_header` 复用模块级 `_validate_header_line` |
+| CLI 启动 REPL 漏传 `session_info` / `state_dir`，导致 `/fork` 报未落盘 | `_run_with_session()` 补全传参；REPL `/fork` 切换分支时重新绑定 `ReplRenderer` 并接管并关闭新分支日志句柄 |
+| `--resume` / `--session` / `--fork-at` 覆盖 `session.json` 中的 `model` / `workspace`，且漏传 `max_output_chars` | 改为 `CLI 显式参数 > session.json > 默认值`，并透传 `max_output_chars`；CLI 统一捕获 `RecoveryError` / `SessionError` 返回退出码 2 |
+| `read_events_readonly()` 会误吞带换行符的损坏末行，且未处理截断的多字节 UTF-8 | 改为按字节判断仅“无末尾换行”的末行才视作崩溃残行跳过，其余损坏一律抛 `LogCorruptedError` |
+| 恢复/分叉后 `handle.step` 归零；`session_id` 未校验路径穿越；`metadata` 的 `path`/`tuple` 标签未严格校验 | 恢复与分叉按历史 `AssistantMessageEvent` 数量接续 `step`；`session_path()` 拒绝空串与路径穿越；严格校验 `metadata` 类型标签 |
+| 跑测试会往本机 `~/.local/state/meteor/sessions` 写入测试会话 | 新增 `tests/conftest.py` 自动隔离 `XDG_STATE_HOME` / `LOCALAPPDATA`，并补全 `overview.md` 与架构守卫 |
 
 ### M3 · 工具管道与权限
 
