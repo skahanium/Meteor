@@ -20,6 +20,7 @@ from meteor.context.log import (
     LogCorruptedError,
     LogFormatError,
     SessionLogError,
+    read_events_readonly,
 )
 
 __all__ = [
@@ -29,6 +30,7 @@ __all__ = [
     "SessionLogError",
     "LogFormatError",
     "LogCorruptedError",
+    "read_events_readonly",
     "LOG_HEADER_MARKER",
     "validate_log",
     "ForkPoint",

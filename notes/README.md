@@ -19,8 +19,12 @@
 
 ## 当前内容
 
-| 文档 | 生命周期 |
-|---|---|
-| [m2-plan.md](m2-plan.md) | M2 阶段结束时删除（结论回写原理 04、ADR-0008/0017 与调试指南） |
-| [m2/](m2/) | M2 各步骤施工单，随 `m2-plan.md` 一并删除 |
-| [research-notes.md](research-notes.md) | 外部调研证据汇编（结论已回写进 ADR-0004/0006/0014 与边界文档，M2 收尾时删） |
+（空——M2 已结项，其施工计划与调研笔记的结论已全部回写进 `docs/`：
+
+- M2 施工计划的结论 → [原理 04](../docs/10-concepts/04-session-log.md)、
+  [ADR-0008](../docs/20-design/decisions/0008-log-is-source-of-truth.md)、
+  [ADR-0017](../docs/20-design/decisions/0017-session-storage-and-fork.md)、
+  [调试指南](../docs/30-guide/debugging.md)；
+- 调研笔记的结论 → ADR-0004 / 0006 / 0014 与 [能力边界](../docs/20-design/boundary.md)。）
+
+M3 开工时在这里写新的施工计划。

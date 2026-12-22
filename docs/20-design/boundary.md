@@ -86,6 +86,18 @@
 边界必须由模型够不到的东西来执行。如果模型能改规则文件、改日志、改 harness 源码，
 边界只是装饰。
 
+会话日志的**实际存放位置**（ADR-0017）：
+
+| 平台 | 路径 |
+|---|---|
+| POSIX | `$XDG_STATE_HOME/meteor/sessions/<id>/`（默认 `~/.local/state/meteor/sessions/<id>/`） |
+| Windows | `%LOCALAPPDATA%\meteor\sessions\<id>\` |
+
+目录权限 `0o700`，每个会话一个目录（`events.jsonl` + `session.json`）。
+这条不靠约定而靠代码执行：`new_session()` 会**主动校验**解析出的会话目录，
+一旦落在工作区之内就抛 `SessionLocationError` 拒绝（典型触发场景是
+`XDG_STATE_HOME` 被指到项目目录里）。
+
 ## 三、子智能体的边界
 
 **默认最窄**：研究型子智能体默认**只读 + 仅工作区**；父节点可以显式放宽。
@@ -251,6 +263,5 @@ Meteor 的规定（详见 [ADR-0006](decisions/0006-trust-boundary.md) 的"判�
 - "一次性批准"和"失效即拒绝"来自 dsh 的审批接缝；
 - 三档模式和按平台分后端来自 dsh 的沙箱设计；
 - 局限性的诚实说明来自 Freehand 的安全文档（它写明自己没有沙箱，请用户用容器）；
-- "任务范围授权"和"判定失效语义"来自 2026 年 12 月的调研，证据见
-  [ADR-0006](decisions/0006-trust-boundary.md) 与短期文档
-  [`notes/research-notes.md`](../../notes/research-notes.md)。
+- "任务范围授权"和"判定失效语义"来自 2026 年 12 月的调研，证据与出处已回写进
+  [ADR-0006](decisions/0006-trust-boundary.md)。

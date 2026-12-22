@@ -50,7 +50,58 @@ pdm run python -m meteor.testing.capture /tmp/captures.jsonl
 2. **`[messages]` 列表**：除末尾本轮追加的条目外，前面的条目应当全标 `旧（前缀）`；若中段变 `新`，说明某处违背了"只追加，不改写"；
 3. **`[token]` 账本与末尾汇总**：观察 `prompt_tokens` 增长速度与缓存命中率变化。
 
-## 三、常见环境问题速查
+## 三、查会话恢复与分叉的问题
+
+会话状态全部来自落盘日志，所以"恢复后行为不对"几乎总能归结为**日志里的某一拍**
+和预期不一样。先看日志，再看报告。
+
+### 1. 先跑校验：日志有没有病
+
+```python
+from meteor.context import validate_log, read_events_readonly
+
+events, warnings = read_events_readonly("~/.local/state/meteor/sessions/<id>/events.jsonl")
+for problem in validate_log(events):
+    print(problem)
+```
+
+`validate_log()` **只报告不抛异常**，一次报全四类问题：`seq` 断号、
+悬空 `tool_call_id`、缺 `TurnFinishedEvent`（崩溃留下的半轮）、血缘不自洽。
+健康日志返回空列表。
+
+`warnings` 里是打开日志时遇到的事（尾部半行被丢弃等）——半行是崩溃的正常产物，
+不算损坏；要"一条都不能少"就传 `allow_truncated_tail=False` 拒绝恢复。
+
+### 2. 看恢复/分叉自己说了什么
+
+`--json` 模式下恢复或分叉会**先输出一条 `session_restored` 事件**：
+
+```bash
+pdm run meteor -p "继续" --json --resume | head -1
+```
+
+里面有 `kind`（`restored` / `forked`）、`session_id`、`restored_events`、
+`fork_point`、`base_session_id`，以及 `warnings` / `problems`。
+脚本据此知道自己在哪条分支上；排查时先确认这四项符合预期。
+
+### 3. 分叉后行为不对
+
+- 分叉点是**该用户消息之前**（`--fork-at N`），所以新会话不含第 N 次提问；
+- 截断在 turn 中间的分叉点会被**直接拒绝**（`ForkError`），不会留下半轮——
+  错误信息会提示改用 turn 边界；
+- 原日志一字不动：分叉只读源日志（`read_events_readonly`），
+  连尾部半行都不会顺手修掉。需要核对时比对文件哈希。
+
+### 4. 会话列表与元信息
+
+```bash
+pdm run meteor --list-sessions     # 制表符分隔、按时间倒序，可直接 cut/awk
+```
+
+`session.json` 缺失或损坏的会话目录会被 `list_sessions()` **跳过**
+（那是创建中途崩溃的产物），不是报错——目录留着等人工判断。
+
+## 四、常见环境问题速查
 
 | 症状 | 原因与排查 |
 |---|---|
@@ -65,3 +116,5 @@ pdm run python -m meteor.testing.capture /tmp/captures.jsonl
 - [测试指南](testing.md)
 - [原理 02 · 上下文装配](../10-concepts/02-context-assembly.md)
 - [原理 03 · 工具](../10-concepts/03-tools.md)
+- [原理 04 · 会话日志](../10-concepts/04-session-log.md)
+- [ADR-0017 · 会话存放位置与分叉语义](../20-design/decisions/0017-session-storage-and-fork.md)

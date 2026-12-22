@@ -9,7 +9,7 @@
 | 准备 | 项目骨架、工具链、文档体系 | 已完成 |
 | M0 | 假模型服务器 + 请求抓包 + 重放 | **已完成** |
 | M1 | 最小循环 + 最小原语（bash / read_file）+ DeepSeek 流式 + 取消 | **已完成** |
-| M2 | 事件日志 + 恢复 | 未开始 |
+| M2 | 事件日志 + 恢复 + 分叉 | **已完成** |
 | M3 | 工具管道 + 权限规则 + 审批 | 未开始 |
 | M4 | 上下文装配 + 压缩 | 未开始 |
 | M5 | 可靠性：重试、预算、中断、截断保护、可逆性 | 未开始 |
@@ -39,7 +39,8 @@
 
 **额外要求**：抓包必须记录 usage 的**缓存拆分**（缓存读取 / 缓存写入 / 未命中）。
 调研发现：不考虑缓存计费，成本结论的符号都可能反转
-（见 [调研笔记](../notes/research-notes.md) 第二节）。
+（结论已回写进 [ADR-0014](20-design/decisions/0014-context-edit-scheduling.md)：
+成本比较必须带缓存拆分）。
 
 ### M1 · 最小循环
 
@@ -82,10 +83,46 @@ append-only JSONL 落盘（`FileSessionLog`）、会话身份与目录约定、
 **学到**：为什么日志是唯一事实来源（[ADR-0008](20-design/decisions/0008-log-is-source-of-truth.md)、
 [原理 04](10-concepts/04-session-log.md)）；重放、恢复与分叉都是"换一种投影方式"。
 
-**施工计划**：[`notes/m2-plan.md`](../notes/m2-plan.md)（M2 结束时删除）。
-
 **最高验收标准**：**恢复后投影等价**——多轮多工具会话落盘后由新进程读回，
 投影出的 `ModelRequest` 与原进程逐字段相同。
+
+**交付**（2026-12-22 完成）：
+
+- `types.py`：事件编解码对称化——`to_dict()` ↔ `event_from_dict()` 严格互逆，
+  `metadata` 里的 `Path` / `tuple` 用 `__type__` 标签保真；`LOG_FORMAT_VERSION = 1`；
+- `context/log.py`：`FileSessionLog`（append-only JSONL、首行格式头、尾部半行容错、
+  中间行损坏报错、`seq` 续接、turn 边界 `fsync`）与 `read_events_readonly()`（只读解析）；
+- `session.py`：会话身份与目录约定（XDG / LOCALAPPDATA、权限 `0o700`、
+  **主动拒绝落在工作区之内的会话目录**）；
+- `context/recovery.py`：`validate_log()` 校验四条不变量（`seq` 严格连续、
+  `tool_call_id` 零悬空、turn 成对、血缘自洽），只报告不抛异常、问题一次报全；
+- `agent/recovery.py`：`restore_agent()` 读日志 → 校验 → 重建句柄，
+  返回显式持有日志所有权的 `RestoredAgent`；
+- `context/fork.py` + `agent/fork.py`：`ForkPoint` / `ForkView`（只读，`append()` 抛错）
+  与 `fork_agent()`（复制前缀进新会话，**原日志一字不动**）；
+- `app/session_wiring.py` + `app/cli.py`：前端只调公开入口；
+  `--session` / `--resume` / `--fork-at` / `--list-sessions` / `--state-dir`，
+  REPL 的 `/sessions` 与 `/fork <N>`，JSON 模式的 `session_restored` 事件；
+- **最高验收标准成立**：多轮多工具会话落盘后由新进程读回，
+  投影出的 `ModelRequest` 与原进程**逐字段相同**；
+- 真实跑通"建会话 → 中断（尾部半行）→ 恢复 → 分叉"，X 光片确认恢复后的请求带着完整历史；
+- 528 个自动化测试（+ 2 个默认跳过的 DeepSeek 冒烟测试），`basedpyright` 0 error / 0 warning，
+  架构守卫 5 条全过，`loop.py` 仍 280 行；
+- 长期文档：[原理 04 · 会话日志](10-concepts/04-session-log.md)、
+  [ADR-0017](20-design/decisions/0017-session-storage-and-fork.md)、
+  [调试指南](30-guide/debugging.md) 的"查会话恢复与分叉的问题"一节、
+  [能力边界](20-design/boundary.md) 的会话日志实际存放位置。
+
+**M2 复盘修复**：
+
+| 问题 | 修复 |
+|---|---|
+| `RestoredAgent.session_id` 返回的是智能体 id 而非会话 id | 改为持有真实会话 id，另加 `agent_id`；多智能体日志里混用会让 `--resume` 找错目录 |
+| 严格模式静默接受"尾部半行被丢弃" | 新增 `allow_truncated_tail=False` 可拒绝；格式版本不匹配与中间行损坏仍无开关 |
+| `validate_log` 假定输入按 `seq` 升序但文档未说明 | 写进签名文档：它检查的正是序号连续性，不能替调用方排序 |
+| 分叉切点"回退到 turn 起点"是错的 | 真实循环里用户消息写在本轮 `turn_started` **之前**，回退会把第一问也切掉；改为直接按用户消息 `seq` 切 |
+| 分叉打开源日志会顺手修复尾部半行，**改写了原文件** | 新增 `read_events_readonly()`，分叉只读源日志；原文件哈希断言守住"一字不动" |
+| 日志头校验有两份实现 | `FileSessionLog._validate_header` 复用模块级 `_validate_header_line` |
 
 ### M3 · 工具管道与权限
 
