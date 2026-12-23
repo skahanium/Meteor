@@ -12,6 +12,7 @@ from meteor.context.assembler import (
     DefaultContextAssembler,
 )
 from meteor.context.audit import AuditSummary, project_audit
+from meteor.context.marks import find_marks, mark_context, normalize_signature
 from meteor.context.fork import ForkError, ForkPoint, ForkView
 from meteor.context.log import (
     LOG_HEADER_MARKER,
@@ -43,4 +44,7 @@ __all__ = [
     "DefaultContextAssembler",
     "AuditSummary",
     "project_audit",
+    "find_marks",
+    "mark_context",
+    "normalize_signature",
 ]

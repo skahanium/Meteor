@@ -34,7 +34,7 @@ M4 有两条并行的主线，它们**不是先后关系**：
 | `testing/fake_model.py` | 已具备**前缀缓存模拟**（`compute_prefix_match` → `cached_tokens` / `cache_creation_tokens`） | 实验的现成基础设施，无需新造 |
 | `testing/capture.py` | X 光片能标 `旧（前缀）` / `变更（前缀缓存失效）` | 实验的观测手段已就位 |
 | 架构守卫 | 12 条；`context/` 不得导入 `permission/` | 新增：`context/` 不得导入 `tools/`（标记要靠结构化原语，但通过事件而非直接依赖） |
-| 测试基线 | 842 passed / 2 skipped（已跑通） | 每步零回归；M4-1 后为 **867 passed / 2 skipped** |
+| 测试基线 | 842 passed / 2 skipped（已跑通） | 每步零回归；M4-1 后 869，M4-2 后为 **899 passed / 2 skipped** |
 
 **M3 的教训（必须遵守）**：实现前把对应 ADR 的约束条件列成检查项——
 M3 审查发现的"边界内 bash 也被强制审批"，就是实现超出了 ADR-0018 决定一的范围。
@@ -68,17 +68,25 @@ M3 审查发现的"边界内 bash 也被强制审批"，就是实现超出了 AD
 |---|---|---|---|---|
 | M4-0 | 开工准备：本计划 + 8 份施工单 + 实验设计文档 | 本文件 | — | 文档 |
 | M4-1 | 记账事件：`ContextMarkedEvent` / `CompactionSummaryEvent` + 编解码 + 投影隔离 | [step-01-mark-events.md](m4/step-01-mark-events.md) | M3 | 300–450 行（**已完成**） |
-| M4-2 | 确定性标记器：四类死内容识别（superseded / stale / duplicate / 相似） | [step-02-deterministic-marks.md](m4/step-02-deterministic-marks.md) | M4-1 | 600–800 行 |
-| M4-3 | 2×2 实验：LazySweep vs 模型自管 × 规则标记 vs 模型显式标记 | [step-03-experiment.md](m4/step-03-experiment.md) | M4-2 | 400–600 行 + 跑实验 |
-| M4-4 | 清扫：租金累积、买断判定、投影时跳过 + 压缩摘要事件 | [step-04-sweep.md](m4/step-04-sweep.md) | M4-2、M4-3 结论 | 700–900 行 |
+| M4-2 | 确定性标记器：四类死内容识别（superseded / stale / duplicate / 相似） | [step-02-deterministic-marks.md](m4/step-02-deterministic-marks.md) | M4-1 | 600–800 行（**已完成**） |
+| M4-4 | 清扫：租金累积、买断判定、投影时跳过 + 压缩摘要事件 | [step-04-sweep.md](m4/step-04-sweep.md) | M4-2 | 700–900 行 |
+| M4-3 | 2×2 实验：LazySweep vs 模型自管 × 规则标记 vs 模型显式标记 | [step-03-experiment.md](m4/step-03-experiment.md) | **M4-4** | 400–600 行 + 跑实验 |
 | M4-5 | 活锁检测：路径重读检测 → harness 提示 → 暂停清扫 | [step-05-livelock.md](m4/step-05-livelock.md) | M4-4 | 500–700 行 |
 | M4-6 | 工具输出截断策略：按类型分档 + 完整输出落盘提示 | [step-06-truncation-policy.md](m4/step-06-truncation-policy.md) | 无（可并行） | 400–600 行 |
 | M4-7 | `cache_breakpoints` 接线 + 前缀稳定性回归守卫 | [step-07-cache-breakpoints.md](m4/step-07-cache-breakpoints.md) | M4-4 | 300–450 行 |
 | M4-8 | 收尾：ADR-0014 定稿、故障注入、文档回写、清理 | [step-08-closure.md](m4/step-08-closure.md) | 全部 | 文档 + 审计 |
 
-**依赖不是全线性**：M4-6（截断策略）与其他步无依赖，**可以与 M4-2 ~ M4-5 并行或提前**；
-M4-3（实验）必须在 M4-4（清扫）之前——**实验结论决定清扫由谁触发**，
-先做清扫再补实验等于把结论写死在代码里。
+**依赖不是全线性**：M4-6（截断策略）与其他步无依赖，**可以与 M4-2 ~ M4-5 并行或提前**。
+
+**顺序在开工后修正过一次（记录在案）**：原计划让 M4-3（实验）先于 M4-4（清扫），
+理由是"实验结论决定清扫由谁触发"。**这是循环依赖**——
+实验要对比的正是"框架 LazySweep 清扫 vs 模型自管清理"，两种清扫方式都得先存在才有的比。
+实际跑实验时四格的 token 数完全相同（6759），因为清扫还没实现、标记不影响投影——
+实验成了空转。所以改为：**M4-4 先把两种触发方式都实现**（配置项切换），
+M4-3 再跑实验，结论只决定**默认用哪种**。
+
+这条修正本身是 M3 教训的延续：开工前把 ADR 的约束条件列成检查项，
+就能提前发现"实验变量尚未存在"这个前提缺失。
 
 规模按 M3 实际提交校准（M3 各步 700–2200 行含测试），M4 每步控制在一个模块 + 它的测试内。
 
