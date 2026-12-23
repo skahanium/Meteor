@@ -39,8 +39,8 @@
 | `context/fork.py` | 分叉点解析（`ForkPoint`）与只读视图（`ForkView`）；`append()` 抛错——写视图等于改写历史 | M2 |
 | `model/` | `ModelProvider` 接口 + Chat Completions（DeepSeek）适配器；重试/降级包装 | M1（M5 加固） |
 | `tools/` | 工具定义 + 执行管道：校验 → 权限 → 执行 → 截断 → 记录；内置最小原语 | M1 起 |
-| `permission/` | 规则集（allow / deny / ask）+ 审批接缝，失败即关闭 | M3 |
-| `sandbox/` | 边界定义 + 沙箱提供者（三阶段） | M3 起 |
+| `permission/` | 进程内判定器 + 规则集（allow / deny）+ 审批协议，失效即拒绝（**已落地**） | M3 |
+| `sandbox/` | 边界定义 + 沙箱提供者（三阶段）；M3 只做第 1 级收窄，第 2 级在 M6 | M3 起 |
 | `agent/` | 智能体句柄、事件流、状态快照、核心循环、恢复（`restore_agent`）、分叉（`fork_agent`）；M7 补齐树、委派、消息、预算 | M1 起（M2 恢复/分叉，M7 完整） |
 | `app/` | CLI 入口、会话接线 `session_wiring.py`、JSON 模式、终端 REPL、共享取消辅助 `turn.py` | M1 起（M2 接线） |
 | `testing/` | 假模型服务器 + 抓包 + 重放 | M0 |
@@ -205,10 +205,11 @@ src/meteor/
   cancel.py         树形协作取消令牌
   config.py         配置加载
   session.py        会话身份、元信息与目录约定（工作区之外硬约束）
-  context/          事件日志接缝 + 上下文投影
+  context/          事件日志接缝 + 上下文投影 + 审计投影
     log.py          EventLog 协议、InMemoryLog、FileSessionLog 与只读解析
     assembler.py    日志 → ModelRequest 的确定性投影
     recovery.py     恢复时的日志不变量校验（validate_log）
+    audit.py        权限审计投影（记账四项，给人看不进模型）
     fork.py         分叉点解析（ForkPoint）与只读视图（ForkView）
   model/            模型提供者接口与适配器
     base.py         ModelProvider 协议与异常体系
@@ -221,7 +222,11 @@ src/meteor/
     read_file.py    内置原语：分页读文件
     bash.py         内置原语：执行命令
     shell.py        轻层跨平台 Shell 提供者
-  permission/       权限规则与审批（M3）
+  permission/       权限判定、规则集与审批协议（M3 已落地）
+    paths.py         路径规范化与边界包含判定
+    rules.py         三维度规则集（只接受 allow / deny）
+    engine.py        进程内判定器（宪法层硬编码）
+    approval.py      审批协议与 DenyAllApprover
   sandbox/          边界与沙箱提供者（M3 起）
   agent/            智能体
     handle.py       AgentHandle / RunResult

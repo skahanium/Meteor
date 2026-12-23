@@ -1,0 +1,88 @@
+# 事件类型字典
+
+> 状态：已定稿（M3 结束时补齐，M2 欠账一并还上）
+
+这一页是**查的东西**：每个事件的字段、谁产生它、它进不进模型上下文。
+事件是 Meteor 的唯一事实来源（[ADR-0008](../20-design/decisions/0008-log-is-source-of-truth.md)），
+所以这份字典就是"到底发生过什么"的完整清单。
+
+## 通用头
+
+每个事件都带这四个字段（`BaseEvent`）：
+
+| 字段 | 类型 | 含义 |
+|---|---|---|
+| `type` | `str` | 事件类型（判别标签，同时是序列化后的 `type` 键） |
+| `agent_id` | `str` | 属于哪个智能体 |
+| `parent_id` | `str \| None` | 父智能体（根节点为 `null`） |
+| `seq` | `int` | 日志序号，**只能由日志分配**，从 1 起严格连续 |
+| `ts` | `str` | ISO-8601 UTC 时间戳 |
+
+## 持久化事件（进日志，可恢复）
+
+| 事件 | `type` | 关键字段 | 谁产生 | 进模型上下文？ |
+|---|---|---|---|---|
+| `TurnStartedEvent` | `turn_started` | `turn_id` | 循环 | 否 |
+| `UserMessageEvent` | `user_message` | `message` | 前端 / 调用方 | **是** |
+| `AssistantMessageEvent` | `assistant_message` | `message`、`finish_reason`、`usage` | 循环 | **是** |
+| `ToolCallStartedEvent` | `tool_call_started` | `tool_call_id`、`name`、`arguments_raw` | 循环 | 否（提议本身已在 `assistant_message` 里） |
+| `ToolResultEvent` | `tool_result` | `name`、`result`、`duration_ms` | 循环 | **是** |
+| `HarnessMessageEvent` | `harness_message` | `message` | harness | **是** |
+| `TurnFinishedEvent` | `turn_finished` | `turn_id`、`finish_reason`、`usage` | 循环 | 否 |
+| `AgentCancelledEvent` | `agent_cancelled` | `reason` | 循环 | 否 |
+| `ErrorEvent` | `error` | `code`、`message` | 循环 / 事件流 | 否 |
+| `PermissionDecisionEvent` | `permission_decision` | 见下 | 管道（M3） | 否 |
+| `SideEffectEvent` | `side_effect` | 见下 | 管道（M3） | 否 |
+
+### `PermissionDecisionEvent`（M3）
+
+一次权限判定的记账。**只记账，不拦任何东西**。
+
+| 字段 | 类型 | 含义 |
+|---|---|---|
+| `tool_call_id` | `str` | 对应哪次工具调用 |
+| `tool_name` | `str` | 工具名 |
+| `action` | `read` \| `write` \| `exec` \| `network` \| `unknown` | 操作类型 |
+| `verdict` | `allow` \| `deny` \| `ask` \| `error` | 结论。**`error` 只由管道在判定失效时写入**，判定器本身只返回前三种 |
+| `reason` | `str` | 人可读的理由 |
+| `targets` | `tuple[str, ...]` | 被判定与被批准的**具体值**（规范化后的绝对路径 / 主机） |
+| `approver` | `str \| None` | 谁答的审批（如 `terminal`、`deny-all`） |
+| `decide_ms` | `int` | 判定耗时 |
+| `approve_ms` | `int` | 等人回答的耗时（无审批为 0） |
+
+`decide_ms` 与 `approve_ms` **必须分开**：混在一起就分不清"判定慢"和"人想得久"。
+
+### `SideEffectEvent`（M3）
+
+一次**真实发生过**的副作用。判定事件说"打算怎么做"，本事件说"实际发生了什么"。
+
+| 字段 | 类型 | 含义 |
+|---|---|---|
+| `tool_call_id` | `str` | 对应哪次工具调用 |
+| `tool_name` | `str` | 工具名 |
+| `kind` | `file_write` \| `file_edit` \| `process_spawn` | 副作用类型 |
+| `target` | `str` | 目标（规范化路径或命令行摘要） |
+| `reversible` | `bool` | 是否可逆。**M3 一律为 `false`**——还没有快照/undo（M5 才有），不提前假装可逆 |
+
+只在操作**真的成功**时记：被拒绝、失败、取消的操作没有副作用。
+
+## 流式事件（不进日志）
+
+| 事件 | `type` | 用途 |
+|---|---|---|
+| `TextDeltaEvent` | `text_delta` | 前端实时渲染文本增量 |
+| `ReasoningDeltaEvent` | `reasoning_delta` | 前端实时渲染推理增量 |
+
+它们描述**传输过程**而非"发生过什么"，写进日志会让恢复重建出碎片消息。
+`event_from_dict()` 遇到它们会直接报错。
+
+## 审计视图 vs 上下文视图
+
+同一份日志可以投影出两种东西：
+
+| 视图 | 函数 | 给谁看 | 包含哪些事件 |
+|---|---|---|---|
+| 上下文 | `DefaultContextAssembler.assemble()` | 模型 | 上表标"**是**"的四类 |
+| 审计 | `project_audit()` | 人 | 全部（算出判定次数、结论、会话完成、副作用） |
+
+审计事件**不进模型上下文**——它们是给人查的，不是给模型看的。

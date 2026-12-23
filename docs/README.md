@@ -22,7 +22,7 @@
 **不写占位页。** 还没到写的时候就不写；等需要时再写，写完就是完整的一篇。
 "待写"的清单放在 [路线图](90-roadmap.md) 里，不放在文档树里。
 
-**一份粗略但可测的标准**：按下面的"初学者阅读顺序"读完前 6 篇（约 2 万字）
+**一份粗略但可测的标准**：按下面的"初学者阅读顺序"读完前 7 篇
 就能说清 Meteor 的分层、边界和关键决定；其余文档是遇到具体问题时再查的。
 如果顺序读完还说不清，就是这里东西太多了。
 
@@ -41,7 +41,7 @@
 
 ## 初学者阅读顺序
 
-如果你对 agent harness 完全陌生，按这个顺序读（1–6 约 2 万字；7、8 按需）：
+如果你对 agent harness 完全陌生，按这个顺序读（1–7 是原理；8–9 是设计；10、11 按需）：
 
 1. [`00-why/vision.md`](00-why/vision.md) —— 这个项目想做成什么样，以及明确不做什么。
 2. [`00-why/glossary.md`](00-why/glossary.md) —— 术语表。**遇到不认识的词先查这里**。
@@ -49,12 +49,13 @@
 4. [`10-concepts/02-context-assembly.md`](10-concepts/02-context-assembly.md) —— 模型每一轮到底看到了什么。
 5. [`10-concepts/03-tools.md`](10-concepts/03-tools.md) —— 工具：模型提议、框架执行，以及为什么安全在管道里。
 6. [`10-concepts/04-session-log.md`](10-concepts/04-session-log.md) —— 会话日志：为什么日志是唯一事实来源，以及落盘的五个坑。
-7. [`20-design/overview.md`](20-design/overview.md) —— Meteor 的分层和关键接口。
-8. [`20-design/boundary.md`](20-design/boundary.md) —— 能力边界：哪些信任、哪些要批准、哪些永不。
-9. [`20-design/decisions/README.md`](20-design/decisions/README.md) —— 每个设计决定背后的理由（按需读，不必全读）。
-10. [`90-roadmap.md`](90-roadmap.md) —— 建设顺序。
+7. [`10-concepts/05-permissions.md`](10-concepts/05-permissions.md) —— 权限与审批：拦截与恢复各管什么，判定自己坏了怎么办。
+8. [`20-design/overview.md`](20-design/overview.md) —— Meteor 的分层和关键接口。
+9. [`20-design/boundary.md`](20-design/boundary.md) —— 能力边界：哪些信任、哪些要批准、哪些永不。
+10. [`20-design/decisions/README.md`](20-design/decisions/README.md) —— 每个设计决定背后的理由（按需读，不必全读）。
+11. [`90-roadmap.md`](90-roadmap.md) —— 建设顺序。
 
-读完 1–8 就能说清 Meteor 的分层、边界和关键决定；动手前再读
+读完 1–9 就能说清 Meteor 的分层、边界和关键决定；动手前再读
 [`30-guide/development.md`](30-guide/development.md)，跑起来之后遇到问题读
 [`30-guide/debugging.md`](30-guide/debugging.md)。
 

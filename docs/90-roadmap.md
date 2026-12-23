@@ -10,7 +10,7 @@
 | M0 | 假模型服务器 + 请求抓包 + 重放 | **已完成** |
 | M1 | 最小循环 + 最小原语（bash / read_file）+ DeepSeek 流式 + 取消 | **已完成** |
 | M2 | 事件日志 + 恢复 + 分叉 | **已完成** |
-| M3 | 工具管道 + 权限规则 + 审批 | 未开始 |
+| M3 | 工具管道 + 权限规则 + 审批 | **已完成** |
 | M4 | 上下文装配 + 压缩 | 未开始 |
 | M5 | 可靠性：重试、预算、中断、截断保护、可逆性 | 未开始 |
 | M6 | hooks → skills → MCP；拦截第 2 级（macOS Seatbelt + 降级验证） | 未开始 |
@@ -143,6 +143,47 @@ append-only JSONL 落盘（`FileSessionLog`）、会话身份与目录约定、
 - 判定崩溃 / 超时（默认 5 秒）/ 返回格式错误——**一律拒绝**，会话继续不卡死；
 - **故障注入测试**：故意让判定抛异常、返回垃圾、挂起，断言操作被拒绝且会话不崩；
 - 日志记录四项：判定调用次数、结论、会话是否完成、是否有实际副作用。
+
+**交付**（2026-12-22 完成）：
+
+- `types.py`：两个持久化审计事件——`PermissionDecisionEvent`（`verdict` 含 `error`、
+  `decide_ms` 与 `approve_ms` 分开记）与 `SideEffectEvent`（`reversible` 如实记 `False`）；
+  `LOG_FORMAT_VERSION` 保持 1（纯增量，M3 日志向后兼容 M2）；
+- `permission/`（新建，只依赖 `types.py`）：`paths.py`（`resolve()` 后比较、防符号链接逃逸、
+  拒绝前缀陷阱）、`rules.py`（三维度规则集，只接受 `allow` / `deny`，规则文件不得落在工作区内）、
+  `engine.py`（进程内判定器，宪法层硬编码，优先级 宪法层 > read-only 写/执行 > 规则 deny >
+  规则 allow > ask > allow）、`approval.py`（审批协议 + `DenyAllApprover`）；
+- `tools/`：`ToolAccess` 声明式字段 + 构造期校验 `path_args`；`ToolContext` 增
+  `boundary` / `engine` / `approver` / `grants` / `resolved_paths`；
+  管道第 4 步实现判定与失效即拒绝（判定放 `to_thread` + `wait_for`，纯 CPU 死循环也能超时）；
+  新增 `write_file`（原子替换、拒绝二进制、不静默截断）与 `edit_file`（唯一精确匹配）；
+  `shell.py` 新增 `child_env()`（环境变量白名单 + 敏感变量族双保险）；
+  `BASH_SCHEMA` 加 `grant_paths` / `grant_hosts`（二段式显式授权）；
+- `context/audit.py`：审计投影 `project_audit()`，四项一起报，不导入 `permission/`；
+- `app/`：`approver.py`（`TerminalApprover`，取消感知、只展示具体值）、
+  `permissions.py`（`wire_permissions()` 装配）、`banner.py`（诚实告知当前拦截级别）、
+  CLI `--permission-mode`；
+- 文档：[原理 05](10-concepts/05-permissions.md)、
+  [ADR-0018](20-design/decisions/0018-permission-and-approval.md)、
+  [事件类型字典](40-reference/events.md)、
+  [调试指南](30-guide/debugging.md)的"查权限问题"一节；
+- 827 个自动化测试（+ 2 个默认跳过的 DeepSeek 冒烟），`basedpyright` 0 error / 0 warning，
+  架构守卫 12 条全过，`loop.py` 仍 286 行（红线 300）。
+
+**M3 复盘修复**（每条都有回归测试）：
+
+| 问题 | 修复 |
+|---|---|
+| 规则 `allow` 排在 `ask` 之后，永远不生效 | 优先级改为 宪法层 > read-only > 规则 deny > **规则 allow** > ask > allow |
+| 内置工具未声明 `access`，边界内读取也被询问 | `read_file` / `write_file` / `edit_file` / `bash` 各自声明；加测试遍历内置工具断言都有声明 |
+| 相对路径按进程 cwd 解析，边界形状随 cwd 漂移 | 判定器以**工作区**为基准解析相对路径；加测试"把 cwd 指到别处判定不变" |
+| 判定与执行各算各的路径（TOCTOU） | 管道把判定用过的规范化路径经 `resolved_paths` 交给工具，工具不再自己 `resolve()` |
+| 副作用记账放在返回契约校验之前 | 对违约的返回值记账等于伪造历史——记账移到契约校验之后 |
+| "失败不留半截文件"的用例是空转的 | 补一条用只读目录制造真实写入失败的用例，注入"替换失败且不清理"后 8 条测试变红 |
+
+**必须说清的局限**：M3 只有第 1 级（收窄）+ 判定，**没有操作系统沙箱**。
+传了 `HOME`，`bash` 子进程就能读 `~/.ssh`；`grant_*` 只是记账与提示，不是强制。
+启动横幅、工具说明书、ADR-0016 三处都写明了这一点。第 2 级在 M6。
 
 ### M4 · 上下文装配与压缩
 

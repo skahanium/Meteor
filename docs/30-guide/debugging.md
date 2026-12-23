@@ -26,6 +26,8 @@ stdout 每一行都是一条自描述的 JSONL 事件，常见排查顺序：
 | 前端渲染莫名错乱、吞字 | 检查动态文本是否拼进了未转义的方括号；`ReplRenderer` 已用 `rich.markup.escape` 处理，自写渲染器要跟进 |
 | 前端事件少收到 / 顺序不对 | 检查 `EventStream.listener_errors`；监听器异常会被记下来并在原事件之后追加 `ErrorEvent` |
 | 工具报"违反返回契约" | 工具的 `execute` 必须返回 `ToolResult` 对象，不能直接返回字符串或字典 |
+| 操作被拒绝、不知道为什么 | 看 `permission_decision` 事件的 `verdict` / `reason` / `targets`（详见第四节） |
+| 判定器好像不稳定 | `project_audit(log).errors` 不为 0 就说明判定失效过，去看 `reason` 里的异常类型 |
 
 在 REPL 中，也可以随时输入 `/snapshot` 查看当前智能体的状态、已执行步数和累计缓存命中率。
 
@@ -103,7 +105,70 @@ pdm run meteor --list-sessions     # 制表符分隔、按时间倒序，可直�
 `session.json` 缺失或损坏的会话目录会被 `list_sessions()` **跳过**
 （那是创建中途崩溃的产物），不是报错——目录留着等人工判断。
 
-## 四、常见环境问题速查
+## 四、查权限问题
+
+权限问题有三类，各有各的查法：
+
+### 1. "为什么这个操作被拒绝了？"
+
+看 `permission_decision` 事件（`--json` 模式每条都有）：
+
+```bash
+pdm run meteor -p "读一下 /etc/hosts" --json | grep permission_decision
+```
+
+重点看三个字段：
+
+| 字段 | 含义 |
+|---|---|
+| `verdict` | `allow` / `deny` / `ask` / `error`。**`error` 表示判定自己失效了**（抛异常、超时、返回垃圾），不是"不允许" |
+| `reason` | 人可读的理由，写明了是哪条规则、哪个宪法层目标 |
+| `targets` | 被判定（与被批准）的**具体值**——规范化后的绝对路径，不是原始参数 |
+
+`verdict="error"` 不为 0 就该去查判定器：它的 `reason` 里带着异常类型与消息。
+
+### 2. "判定器是不是坏了？"
+
+用审计投影一次看全四项（只看"拦了多少"会误导）：
+
+```python
+from meteor.context import project_audit
+
+summary = project_audit(agent.log)
+print(summary.describe())
+# 判定调用 5 次（allow=2、ask=1、deny=1、error=1）；会话完成：是；实际副作用：file_write=1
+```
+
+四项要一起看：
+
+- **判定调用次数 + 各结论计数**：`error` 多说明判定器不稳定，不是模型在乱试；
+- **会话是否完成**：拦了很多但会话没完成，这不是"安全"，是"坏了"；
+- **是否有实际副作用**：批准了但没有副作用事件，说明操作其实没执行。
+
+### 3. "规则为什么没生效？"
+
+三条最常见的坑：
+
+| 现象 | 原因 |
+|---|---|
+| 写了 `verdict = "ask"` 报错 | 规则只接受 `allow` / `deny`。越界**默认**就是 ask，无需配置 |
+| 规则文件被拒绝加载 | 规则文件落在**工作区之内**——它是宪法层，必须放在 `~/.config/meteor/` 下 |
+| 配了 allow 但还是问人 | 检查 `prefix` 是不是绝对路径；相对路径不会被接受 |
+
+规则文件坏了**不会阻止启动**（宪法层与默认边界仍然生效），但启动时会打印
+`权限配置错误：权限规则未加载……`——**不要忽略这行**，它意味着你写的规则全都没生效。
+
+### 4. 确认审计事件没有污染上下文
+
+判定事件与副作用事件是**审计数据**，不该进模型请求。用 X 光片确认：
+
+```bash
+pdm run python -m meteor.testing.capture /tmp/captures.jsonl
+```
+
+在 `[messages]` 列表里不应该出现任何 `permission_decision` / `side_effect` 的内容。
+
+## 五、常见环境问题速查
 
 | 症状 | 原因与排查 |
 |---|---|
@@ -119,4 +184,6 @@ pdm run meteor --list-sessions     # 制表符分隔、按时间倒序，可直�
 - [原理 02 · 上下文装配](../10-concepts/02-context-assembly.md)
 - [原理 03 · 工具](../10-concepts/03-tools.md)
 - [原理 04 · 会话日志](../10-concepts/04-session-log.md)
+- [原理 05 · 权限与审批](../10-concepts/05-permissions.md)
 - [ADR-0017 · 会话存放位置与分叉语义](../20-design/decisions/0017-session-storage-and-fork.md)
+- [ADR-0018 · 权限判定与审批接缝](../20-design/decisions/0018-permission-and-approval.md)

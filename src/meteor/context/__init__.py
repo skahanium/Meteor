@@ -1,8 +1,9 @@
 """上下文层：事件日志接缝与确定性上下文投影（ADR-0008 / 原则 2 / 原则 4）。
 
-这一层回答两个问题：
+这一层回答三个问题：
 1. 发生了什么？——由 append-only 的 ``EventLog`` 记录（内存实现或落盘 JSONL 实现）；
-2. 模型这一轮该看到什么？——由 ``ContextAssembler`` 从日志确定性投影出 ``ModelRequest``。
+2. 模型这一轮该看到什么？——由 ``ContextAssembler`` 从日志确定性投影出 ``ModelRequest``；
+3. 权限到底做了什么？——由 ``project_audit`` 从日志投影出审计摘要（给人看，不进模型）。
 """
 
 from meteor.context.assembler import (
@@ -10,8 +11,8 @@ from meteor.context.assembler import (
     ContextAssembler,
     DefaultContextAssembler,
 )
+from meteor.context.audit import AuditSummary, project_audit
 from meteor.context.fork import ForkError, ForkPoint, ForkView
-from meteor.context.recovery import validate_log
 from meteor.context.log import (
     LOG_HEADER_MARKER,
     EventLog,
@@ -22,6 +23,7 @@ from meteor.context.log import (
     SessionLogError,
     read_events_readonly,
 )
+from meteor.context.recovery import validate_log
 
 __all__ = [
     "EventLog",
@@ -39,4 +41,6 @@ __all__ = [
     "DEFAULT_IDENTITY_PROMPT",
     "ContextAssembler",
     "DefaultContextAssembler",
+    "AuditSummary",
+    "project_audit",
 ]
