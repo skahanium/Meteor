@@ -210,8 +210,15 @@ class TestMarkingNeverRewritesHistory:
         assert validate_log(log.all_events()) == []
 
 
-class TestNotInModelContext:
-    """标记与摘要是给清扫用的，不是给模型看的。"""
+class TestWhatEntersModelContext:
+    """两类事件在上下文里的待遇**相反**——这是 ADR-0014 与 M3 审计数据的区别。
+
+    * **标记不进**：它给清扫器用的内部信号。模型看到"某条历史被标记为无用了"
+      没有意义，只会被误导；
+    * **摘要必须进**（ADR-0014 的共同原则"让模型知道"）：模型不知道自己的历史
+      被清掉了，就会重读被清掉的文件——**这正是活锁的起点**。
+      投影由 M4-4 的装配器实现（追加一条 HarnessMessageEvent）。
+    """
 
     def test_marks_never_enter_model_context(self) -> None:
         from meteor.types import AgentSpec, Boundary
@@ -231,6 +238,42 @@ class TestNotInModelContext:
         )
         # 前置条件：投影器确实产出了内容（否则断言是空转）
         assert "看看目录" in dumped
-        for sentinel in ("MARK_REASON_SENTINEL", "SENTINEL_PATH", "SWEEP_REASON_SENTINEL",
-                         "context_marked", "compaction_summary"):
-            assert sentinel not in dumped, f"标记/摘要泄漏进模型上下文：{sentinel}"
+        # 标记绝不进上下文
+        for sentinel in ("MARK_REASON_SENTINEL", "SENTINEL_PATH", "context_marked"):
+            assert sentinel not in dumped, f"标记泄漏进模型上下文：{sentinel}"
+
+    def test_summary_does_not_yet_enter_context_but_is_recorded(self) -> None:
+        """摘要**目前**还没被投影进上下文——那是 M4-4 的活。
+
+        这条用例记录现状，防止有人误以为已经实现；同时它锁住一个事实：
+        摘要事件本身完好地存在于日志里，M4-4 可以随时读它。
+        """
+        from meteor.types import AgentSpec, Boundary
+
+        log = InMemoryLog()
+        log.append(UserMessageEvent(agent_id="root", message=Message.user("看看目录")))
+        log.append(summary(reason="SWEEP_REASON_SENTINEL"))
+
+        spec = AgentSpec(name="root", model="m", boundary=Boundary(workspace=Path("/tmp")))
+        request = DefaultContextAssembler().assemble(log, "root", spec, ())
+        dumped = json.dumps(
+            [{"role": m.role, "text": m.text} for m in request.messages],
+            ensure_ascii=False, default=str,
+        )
+        # M4-4 之前：摘要还没进上下文
+        assert "SWEEP_REASON_SENTINEL" not in dumped
+        # 但事件完好地躺在日志里，M4-4 能读到
+        assert any(
+            isinstance(e, CompactionSummaryEvent) and e.reason == "SWEEP_REASON_SENTINEL"
+            for e in log.all_events()
+        )
+
+    def test_mark_and_summary_are_distinguished_in_docs(self) -> None:
+        """两者的文档字符串必须写明待遇不同——防止后人照搬错。"""
+        from meteor.types import CompactionSummaryEvent, ContextMarkedEvent
+
+        mark_doc = ContextMarkedEvent.__doc__ or ""
+        summary_doc = CompactionSummaryEvent.__doc__ or ""
+        assert "不投影进模型上下文" in mark_doc
+        assert "必须让模型知道" in summary_doc
+        assert "绝不能进模型上下文" in summary_doc, "摘要文档要说明它与审计事件的区别"

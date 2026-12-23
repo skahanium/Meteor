@@ -33,8 +33,8 @@
 | `ErrorEvent` | `error` | `code`、`message` | 循环 / 事件流 | 否 |
 | `PermissionDecisionEvent` | `permission_decision` | 见下 | 管道（M3） | 否 |
 | `SideEffectEvent` | `side_effect` | 见下 | 管道（M3） | 否 |
-| `ContextMarkedEvent` | `context_marked` | 见下 | 标记器（M4） | 否 |
-| `CompactionSummaryEvent` | `compaction_summary` | 见下 | 清扫（M4） | 否 |
+| `ContextMarkedEvent` | `context_marked` | 见下 | 标记器（M4） | **否**（内部信号） |
+| `CompactionSummaryEvent` | `compaction_summary` | 见下 | 清扫（M4） | **是**（ADR-0014 要求"让模型知道"） |
 
 ### `PermissionDecisionEvent`（M3）
 
@@ -73,6 +73,9 @@
 一条"这段历史已经没用了"的标记。**标记廉价**：只追加这一条事件，
 不改写历史、不破坏前缀缓存（真正跳过内容的是清扫）。
 
+**不进模型上下文**：它是给清扫器用的内部信号——模型看到"某条历史被标记为无用了"
+没有意义，只会被误导。这与 `CompactionSummaryEvent` 恰好相反。
+
 | 字段 | 类型 | 含义 |
 |---|---|---|
 | `target_seq` | `int` | 被标记的**已存在**事件的序号 |
@@ -84,6 +87,11 @@
 ### `CompactionSummaryEvent`（M4）
 
 一次清扫的摘要——ADR-0014 要求清理"必须有记录、可逆到日志、让模型知道"。
+
+**它与 M3 的判定/副作用事件待遇相反**：那些是纯审计数据，绝不能进模型上下文；
+本事件**必须让模型知道**——模型不知道自己的历史被清掉了，就会重读被清掉的文件，
+**这正是活锁的起点**（2612.29384 实测：六个 harness 里四个转到超时）。
+投影方式：由装配器转成一条 `HarnessMessageEvent` 追加在历史末尾（原则 4）。
 
 | 字段 | 类型 | 含义 |
 |---|---|---|
