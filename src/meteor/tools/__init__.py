@@ -4,9 +4,20 @@
 内置原语与未来自造工具（L2）、MCP 工具共用同一条执行管道。
 """
 
-from meteor.tools.base import Tool, ToolContext, ToolExecute, ToolRegistry, ToolResult
+from meteor.tools.base import (
+    Tool,
+    ToolAccess,
+    ToolContext,
+    ToolExecute,
+    ToolRegistry,
+    ToolResult,
+)
 from meteor.tools.bash import BASH_SCHEMA, DEFAULT_BASH_TIMEOUT, MAX_BASH_TIMEOUT, make_bash_tool
-from meteor.tools.pipeline import execute_tool_call
+from meteor.tools.pipeline import (
+    DEFAULT_DECISION_TIMEOUT,
+    build_access_request,
+    execute_tool_call,
+)
 from meteor.tools.read_file import (
     DEFAULT_READ_LIMIT,
     MAX_READ_LIMIT,
@@ -30,6 +41,7 @@ def create_builtin_registry(shell: ShellProvider | None = None) -> ToolRegistry:
 
 __all__ = [
     "Tool",
+    "ToolAccess",
     "ToolContext",
     "ToolExecute",
     "ToolRegistry",
@@ -38,6 +50,8 @@ __all__ = [
     "truncate_output",
     "validate_args",
     "execute_tool_call",
+    "build_access_request",
+    "DEFAULT_DECISION_TIMEOUT",
     "ShellProvider",
     "PosixBashProvider",
     "WindowsPowerShellProvider",

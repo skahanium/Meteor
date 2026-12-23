@@ -195,7 +195,10 @@ async def _execute_tool_batch(
 
     async def run_one(call: ToolCallBlock) -> tuple[ToolResultBlock, int]:
         started = time.perf_counter()
-        ctx = ToolContext(agent_id=agent.id, workspace=agent.spec.boundary.workspace, cancel=batch_cancel)
+        ctx = ToolContext(
+            agent_id=agent.id, workspace=agent.spec.boundary.workspace, cancel=batch_cancel,
+            boundary=agent.spec.boundary, engine=agent.engine, record=agent.record,
+        )
         result = await execute_tool_call(call, registry, ctx, max_output_chars=agent.max_output_chars)
         return result, int((time.perf_counter() - started) * 1000)
 

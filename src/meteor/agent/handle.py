@@ -8,7 +8,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import TypeVar
+from typing import Any, TypeVar
 
 from meteor.agent.events import EventStream, build_snapshot
 from meteor.cancel import CancelToken
@@ -58,6 +58,9 @@ class AgentHandle:
     events: EventStream = field(default_factory=EventStream)
     cancel: CancelToken = field(default_factory=CancelToken)
     max_output_chars: int = DEFAULT_MAX_OUTPUT_CHARS
+    #: 权限判定器（M3）。``None`` 表示判定未接线——管道会跳过判定。
+    #: 由装配处（CLI / session_wiring）构造，循环只负责传下去。
+    engine: Any | None = None
 
     status: AgentStatus = field(default="idle", init=False)
     step: int = field(default=0, init=False)

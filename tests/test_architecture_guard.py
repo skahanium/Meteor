@@ -111,3 +111,41 @@ def test_app_renderers_do_not_import_file_session_log_directly() -> None:
     for rel in ("src/meteor/app/json_mode.py", "src/meteor/app/repl.py"):
         source = Path(rel).read_text(encoding="utf-8")
         assert "FileSessionLog" not in source, f"{rel} 不应直接引用 FileSessionLog"
+
+
+def test_permission_layer_only_depends_on_types() -> None:
+    """M3-2：判定是纯函数，``permission/`` 只认 ``types.py``。
+
+    它若导入 ``tools`` / ``agent`` / ``app`` / ``model`` / ``context``，
+    "安全在管道里"就变成了"权限层知道所有工具怎么实现"——
+    判定器必须谁都不认识，才能被单独测试、单独替换。
+    """
+    allowed = ("meteor.types", "meteor.cancel")
+    for file_path in sorted(Path("src/meteor/permission").glob("*.py")):
+        for mod in _imports_in_file(file_path):
+            if not (mod == "meteor" or mod.startswith("meteor.")):
+                continue
+            # 包内引用（__init__.py 导出自己的子模块）是正常的，不算跨层依赖。
+            if mod == "meteor.permission" or mod.startswith("meteor.permission."):
+                continue
+            assert any(mod == ok or mod.startswith(ok + ".") for ok in allowed), (
+                f"架构分层违规：{file_path} 只应依赖 types.py / cancel.py，却导入了 {mod}"
+            )
+
+
+def test_context_layer_does_not_depend_on_permission() -> None:
+    """M3-2：审计视图只读日志与 ``types.py``，不该知道权限规则怎么写（ADR-0018 决定五）。"""
+    for file_path in sorted(Path("src/meteor/context").glob("*.py")):
+        for mod in _imports_in_file(file_path):
+            assert not (mod == "meteor.permission" or mod.startswith("meteor.permission.")), (
+                f"架构分层违规：{file_path} 不应导入 permission——改规则不该牵动日志层"
+            )
+
+
+def test_tools_layer_uses_permission_but_not_the_reverse() -> None:
+    """解耦地图 #4：管道依赖权限模块（这是明确允许的耦合），反向不允许。"""
+    pipeline = Path("src/meteor/tools/pipeline.py")
+    imports = _imports_in_file(pipeline)
+    assert any(mod == "meteor.permission" or mod.startswith("meteor.permission.") for mod in imports), (
+        "管道应当导入 permission——安全在管道里"
+    )

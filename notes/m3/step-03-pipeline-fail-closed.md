@@ -3,6 +3,13 @@
 > 生命周期：M3 阶段结束时删除。结论回写 `docs/10-concepts/05-permissions.md`（新建）与
 > `docs/30-guide/debugging.md`。
 
+> **状态：已完成**（2026-12-22）。落地：`tools/base.py` 加 `ToolAccess` / `Tool` 构造期校验 /
+> `ToolContext` 四个带默认值字段；`pipeline.py` 第 4 步实现判定与失效即拒绝；
+> `agent/handle.py` 加可选 `engine`，`loop.py` 只加传参（280 → 283 行）。
+> 38 个测试（管道层 31 + 循环层 7）。**反向验证**：把失效处理改成静默放行后
+> 4 个测试立刻变红（含 `bad.calls == 1`），还原后全绿。
+> 死循环判定器改用带停止开关的忙等——真死循环的线程无法强杀，会拖垮 pytest 进程。
+
 ## 一、目标
 
 把 `pipeline.py` 第 4 步的注释换成真代码，并兑现 ADR-0006 最硬的一条：

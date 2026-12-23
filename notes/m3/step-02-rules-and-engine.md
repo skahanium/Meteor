@@ -3,6 +3,11 @@
 > 生命周期：M3 阶段结束时删除。结论回写 `docs/20-design/decisions/0018-permission-and-approval.md`
 > 与 `docs/20-design/boundary.md`。
 
+> **状态：已完成**（2026-12-22）。落地：`permission/` 四个模块（paths / rules / engine / __init__）。
+> 52 个测试；**发现并修掉一个真实缺陷**——规则 `allow` 原先排在 ask 之后，
+> 等于永远不生效（用户以为配上了、实际没生效），已改为排在 ask 之前。
+> 另修：`_first_rule_verdict` 的 verdict 用字面量类型，不再靠 `type: ignore`。
+
 ## 一、目标
 
 写出**判定本身**：一个纯函数式的进程内模块，输入"这次操作要碰什么"，输出

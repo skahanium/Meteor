@@ -1,4 +1,9 @@
-"""工具接口定义、执行上下文、返回结果与注册表。"""
+"""工具接口定义、执行上下文、返回结果与注册表。
+
+**工具只声明事实，不做判断**（解耦地图 #4）：``Tool.access`` 说"我碰哪个参数、
+是读还是写"，权限判定由管道与 ``permission/`` 负责。这样内置原语、自造工具（L2）
+与将来的 MCP 工具走完全相同的这条路。
+"""
 
 from __future__ import annotations
 
@@ -8,18 +13,59 @@ from pathlib import Path
 from typing import Any
 
 from meteor.cancel import CancelToken
-from meteor.types import ToolSpec
+from meteor.types import AccessAction, Boundary, ToolSpec
 
-__all__ = ["ToolContext", "ToolResult", "ToolExecute", "Tool", "ToolRegistry"]
+__all__ = [
+    "ToolContext",
+    "ToolResult",
+    "ToolExecute",
+    "ToolAccess",
+    "Tool",
+    "ToolRegistry",
+]
+
+
+@dataclass(frozen=True)
+class ToolAccess:
+    """工具对"我碰什么"的**声明**（ADR-0018 决定三）。
+
+    工具只说事实，不做判断——判定在管道里。
+
+    * ``action``：这次操作是读、写、执行还是联网；
+    * ``path_args``：``parameters.properties`` 里**哪些参数是路径**。
+      构造 ``Tool`` 时会校验这些名字必须存在——参数名一改就静默失去路径信息，
+      那是漏洞不是瑕疵；
+    * ``opaque=True``：无法静态解析操作意图（如 ``bash`` 的自由文本命令）。
+      管道会按"无法解析"处理（默认 ask / 二段式显式授权），**绝不默认放行**。
+    """
+
+    action: AccessAction
+    path_args: tuple[str, ...] = ()
+    opaque: bool = False
 
 
 @dataclass(frozen=True)
 class ToolContext:
-    """管道传给工具执行函数的运行期上下文。"""
+    """管道传给工具执行函数的运行期上下文。
+
+    后三个字段带默认值：管道单测直接调 ``execute_tool_call``、不经过循环，
+    没有句柄也没有边界——**``engine is None`` 表示判定未接线**（M3-3 的过渡态），
+    此时管道跳过判定；接线后由 ``loop.py`` 传入。
+    """
 
     agent_id: str
     workspace: Path
     cancel: CancelToken
+    #: 本智能体的能力边界（三档模式在这里第一次生效）。
+    boundary: Boundary | None = None
+    #: 判定器；``None`` 表示判定未接线（见类文档）。
+    engine: Any | None = None
+    #: 本次调用获批的具体值（只对这一次有效，不落盘、不写回规则集）。
+    grants: tuple[str, ...] = ()
+    #: 记账出口（``AgentHandle.record``）；``None`` 时管道静默跳过记账。
+    #: 声明成 ``Callable[[Any], Any]``：``record`` 是泛型方法，直接写死
+    #: ``BaseEvent`` 会与 ``AgentHandle.record`` 的签名不兼容。
+    record: Callable[[Any], Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -39,12 +85,38 @@ class Tool:
     """工具 = 说明书（name / description / parameters）+ 一个异步执行函数。
 
     工具自己不做参数校验、权限判定或输出截断，这些统一由 ``pipeline.py`` 负责。
+
+    ``access`` 是可选的声明（ADR-0018 决定三）：**缺省等价于 ``opaque``**，
+    管道会按"无法静态解析"处理（ask），绝不默认放行——"不知道要碰什么"
+    不等于"可以碰"。
     """
 
     name: str
     description: str
     parameters: dict[str, Any]
     execute: ToolExecute
+    access: ToolAccess | None = None
+
+    def __post_init__(self) -> None:
+        """构造期校验 ``path_args`` 必须真的存在于参数 Schema 里。
+
+        参数名漂移会让判定**静默**失去路径信息（所有路径都变成"无法解析"），
+        所以这里让它在构造时大声报错，而不是等到越界时才暴露。
+        """
+        if self.access is None or not self.access.path_args:
+            return
+        properties = self.parameters.get("properties")
+        if not isinstance(properties, dict):
+            raise ValueError(
+                f"工具 {self.name!r} 声明了路径参数 {list(self.access.path_args)}，"
+                + "但 parameters 里没有 'properties'——判定将拿不到任何路径信息。"
+            )
+        missing = [name for name in self.access.path_args if name not in properties]
+        if missing:
+            raise ValueError(
+                f"工具 {self.name!r} 声明的路径参数 {missing} 不在 parameters.properties 里"
+                + f"（现有：{sorted(properties)}）——参数名改了判定就会静默失效。"
+            )
 
     def to_spec(self) -> ToolSpec:
         """导出给模型看的纯数据说明书。"""
