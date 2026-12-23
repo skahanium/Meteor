@@ -61,6 +61,8 @@ class AgentHandle:
     #: 权限判定器（M3）。``None`` 表示判定未接线——管道会跳过判定。
     #: 由装配处（CLI / session_wiring）构造，循环只负责传下去。
     engine: Any | None = None
+    #: 审批回答者（M3-4）。``None`` 等价于没有回答者：``ask`` 一律拒绝。
+    approver: Any | None = None
 
     status: AgentStatus = field(default="idle", init=False)
     step: int = field(default=0, init=False)

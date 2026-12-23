@@ -3,6 +3,15 @@
 > 生命周期：M3 阶段结束时删除。结论回写 `docs/20-design/decisions/0018-permission-and-approval.md`
 > 与 `docs/20-design/boundary.md` 的"审批"一节。
 
+> **状态：已完成**（2026-12-22）。落地：`permission/approval.py`（协议 + `DenyAllApprover`）、
+> `app/approver.py`（`TerminalApprover`，取消感知）、`app/permissions.py`（装配）、
+> 管道审批路径 + 串行锁、CLI `--permission-mode`、REPL 装终端审批。
+> 新增 65 个测试（审批 28 + 终端 18 + 装配 12 + CLI 5 + 守卫 2），共 724 passed。
+> **发现并修掉两个真实缺陷**：① 内置工具未声明 `access`，边界内的读取也被询问
+> （单元测试全绿，只有真实内置工具才暴露）；② 相对路径按进程 cwd 解析而非工作区，
+> 边界形状会随 cwd 漂移。两者都已加回归测试。
+> **反向验证**：注入"记住授权"后 `test_grants_do_not_leak_into_context` 立刻变红。
+
 ## 一、目标
 
 让 `ask` 真的能问到人，并且**批准的是具体值、只对这一次有效**。

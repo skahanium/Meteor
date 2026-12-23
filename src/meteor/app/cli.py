@@ -16,7 +16,13 @@ from rich.markup import escape as escape_markup
 import meteor
 from meteor.agent.handle import AgentHandle
 from meteor.agent.recovery import RecoveryError
+from meteor.app.approver import TerminalApprover
 from meteor.app.json_mode import run_json_mode
+from meteor.app.permissions import (
+    PERMISSION_MODE_HELP,
+    PERMISSION_MODES,
+    wire_permissions,
+)
 from meteor.app.repl import ReplRenderer, run_repl
 from meteor.app.session_wiring import (
     SessionStartup,
@@ -94,6 +100,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="会话状态目录（默认按 XDG / LOCALAPPDATA 规范）",
     )
     parser.add_argument(
+        "--permission-mode",
+        choices=PERMISSION_MODES,
+        dest="permission_mode",
+        help=PERMISSION_MODE_HELP,
+    )
+    parser.add_argument(
         "--version",
         action="version",
         version=f"meteor {meteor.__version__}",
@@ -113,13 +125,16 @@ def create_agent(config: Config, provider: ChatCompletionsProvider) -> AgentHand
         boundary=Boundary(workspace=config.workspace),
         budget=Budget(max_steps=config.max_steps),
     )
-    return AgentHandle(
+    agent = AgentHandle(
         id="root",
         spec=spec,
         model=provider,
         tools=create_builtin_registry(),
         max_output_chars=config.max_output_chars,
     )
+    # M3-4：内存入口也要装判定器，否则单次任务与 REPL 行为不一致。
+    wire_permissions(agent, workspace=config.workspace)
+    return agent
 
 
 def _spec_for(config: Config) -> AgentSpec:
@@ -317,6 +332,23 @@ async def _run_with_session(
 ) -> int:
     """会话路径：先声明自己在哪条分支上，再跑任务。"""
     agent = startup.agent
+
+    # M3-4 装配：判定器总是装；审批器按前端选——JSON 模式永不弹窗，
+    # 单次任务模式与 REPL 用终端审批（可被 Ctrl-C 取消）。
+    console_for_permissions = Console(file=out_stream)
+    approver: object | None = None
+    if not args.json_mode:
+        approver = TerminalApprover(console=console_for_permissions, cancel=agent.cancel)
+    permission_warnings, permission_errors = wire_permissions(
+        agent, mode=args.permission_mode, approver=approver
+    )
+    for warning in permission_warnings:
+        console_for_permissions.print(f"[yellow]注意：{escape_markup(warning)}[/yellow]",
+                                       highlight=False)
+    for error in permission_errors:
+        console_for_permissions.print(f"[bold red]权限配置错误：{escape_markup(error)}[/bold red]",
+                                       highlight=False)
+
     if args.json_mode:
         assert prompt is not None
         # 只在恢复/分叉时先发 session_restored（施工单要求），让脚本知道自己在哪条分支上。

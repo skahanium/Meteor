@@ -60,6 +60,11 @@ class ToolContext:
     boundary: Boundary | None = None
     #: 判定器；``None`` 表示判定未接线（见类文档）。
     engine: Any | None = None
+    #: 审批回答者（M3-4）；``None`` 表示没有回答者——``ask`` 一律拒绝。
+    approver: Any | None = None
+    #: 同一批并行工具共用的一把锁：多个 ``ask`` 必须串行化，
+    #: 否则终端提示会叠在一起、用户不知道自己批的是哪一次。
+    approval_lock: Any | None = None
     #: 本次调用获批的具体值（只对这一次有效，不落盘、不写回规则集）。
     grants: tuple[str, ...] = ()
     #: 记账出口（``AgentHandle.record``）；``None`` 时管道静默跳过记账。

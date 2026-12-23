@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+from typing import Any, cast
 import subprocess
 import sys
 from pathlib import Path
@@ -305,3 +306,109 @@ class TestReplInteractive:
             )
         assert code == 2
         assert "工作区目录不存在" in stderr.getvalue()
+
+
+class TestPermissionModeCli:
+    """M3-4：``--permission-mode`` 真的改变行为，且 JSON 模式永不弹窗。"""
+
+    async def test_json_mode_denies_outside_path_without_prompting(self, tmp_path: Path) -> None:
+        """JSON 模式没有审批者：越界操作立即被拒，不等待输入，会话继续。"""
+        script = parse_replies(
+            [
+                {"tool_calls": [{"id": "c1", "name": "read_file",
+                                 "arguments": {"path": "/etc/hosts"}}]},
+                {"text": "越界了，我换个做法。"},
+            ]
+        )
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with FakeModel(script) as fake:
+            code = await async_main(
+                ["-p", "读 /etc/hosts", "--json", "--base-url", fake.base_url,
+                 "--workspace", str(tmp_path)],
+                stdout=stdout, stderr=stderr,
+            )
+        assert code == 0
+        events = [json.loads(line) for line in stdout.getvalue().splitlines() if line.strip()]
+        tool_results = [e for e in events if e["type"] == "tool_result"]
+        assert tool_results and tool_results[0]["result"]["is_error"] is True
+        decisions = [e for e in events if e["type"] == "permission_decision"]
+        assert decisions and decisions[0]["verdict"] == "ask"
+
+    async def test_json_mode_allows_workspace_path_with_zero_ask(self, tmp_path: Path) -> None:
+        """边界内零打扰：工作区文件直接读，没有判定为 ask 的事件。"""
+        (tmp_path / "a.txt").write_text("hello\n", encoding="utf-8")
+        script = parse_replies(
+            [
+                {"tool_calls": [{"id": "c1", "name": "read_file",
+                                 "arguments": {"path": "a.txt"}}]},
+                {"text": "读完了。"},
+            ]
+        )
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with FakeModel(script) as fake:
+            code = await async_main(
+                ["-p", "读 a.txt", "--json", "--base-url", fake.base_url,
+                 "--workspace", str(tmp_path)],
+                stdout=stdout, stderr=stderr,
+            )
+        assert code == 0
+        events = [json.loads(line) for line in stdout.getvalue().splitlines() if line.strip()]
+        decisions = [e for e in events if e["type"] == "permission_decision"]
+        assert [d["verdict"] for d in decisions] == ["allow"]
+        assert not any(e["type"] == "tool_result" and e["result"]["is_error"] for e in events)
+
+    async def test_read_only_mode_asks_for_bash(self, tmp_path: Path) -> None:
+        """``--permission-mode read-only``：bash 每条命令 ask（D1）。
+
+        JSON 模式没有审批者，ask 立即按拒绝处理——但判定结论必须是 ask 而不是 deny，
+        这样换成 REPL 时人就能逐条批准只读命令（``ls``、``git status``、跑测试）。
+        """
+        script = parse_replies(
+            [
+                {"tool_calls": [{"id": "c1", "name": "bash",
+                                 "arguments": {"command": "echo hi"}}]},
+                {"text": "只读模式下我改用读取。"},
+            ]
+        )
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with FakeModel(script) as fake:
+            code = await async_main(
+                ["-p", "跑个命令", "--json", "--permission-mode", "read-only",
+                 "--base-url", fake.base_url, "--workspace", str(tmp_path)],
+                stdout=stdout, stderr=stderr,
+            )
+        assert code == 0
+        events = [json.loads(line) for line in stdout.getvalue().splitlines() if line.strip()]
+        decisions = [e for e in events if e["type"] == "permission_decision"]
+        assert decisions and decisions[0]["verdict"] == "ask"
+        tool_results = [e for e in events if e["type"] == "tool_result"]
+        assert tool_results and tool_results[0]["result"]["is_error"] is True
+
+    async def test_invalid_permission_mode_is_rejected(self, tmp_path: Path) -> None:
+        with pytest.raises(SystemExit):
+            await async_main(
+                ["-p", "x", "--permission-mode", "yolo", "--base-url", "http://127.0.0.1:1",
+                 "--workspace", str(tmp_path)],
+                stdout=io.StringIO(), stderr=io.StringIO(),
+            )
+
+    def test_broken_rules_file_warns_but_starts(self, tmp_path: Path) -> None:
+        """规则文件坏了：会话照常启动（宪法层仍在），但错误要告知用户。"""
+        from meteor.app.permissions import wire_permissions
+        from meteor.agent import AgentHandle
+        from meteor.types import AgentSpec, Boundary
+
+        rules = tmp_path / "permissions.toml"
+        rules.write_text("[[rule]\ntool = ", encoding="utf-8")
+        agent = AgentHandle(
+            id="root",
+            spec=AgentSpec(name="root", model="m", boundary=Boundary(workspace=tmp_path)),
+            model=cast(Any, object()),
+            tools=create_builtin_registry(),
+        )
+        _warnings, errors = wire_permissions(agent, rules_path=rules)
+        assert agent.engine is not None
+        assert errors and "权限规则未加载" in errors[0]

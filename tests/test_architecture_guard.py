@@ -149,3 +149,29 @@ def test_tools_layer_uses_permission_but_not_the_reverse() -> None:
     assert any(mod == "meteor.permission" or mod.startswith("meteor.permission.") for mod in imports), (
         "管道应当导入 permission——安全在管道里"
     )
+
+
+def test_terminal_approver_lives_in_app_not_permission() -> None:
+    """M3-4：终端审批必须放在 ``app/``——``permission/`` 只定义协议，不认识终端。
+
+    放错层的后果：权限层反向依赖前端，判定就无法被单独测试、单独替换。
+    """
+    assert Path("src/meteor/app/approver.py").exists(), "TerminalApprover 应在 app/approver.py"
+    assert not Path("src/meteor/permission/terminal.py").exists()
+    for file_path in sorted(Path("src/meteor/permission").glob("*.py")):
+        for mod in _imports_in_file(file_path):
+            assert not (mod == "meteor.app" or mod.startswith("meteor.app.")), (
+                f"架构分层违规：{file_path} 不应导入前端 {mod}"
+            )
+            assert mod != "rich" and not mod.startswith("rich."), (
+                f"架构分层违规：{file_path} 不应导入终端渲染库 rich"
+            )
+
+
+def test_approval_protocol_has_second_implementation() -> None:
+    """解耦地图 #7：审批接缝值得存在，是因为已经有第二个实现（终端 vs 无人值守）。"""
+    from meteor.app.approver import TerminalApprover
+    from meteor.permission.approval import Approver, DenyAllApprover
+
+    assert isinstance(DenyAllApprover(), Approver)
+    assert isinstance(TerminalApprover(console=None), Approver)

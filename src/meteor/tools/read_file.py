@@ -16,7 +16,7 @@ import asyncio
 from pathlib import Path
 from typing import Any
 
-from meteor.tools.base import Tool, ToolContext, ToolResult
+from meteor.tools.base import Tool, ToolAccess, ToolContext, ToolResult
 
 __all__ = ["DEFAULT_READ_LIMIT", "MAX_READ_LIMIT", "READ_FILE_SCHEMA", "make_read_file_tool"]
 
@@ -172,4 +172,8 @@ def make_read_file_tool() -> Tool:
         ),
         parameters=READ_FILE_SCHEMA,
         execute=execute,
+        # 声明事实，不做判断：路径在 ``path`` 参数里，是读操作。
+        # 没有这一行，管道会把工具当成"无法静态解析"（opaque），
+        # 边界内的读取也会被询问——"边界内零打扰"就破了。
+        access=ToolAccess(action="read", path_args=("path",)),
     )

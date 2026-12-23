@@ -14,7 +14,7 @@ import asyncio
 from typing import Any
 
 from meteor.cancel import CancelError
-from meteor.tools.base import Tool, ToolContext, ToolResult
+from meteor.tools.base import Tool, ToolAccess, ToolContext, ToolResult
 from meteor.tools.shell import ShellProvider, default_shell_provider
 
 __all__ = ["DEFAULT_BASH_TIMEOUT", "MAX_BASH_TIMEOUT", "BASH_SCHEMA", "make_bash_tool"]
@@ -169,6 +169,9 @@ def make_bash_tool(
         ),
         parameters=BASH_SCHEMA,
         execute=execute,
+        # 诚实声明：无法静态解析一条自由文本命令会碰什么（ADR-0016）。
+        # 判定因此走 ask / 二段式显式授权，而不是假装能靠字符串匹配放行。
+        access=ToolAccess(action="exec", opaque=True),
     )
 
 

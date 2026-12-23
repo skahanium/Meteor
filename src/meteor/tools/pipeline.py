@@ -16,10 +16,12 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from dataclasses import replace
 from typing import Any
 
 from meteor.cancel import CancelError
 from meteor.permission import AccessRequest, Decision
+from meteor.permission.approval import ApprovalRequest, ApprovalResponse
 from meteor.tools.base import Tool, ToolContext, ToolRegistry, ToolResult
 from meteor.tools.truncate import DEFAULT_MAX_OUTPUT_CHARS, truncate_output
 from meteor.tools.validate import validate_args
@@ -109,9 +111,12 @@ async def execute_tool_call(
 
     # 4. 权限判定与审批（失效即拒绝，会话继续）
     if ctx.engine is not None:
-        denied = await _authorize(call, tool, args, ctx, decision_timeout)
+        denied, granted = await _authorize(call, tool, args, ctx, decision_timeout)
         if denied is not None:
             return denied
+        if granted:
+            # 授权只对这一次调用有效：换一个带 grants 的上下文，不改原上下文、不落盘。
+            ctx = replace(ctx, grants=granted)
 
     # 5. 执行工具
     try:
@@ -184,10 +189,14 @@ async def _authorize(
     args: dict[str, Any],
     ctx: ToolContext,
     decision_timeout: float,
-) -> ToolResultBlock | None:
-    """执行判定与审批；返回 ``None`` 表示放行，返回结果块表示拒绝。
+) -> tuple[ToolResultBlock | None, tuple[str, ...]]:
+    """执行判定与审批。
 
-    **绝不向上抛异常**：任何失效都转成"这次操作被拒绝"，循环照常继续。
+    Returns:
+        ``(拒绝块, ())`` 表示拒绝；``(None, 获批值)`` 表示放行。
+        获批值在普通 allow 下为空元组，在 ask 获批后是**用户实际批准的具体值**。
+
+    **绝不向上抛异常**（取消除外）：任何失效都转成"这次操作被拒绝"，循环照常继续。
     """
     engine = ctx.engine
     assert engine is not None, "_authorize 只应在判定已接线时调用"
@@ -211,7 +220,7 @@ async def _authorize(
                 + _FAIL_CLOSED_HINT
             ),
             decide_ms=int((time.perf_counter() - started) * 1000),
-        )
+        ), ()
     except (CancelError, asyncio.CancelledError):
         raise
     except Exception as exc:
@@ -224,7 +233,7 @@ async def _authorize(
                 f"权限检查失败（{type(exc).__name__}：{exc}），操作未执行。" + _FAIL_CLOSED_HINT
             ),
             decide_ms=int((time.perf_counter() - started) * 1000),
-        )
+        ), ()
 
     decide_ms = int((time.perf_counter() - started) * 1000)
 
@@ -242,26 +251,14 @@ async def _authorize(
                 + _FAIL_CLOSED_HINT
             ),
             decide_ms=decide_ms,
-        )
+        ), ()
 
     if decision.verdict == "allow":
         _record_decision(call, ctx, request, decision, decide_ms, approve_ms=0)
-        return None
+        return None, ()
 
     if decision.verdict == "ask":
-        # M3-4 接入审批接缝；此刻没有回答者，一律拒绝（失败即关闭）。
-        return _reject(
-            call,
-            ctx,
-            request,
-            verdict="ask",
-            reason=(
-                f"需要一次性批准：{decision.reason}"
-                "当前没有可用的审批者，操作未执行。请改用边界内的做法，或把情况告诉用户。"
-            ),
-            decide_ms=decide_ms,
-            targets=decision.targets,
-        )
+        return await _approve(call, tool, args, ctx, request, decision, decide_ms)
 
     return _reject(
         call,
@@ -271,7 +268,7 @@ async def _authorize(
         reason=f"操作被拒绝（仅本次）：{decision.reason}",
         decide_ms=decide_ms,
         targets=decision.targets,
-    )
+    ), ()
 
 
 def _reject(
@@ -282,10 +279,20 @@ def _reject(
     verdict: PermissionVerdict,
     reason: str,
     decide_ms: int,
+    approve_ms: int = 0,
     targets: tuple[str, ...] = (),
+    approver: str | None = None,
 ) -> ToolResultBlock:
-    """把一次拒绝包装成可读的错误结果块，并记账。"""
-    _record_decision(call, ctx, request, None, decide_ms, approve_ms=0, verdict=verdict, reason=reason, targets=targets)
+    """把一次拒绝包装成可读的错误结果块，并记账。
+
+    ``approve_ms`` 与 ``decide_ms`` **分开记**（ADR-0018 决定四）：
+    混在一起就分不清"判定慢"和"人想得久"。
+    """
+    _record_decision(
+        call, ctx, request, None, decide_ms,
+        approve_ms=approve_ms, verdict=verdict, reason=reason,
+        targets=targets, approver=approver,
+    )
     return ToolResultBlock(
         tool_call_id=call.id,
         content=f"错误：{reason}",
@@ -305,6 +312,7 @@ def _record_decision(
     verdict: PermissionVerdict | None = None,
     reason: str | None = None,
     targets: tuple[str, ...] = (),
+    approver: str | None = None,
 ) -> None:
     """写一条判定事件。``ctx.record is None`` 时静默跳过（管道单测没有句柄）。"""
     if ctx.record is None:
@@ -318,7 +326,161 @@ def _record_decision(
             verdict=verdict if verdict is not None else (decision.verdict if decision else "error"),
             reason=reason if reason is not None else (decision.reason if decision else ""),
             targets=targets if targets else (decision.targets if decision else ()),
+            approver=approver,
             decide_ms=decide_ms,
             approve_ms=approve_ms,
         )
     )
+
+
+async def _approve(
+    call: ToolCallBlock,
+    tool: Tool,
+    args: dict[str, Any],
+    ctx: ToolContext,
+    request: AccessRequest,
+    decision: Decision,
+    decide_ms: int,
+) -> tuple[ToolResultBlock | None, tuple[str, ...]]:
+    """``ask`` → 审批 → 批准则带 ``grants`` 放行，否则拒绝。
+
+    **任何失败都拒绝**（失败即关闭）：没有回答者、回答者抛异常、返回格式错误、
+    批准的值不是请求的子集、用户取消——一律拒绝并让会话继续。
+
+    取消（``CancelError`` / ``CancelledError``）**向上透传**，由循环统一收尾并补齐
+    ``tool_call_id``——审批等待被 Ctrl-C 打断时不能留下悬空调用。
+    """
+    approver = ctx.approver
+    if approver is None:
+        return _reject(
+            call, ctx, request, verdict="ask",
+            reason=(
+                f"需要一次性批准：{decision.reason}"
+                "当前没有可用的审批者，操作未执行。请改用边界内的做法，或把情况告诉用户。"
+            ),
+            decide_ms=decide_ms, targets=decision.targets,
+        ), ()
+
+    approval_request = ApprovalRequest(
+        tool_name=request.tool_name,
+        action=request.action,
+        targets=decision.targets,
+        reason=decision.reason,
+        command=_command_text(tool, args),
+        mode=ctx.boundary.mode if ctx.boundary is not None else None,
+    )
+
+    # 同一批并行工具里的多个 ask 必须串行化：提示叠在一起，用户就不知道自己批的是哪一次。
+    lock = ctx.approval_lock
+    started = time.perf_counter()
+    try:
+        if lock is not None:
+            async with lock:
+                response = await _ask_approver(approver, approval_request, ctx)
+        else:
+            response = await _ask_approver(approver, approval_request, ctx)
+    except (CancelError, asyncio.CancelledError):
+        raise
+    except Exception as exc:
+        return _reject(
+            call, ctx, request, verdict="ask",
+            reason=(
+                f"审批过程出错（{type(exc).__name__}：{exc}），操作未执行。" + _FAIL_CLOSED_HINT
+            ),
+            decide_ms=decide_ms, approve_ms=int((time.perf_counter() - started) * 1000),
+            targets=decision.targets,
+        ), ()
+    approve_ms = int((time.perf_counter() - started) * 1000)
+
+    # 回答格式错误：按"没有结论"处理，而不是"按默认值"。
+    if not isinstance(response, ApprovalResponse):
+        return _reject(
+            call, ctx, request, verdict="ask",
+            reason=(
+                f"审批返回了无法识别的结果（{type(response).__name__}），操作未执行。"
+                + _FAIL_CLOSED_HINT
+            ),
+            decide_ms=decide_ms, approve_ms=approve_ms, targets=decision.targets,
+        ), ()
+
+    if not response.approved:
+        _record_decision(
+            call, ctx, request, decision, decide_ms, approve_ms=approve_ms,
+            verdict="ask", reason=f"用户拒绝了一次性批准（{decision.reason}）",
+            targets=decision.targets, approver=response.approver,
+        )
+        return ToolResultBlock(
+            tool_call_id=call.id,
+            content=(
+                "错误：用户拒绝了这次操作（仅本次）。请改用边界内的做法，"
+                "或把情况告诉用户——不要换个说法重试同一个越界操作。"
+            ),
+            is_error=True,
+            metadata={"denied_by": "approval", "verdict": "ask"},
+        ), ()
+
+    # 批准的值必须是请求的子集：批准了别的东西等于没批准。
+    granted = tuple(response.targets)
+    if not set(granted).issubset(set(decision.targets)):
+        return _reject(
+            call, ctx, request, verdict="ask",
+            reason=(
+                "审批批准的值不在请求范围内（"
+                + "、".join(sorted(set(granted) - set(decision.targets)))
+                + "），操作未执行。" + _FAIL_CLOSED_HINT
+            ),
+            decide_ms=decide_ms, approve_ms=approve_ms, targets=decision.targets,
+            approver=response.approver,
+        ), ()
+
+    _record_decision(
+        call, ctx, request, decision, decide_ms, approve_ms=approve_ms,
+        verdict="ask", reason=f"已获一次性批准：{'、'.join(granted) or '（无具体值）'}",
+        targets=granted, approver=response.approver,
+    )
+    # 授权只进本次调用的上下文——不写回规则集、不落盘。
+    return None, granted
+
+
+async def _ask_approver(
+    approver: Any, request: ApprovalRequest, ctx: ToolContext
+) -> Any:
+    """调用审批器，同时监听取消。
+
+    审批器可能在 ``ask()`` 里一直等（终端等人输入）。如果它自己不监听取消，
+    Ctrl-C 就传不进来——所以这里用 ``asyncio.wait`` 同时等"回答"与"取消"，
+    取消先到就取消审批任务并抛 ``CancelError``。
+    """
+    ask_task = asyncio.ensure_future(approver.ask(request))
+    cancel_task = asyncio.ensure_future(ctx.cancel.wait())
+    try:
+        done, _pending = await asyncio.wait(
+            {ask_task, cancel_task}, return_when=asyncio.FIRST_COMPLETED
+        )
+        if cancel_task in done and ask_task not in done:
+            ask_task.cancel()
+            await _silence(ask_task)
+            raise CancelError(cancel_task.result() or "cancelled")
+        return ask_task.result()
+    finally:
+        if not cancel_task.done():
+            cancel_task.cancel()
+            await _silence(cancel_task)
+
+
+async def _silence(task: asyncio.Task[Any]) -> None:
+    """回收一个已取消的任务，不让它的异常冒出来。"""
+    try:
+        await task
+    except (asyncio.CancelledError, Exception):
+        pass
+
+
+def _command_text(tool: Tool, args: dict[str, Any]) -> str | None:
+    """工具参数里的完整命令文本（``bash`` 用）。
+
+    D1：``read-only`` 档位下审批提示必须展示**完整命令**——摘要会让人无法判断
+    这条命令是否只读。只取已知的 ``command`` 参数，不猜别的。
+    """
+    value = args.get("command")
+    return value if isinstance(value, str) and value else None

@@ -192,12 +192,15 @@ async def _execute_tool_batch(
 
     agent.active_tool_calls = tuple(call.id for call in tool_calls)
     batch_cancel = agent.cancel.child()
+    # 同一批并行工具共用一把锁：多个 ask 必须串行，否则终端提示会叠在一起。
+    approval_lock = asyncio.Lock()
 
     async def run_one(call: ToolCallBlock) -> tuple[ToolResultBlock, int]:
         started = time.perf_counter()
         ctx = ToolContext(
             agent_id=agent.id, workspace=agent.spec.boundary.workspace, cancel=batch_cancel,
             boundary=agent.spec.boundary, engine=agent.engine, record=agent.record,
+            approver=agent.approver, approval_lock=approval_lock,
         )
         result = await execute_tool_call(call, registry, ctx, max_output_chars=agent.max_output_chars)
         return result, int((time.perf_counter() - started) * 1000)

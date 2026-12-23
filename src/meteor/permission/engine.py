@@ -124,7 +124,10 @@ class PermissionEngine:
         resolved = _Resolved(
             tool_name=request.tool_name,
             action=request.action,
-            paths=tuple(normalize(item) for item in request.paths),
+            # **相对路径以工作区为基准**，不是以进程 cwd：工具参数里的 "a.py" 指的是
+            # 工作区里的 a.py。按 cwd 解析会让边界内的文件被误判成越界，
+            # 更糟的是 cwd 不同时边界形状会跟着变。
+            paths=tuple(self._resolve_path(item) for item in request.paths),
             hosts=tuple(request.hosts),
             opaque=request.opaque,
         )
@@ -212,6 +215,13 @@ class PermissionEngine:
         )
 
     # -- 内部 -------------------------------------------------------------- #
+
+    def _resolve_path(self, raw: str) -> Path:
+        """把工具传来的路径解析成绝对路径：相对路径以工作区为基准。"""
+        candidate = Path(raw).expanduser()
+        if candidate.is_absolute():
+            return normalize(candidate)
+        return normalize(self.boundary.workspace / candidate)
 
     def _targets(self, resolved: _Resolved) -> tuple[str, ...]:
         """规范化后的具体值（路径 + 主机），供记账与审批提示展示。"""
