@@ -23,7 +23,7 @@ from meteor.cancel import CancelError
 from meteor.permission import AccessRequest, Decision
 from meteor.permission.approval import ApprovalRequest, ApprovalResponse
 from meteor.tools.base import Tool, ToolContext, ToolRegistry, ToolResult
-from meteor.tools.truncate import DEFAULT_MAX_OUTPUT_CHARS, truncate_output
+from meteor.tools.truncate import OutputKind, max_chars_for, truncate_output
 from meteor.tools.validate import validate_args
 from meteor.types import (
     PermissionDecisionEvent,
@@ -82,14 +82,21 @@ async def execute_tool_call(
     registry: ToolRegistry,
     ctx: ToolContext,
     *,
-    max_output_chars: int = DEFAULT_MAX_OUTPUT_CHARS,
+    max_output_chars: int | None = None,
     decision_timeout: float = DEFAULT_DECISION_TIMEOUT,
+    output_kind: OutputKind | None = None,
+    full_output_dir: Any | None = None,
 ) -> ToolResultBlock:
     """按统一管道执行单个工具调用提议。
 
     Args:
+        max_output_chars: 输出上限；``None`` 时按 ``output_kind`` 自动分档（M4-6）。
+            显式传入时优先——保留 M1 的调用方式不变。
         decision_timeout: 判定超时（秒）。做成参数是为了可测——测试用 0.05 秒
             而不是真睡 5 秒；生产用 ``DEFAULT_DECISION_TIMEOUT``。
+        output_kind: 输出类型（file / command / error），决定分档上限。
+            ``None`` 时按工具与结果自动推断。
+        full_output_dir: 完整输出的落盘目录；截断时把原文写进去并告知模型位置。
     """
     ctx.cancel.raise_if_cancelled()
 
@@ -165,16 +172,28 @@ async def execute_tool_call(
     if not result.is_error:
         _record_side_effect(call, tool, args, ctx, result)
 
-    # 6. 截断超长输出，并保留截断元信息
+    # 6. 截断超长输出，并保留截断元信息（M4-6：按类型分档 + 完整输出落盘）
     original_chars = len(result.content)
-    content = truncate_output(result.content, max_chars=max_output_chars)
+    kind = output_kind if output_kind is not None else _infer_output_kind(tool, result)
+    limit = max_output_chars if max_output_chars is not None else max_chars_for(kind)
+
+    full_output_path: str | None = None
+    if original_chars > limit and full_output_dir is not None:
+        full_output_path = _spill_full_output(call, result.content, full_output_dir)
+
+    content = truncate_output(
+        result.content, max_chars=limit, full_output_path=full_output_path
+    )
     metadata: dict[str, Any] | None = (
         dict(result.metadata) if result.metadata is not None else None
     )
-    if original_chars > max_output_chars:
+    if original_chars > limit:
         metadata = metadata or {}
         metadata["truncated"] = True
         metadata["original_chars"] = original_chars
+        metadata["output_kind"] = kind
+        if full_output_path is not None:
+            metadata["full_output_path"] = full_output_path
 
     # 7. 包装为带 tool_call_id 配对的结果块
     return ToolResultBlock(
@@ -558,3 +577,36 @@ def _record_side_effect(
             reversible=False,
         )
     )
+
+
+def _infer_output_kind(tool: Tool, result: ToolResult) -> OutputKind:
+    """推断输出类型：错误信息最小，文件内容最大，其余按命令输出。
+
+    **错误信息的上限应最小**——模型需要的是错误原因，不是整段堆栈；
+    原因通常在首尾几行，中间可以丢。
+    """
+    if result.is_error:
+        return "error"
+    if tool.access is not None and tool.access.action == "read":
+        return "file"
+    return "command"
+
+
+def _spill_full_output(call: ToolCallBlock, content: str, directory: Any) -> str | None:
+    """把完整输出落盘，返回路径（失败时返回 ``None``，不影响主流程）。
+
+    让模型知道"还有内容我没看到，在哪里能读到"——
+    这比单纯截断更有用：它可以自己决定要不要去读完整内容。
+    """
+    try:
+        from pathlib import Path as _Path
+
+        base = _Path(directory)
+        base.mkdir(parents=True, exist_ok=True)
+        safe_id = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in call.id)
+        target = base / f"{call.name}-{safe_id}.txt"
+        target.write_text(content, encoding="utf-8")
+        return str(target)
+    except OSError:
+        # 落盘失败不该让工具调用失败——只是模型拿不到"完整内容在哪"这个提示。
+        return None

@@ -3,6 +3,11 @@
 > 生命周期：M4 阶段结束时删除。结论回写 `docs/10-concepts/03-tools.md` 与
 > `docs/20-design/decisions/0016-core-tool-surface.md`。
 
+> **状态：已完成**（2026-12-22）。落地：`truncate.py` 三档上限 + token 估算 + 完整输出位置；
+> 管道按工具与结果自动推断类型（错误最小 / 文件最大 / 其余命令），显式传入的上限优先；
+> 完整输出落盘到指定目录（失败不阻断工具调用）。
+> 新增 20 个测试，共 919 passed。
+
 ## 一、目标
 
 把 M1 的单一截断（`DEFAULT_MAX_OUTPUT_CHARS = 20_000`）升级为**策略**：
