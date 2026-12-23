@@ -33,6 +33,8 @@
 | `ErrorEvent` | `error` | `code`、`message` | 循环 / 事件流 | 否 |
 | `PermissionDecisionEvent` | `permission_decision` | 见下 | 管道（M3） | 否 |
 | `SideEffectEvent` | `side_effect` | 见下 | 管道（M3） | 否 |
+| `ContextMarkedEvent` | `context_marked` | 见下 | 标记器（M4） | 否 |
+| `CompactionSummaryEvent` | `compaction_summary` | 见下 | 清扫（M4） | 否 |
 
 ### `PermissionDecisionEvent`（M3）
 
@@ -65,6 +67,33 @@
 | `reversible` | `bool` | 是否可逆。**M3 一律为 `false`**——还没有快照/undo（M5 才有），不提前假装可逆 |
 
 只在操作**真的成功**时记：被拒绝、失败、取消的操作没有副作用。
+
+### `ContextMarkedEvent`（M4）
+
+一条"这段历史已经没用了"的标记。**标记廉价**：只追加这一条事件，
+不改写历史、不破坏前缀缓存（真正跳过内容的是清扫）。
+
+| 字段 | 类型 | 含义 |
+|---|---|---|
+| `target_seq` | `int` | 被标记的**已存在**事件的序号 |
+| `kind` | `superseded` \| `stale` \| `duplicate` \| `similar` | 标记种类（ADR-0014 的四类死内容） |
+| `reason` | `str` | 人可读的理由 |
+| `paths` | `tuple[Path, ...]` | 涉及的路径，供活锁检测。**是 `Path` 不是 `str`**——跨平台比较时大小写语义不同 |
+| `source` | `rule` \| `model` | 标记来源。**2×2 实验的第二个变量靠它区分** |
+
+### `CompactionSummaryEvent`（M4）
+
+一次清扫的摘要——ADR-0014 要求清理"必须有记录、可逆到日志、让模型知道"。
+
+| 字段 | 类型 | 含义 |
+|---|---|---|
+| `swept_seqs` | `tuple[int, ...]` | 被清扫的事件序号 |
+| `kept_seqs` | `tuple[int, ...]` | 保留的序号 |
+| `paths` | `tuple[Path, ...]` | 涉及的路径（活锁检测用） |
+| `reason` | `str` | 为什么现在扫（如"累计租金达到买断价"） |
+| `saved_tokens_estimate` | `int` | 估算省下的 token。**是估算**（4 字符 1 token），不是真实值 |
+
+**原始事件一条都没丢**：清扫只是"投影时跳过"，日志里它们永远还在。
 
 ## 流式事件（不进日志）
 

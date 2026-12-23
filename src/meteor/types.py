@@ -30,6 +30,8 @@ __all__ = [
     "AccessAction",
     "PermissionVerdict",
     "SideEffectKind",
+    "MarkKind",
+    "MarkSource",
     "SandboxMode",
     "WriteIsolation",
     "AgentStatus",
@@ -65,6 +67,8 @@ __all__ = [
     "ErrorEvent",
     "PermissionDecisionEvent",
     "SideEffectEvent",
+    "ContextMarkedEvent",
+    "CompactionSummaryEvent",
     "TextDeltaEvent",
     "ReasoningDeltaEvent",
     "LogEvent",
@@ -85,6 +89,10 @@ AccessAction = Literal["read", "write", "exec", "network", "unknown"]
 PermissionVerdict = Literal["allow", "deny", "ask", "error"]
 #: 副作用种类。``reversible`` 留给 M5 的快照 / undo。
 SideEffectKind = Literal["file_write", "file_edit", "process_spawn"]
+#: 标记种类（ADR-0014 决定 1 的四类死内容）。
+MarkKind = Literal["superseded", "stale", "duplicate", "similar"]
+#: 标记来源——**2×2 实验的第二个变量就靠它区分**（规则标记 vs 模型显式标记）。
+MarkSource = Literal["rule", "model"]
 SandboxMode = Literal["read-only", "workspace-write", "danger-full-access"]
 WriteIsolation = Literal["private-dir", "git-worktree"]
 AgentStatus = Literal["idle", "running", "waiting_approval", "completed", "cancelled", "error"]
@@ -518,6 +526,57 @@ class SideEffectEvent(BaseEvent):
 
 
 @dataclass(frozen=True, kw_only=True)
+class ContextMarkedEvent(BaseEvent):
+    """一条"这段历史已经没用了"的标记（M4-1 / ADR-0014 决定 1）。
+
+    **标记廉价**：只追加这一条事件，**不改写历史、不破坏前缀缓存**。
+    真正跳过内容的是"清扫"（投影时跳过），那是昂贵的动作——
+    两者必须分开，否则无法回答"为什么这条没进请求"。
+
+    三个容易踩的点：
+
+    * ``target_seq`` 指向**已存在的**某条事件；标记不能凭空创造内容；
+    * ``paths`` 是 ``tuple[Path, ...]`` 而非 ``str``——活锁检测要跨平台比较路径
+      （Windows 大小写不敏感、POSIX 敏感），字符串比较会出错；
+    * ``source`` 区分"确定性规则标记"与"模型显式标记"——ADR-0014 的 2×2 实验
+      靠它区分第二个变量。
+
+    本事件**不投影进模型上下文**——标记是给清扫用的，不是给模型看的。
+    """
+
+    event_type: ClassVar[str] = "context_marked"
+
+    target_seq: int
+    kind: MarkKind
+    reason: str
+    paths: tuple[Path, ...] = ()
+    source: MarkSource = "rule"
+
+
+@dataclass(frozen=True, kw_only=True)
+class CompactionSummaryEvent(BaseEvent):
+    """一次清扫的摘要（M4-1 / ADR-0014 的共同原则）。
+
+    ADR-0014 要求清理"必须有记录、可逆到日志、让模型知道"——本事件就是那份记录：
+    清掉了哪些序号、保留了哪些、涉及哪些路径、为什么现在扫。
+
+    **原始事件一条都没丢**：清扫只是"投影时跳过"，日志里它们永远还在。
+    所以压缩是可逆到日志的。
+
+    ``saved_tokens_estimate`` 是**估算**（按 4 字符 1 token 粗算），
+    不是真实 token 数——真实值由厂商的分词器决定，读文档时不要当成实测。
+    """
+
+    event_type: ClassVar[str] = "compaction_summary"
+
+    swept_seqs: tuple[int, ...]
+    kept_seqs: tuple[int, ...] = ()
+    paths: tuple[Path, ...] = ()
+    reason: str = ""
+    saved_tokens_estimate: int = 0
+
+
+@dataclass(frozen=True, kw_only=True)
 class TextDeltaEvent(BaseEvent):
     """前端实时渲染用的文本增量事件（不落持久化日志）。"""
 
@@ -546,6 +605,8 @@ LogEvent = (
     | ErrorEvent
     | PermissionDecisionEvent
     | SideEffectEvent
+    | ContextMarkedEvent
+    | CompactionSummaryEvent
 )
 
 #: 核心发往前端的全部事件联合类型（持久化事件 + 流式增量事件）。
@@ -712,6 +773,8 @@ EVENT_REGISTRY: dict[str, type[LogEvent]] = {
         ErrorEvent,
         PermissionDecisionEvent,
         SideEffectEvent,
+        ContextMarkedEvent,
+        CompactionSummaryEvent,
     )
 }
 
@@ -806,6 +869,27 @@ def event_from_dict(row: Any) -> LogEvent:
                 f"事件 {raw_type!r} 的字段 'reversible' 必须是布尔值，实际为 {type(reversible).__name__}"
             )
         kwargs["reversible"] = reversible
+    elif cls is ContextMarkedEvent:
+        kwargs["target_seq"] = _require_int(row, "target_seq", raw_type)
+        kwargs["kind"] = _require_choice(
+            row, "kind", raw_type, ("superseded", "stale", "duplicate", "similar")
+        )
+        kwargs["reason"] = _require_str(row, "reason", raw_type)
+        kwargs["paths"] = _require_path_tuple(row, "paths", raw_type)
+        kwargs["source"] = _require_choice(row, "source", raw_type, ("rule", "model"))
+    elif cls is CompactionSummaryEvent:
+        kwargs["swept_seqs"] = _require_int_tuple(row, "swept_seqs", raw_type)
+        kwargs["kept_seqs"] = _require_int_tuple(row, "kept_seqs", raw_type, allow_missing=True)
+        kwargs["paths"] = _require_path_tuple(row, "paths", raw_type, allow_missing=True)
+        kwargs["reason"] = row.get("reason", "")
+        reason = kwargs["reason"]
+        if not isinstance(reason, str):
+            raise ValueError(
+                f"事件 {raw_type!r} 的字段 'reason' 必须是字符串，实际为 {type(reason).__name__}"
+            )
+        kwargs["saved_tokens_estimate"] = _optional_int(
+            row, "saved_tokens_estimate", raw_type, 0
+        )
 
     # 未知的多余字段直接报错：日志格式是严格契约，悄悄丢弃等于伪造历史。
     known_fields = {item.name for item in fields(cls)}
@@ -889,6 +973,69 @@ def _require_str_tuple(row: dict[str, Any], name: str, raw_type: str) -> tuple[s
         if not isinstance(item, str):
             raise ValueError(
                 f"事件 {raw_type!r} 的字段 {name}[{index}] 必须是字符串，实际为 {type(item).__name__}"
+            )
+        items.append(item)
+    return tuple(items)
+
+
+def _require_path_tuple(
+    row: dict[str, Any], name: str, raw_type: str, *, allow_missing: bool = False
+) -> tuple[Path, ...]:
+    """取出路径元组字段，**还原成 ``tuple[Path, ...]``**。
+
+    顶层字段没有 ``metadata`` 那样的 ``__type__`` 标签：``to_dict()`` 会把 ``Path``
+    序列化成字符串、把 ``tuple`` 序列化成数组，读回必须在这里显式还原——
+    活锁检测要跨平台比较路径（Windows 大小写不敏感、POSIX 敏感），
+    字符串比较会出错。
+    """
+    if name not in row:
+        if allow_missing:
+            return ()
+        raise ValueError(f"事件 {raw_type!r} 缺少必填字段 {name!r}")
+    value = row[name]
+    if not isinstance(value, list):
+        raise ValueError(
+            f"事件 {raw_type!r} 的字段 {name!r} 必须是数组，实际为 {type(value).__name__}"
+        )
+    items: list[Path] = []
+    for index, item in enumerate(value):
+        if not isinstance(item, str):
+            raise ValueError(
+                f"事件 {raw_type!r} 的字段 {name}[{index}] 必须是字符串路径，"
+                + f"实际为 {type(item).__name__}"
+            )
+        items.append(Path(item))
+    return tuple(items)
+
+
+def _require_int(row: dict[str, Any], name: str, raw_type: str) -> int:
+    """取出必填整数字段。``bool`` 不算整数（``isinstance(True, int)`` 为真）。"""
+    value = _require(row, name, raw_type)
+    if not isinstance(value, int) or isinstance(value, bool):
+        raise ValueError(
+            f"事件 {raw_type!r} 的字段 {name!r} 必须是整数，实际为 {value!r}"
+        )
+    return value
+
+
+def _require_int_tuple(
+    row: dict[str, Any], name: str, raw_type: str, *, allow_missing: bool = False
+) -> tuple[int, ...]:
+    """取出整数元组字段（还原成 ``tuple``）。"""
+    if name not in row:
+        if allow_missing:
+            return ()
+        raise ValueError(f"事件 {raw_type!r} 缺少必填字段 {name!r}")
+    value = row[name]
+    if not isinstance(value, list):
+        raise ValueError(
+            f"事件 {raw_type!r} 的字段 {name!r} 必须是整数数组，实际为 {type(value).__name__}"
+        )
+    items: list[int] = []
+    for index, item in enumerate(value):
+        if not isinstance(item, int) or isinstance(item, bool):
+            raise ValueError(
+                f"事件 {raw_type!r} 的字段 {name}[{index}] 必须是整数，实际为 {item!r}"
             )
         items.append(item)
     return tuple(items)

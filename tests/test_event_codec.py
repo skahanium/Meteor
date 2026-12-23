@@ -29,6 +29,8 @@ from meteor.types import (
     Message,
     PermissionDecisionEvent,
     SideEffectEvent,
+    CompactionSummaryEvent,
+    ContextMarkedEvent,
     ReasoningBlock,
     ReasoningDeltaEvent,
     TextDeltaEvent,
@@ -140,6 +142,20 @@ def sample_events() -> list[BaseEvent]:
             agent_id="child-1", parent_id="root", seq=11, ts="2026-12-21T10:00:10+00:00",
             tool_call_id="c3", tool_name="write_file", kind="file_write",
             target="/tmp/workspace/a.py", reversible=False,
+        ),
+        ContextMarkedEvent(
+            agent_id="root", parent_id=None, seq=12, ts="2026-12-21T10:00:11+00:00",
+            target_seq=5, kind="superseded",
+            reason="路径 /tmp/workspace/a.py 被 read_file 重新读取，旧读已无价值",
+            paths=(Path("/tmp/workspace/a.py"),),
+            source="rule",
+        ),
+        CompactionSummaryEvent(
+            agent_id="root", parent_id=None, seq=13, ts="2026-12-21T10:00:12+00:00",
+            swept_seqs=(3, 4, 5), kept_seqs=(1, 2, 6),
+            paths=(Path("/tmp/workspace/a.py"), Path("/tmp/workspace/b.py")),
+            reason="累计租金达到买断价",
+            saved_tokens_estimate=1200,
         ),
     ]
 

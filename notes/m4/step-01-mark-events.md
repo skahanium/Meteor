@@ -3,6 +3,11 @@
 > 生命周期：M4 阶段结束时删除。结论回写 `docs/40-reference/events.md`
 > 与 `docs/20-design/decisions/0008-log-is-source-of-truth.md`。
 
+> **状态：已完成**（2026-12-22）。落地：`types.py` 两个事件 + 3 个解码辅助
+> （`_require_path_tuple` / `_require_int` / `_require_int_tuple`）。
+> 新增 25 个测试（专项 23 + 样例 2），共 867 passed。
+> **反向验证**：注入"标记泄漏进上下文"后测试立刻变红。
+
 ## 一、目标
 
 给"标记"和"清扫"各一个可落盘的事件位置。**先有记账，再有机制**——

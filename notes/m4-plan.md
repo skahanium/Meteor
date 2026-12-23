@@ -34,7 +34,7 @@ M4 有两条并行的主线，它们**不是先后关系**：
 | `testing/fake_model.py` | 已具备**前缀缓存模拟**（`compute_prefix_match` → `cached_tokens` / `cache_creation_tokens`） | 实验的现成基础设施，无需新造 |
 | `testing/capture.py` | X 光片能标 `旧（前缀）` / `变更（前缀缓存失效）` | 实验的观测手段已就位 |
 | 架构守卫 | 12 条；`context/` 不得导入 `permission/` | 新增：`context/` 不得导入 `tools/`（标记要靠结构化原语，但通过事件而非直接依赖） |
-| 测试基线 | 842 passed / 2 skipped（已跑通） | 每步零回归 |
+| 测试基线 | 842 passed / 2 skipped（已跑通） | 每步零回归；M4-1 后为 **867 passed / 2 skipped** |
 
 **M3 的教训（必须遵守）**：实现前把对应 ADR 的约束条件列成检查项——
 M3 审查发现的"边界内 bash 也被强制审批"，就是实现超出了 ADR-0018 决定一的范围。
@@ -67,7 +67,7 @@ M3 审查发现的"边界内 bash 也被强制审批"，就是实现超出了 AD
 | 步骤 | 内容 | 施工单 | 依赖 | 预估规模 |
 |---|---|---|---|---|
 | M4-0 | 开工准备：本计划 + 8 份施工单 + 实验设计文档 | 本文件 | — | 文档 |
-| M4-1 | 记账事件：`ContextMarkedEvent` / `CompactionSummaryEvent` + 编解码 + 投影隔离 | [step-01-mark-events.md](m4/step-01-mark-events.md) | M3 | 300–450 行 |
+| M4-1 | 记账事件：`ContextMarkedEvent` / `CompactionSummaryEvent` + 编解码 + 投影隔离 | [step-01-mark-events.md](m4/step-01-mark-events.md) | M3 | 300–450 行（**已完成**） |
 | M4-2 | 确定性标记器：四类死内容识别（superseded / stale / duplicate / 相似） | [step-02-deterministic-marks.md](m4/step-02-deterministic-marks.md) | M4-1 | 600–800 行 |
 | M4-3 | 2×2 实验：LazySweep vs 模型自管 × 规则标记 vs 模型显式标记 | [step-03-experiment.md](m4/step-03-experiment.md) | M4-2 | 400–600 行 + 跑实验 |
 | M4-4 | 清扫：租金累积、买断判定、投影时跳过 + 压缩摘要事件 | [step-04-sweep.md](m4/step-04-sweep.md) | M4-2、M4-3 结论 | 700–900 行 |
