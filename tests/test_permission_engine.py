@@ -362,14 +362,19 @@ class TestEngineConstitutional:
 
 
 class TestEngineModes:
-    def test_read_only_denies_write_and_exec(self, tmp_path: Path) -> None:
+    def test_read_only_denies_write_and_asks_exec(self, tmp_path: Path) -> None:
+        """ADR-0018 决定一：read-only 下写原语 deny、exec 每条命令 ask。
+
+        第 1 级保证不了"只读"（``rm`` 拦不住），所以 deny 不是更安全而是更没用——
+        只读档位连 ``ls`` / ``git status`` / 跑测试都做不了。
+        """
         engine = make_engine(tmp_path, mode="read-only")
         assert engine.decide(
             AccessRequest("write_file", "write", paths=(str(tmp_path / "a.py"),))
         ).verdict == "deny"
         assert engine.decide(
             AccessRequest("bash", "exec", paths=(str(tmp_path / "a.py"),))
-        ).verdict == "deny"
+        ).verdict == "ask"
         # 读仍然允许
         assert engine.decide(
             AccessRequest("read_file", "read", paths=(str(tmp_path / "a.py"),))
@@ -387,13 +392,40 @@ class TestEngineModes:
 
 
 class TestEngineOpaque:
-    def test_opaque_request_asks_without_guessing(self, tmp_path: Path) -> None:
-        """``bash`` 的自由文本命令无法静态解析：不做路径判定，也不默认放行。"""
+    def test_opaque_inside_boundary_allows_with_zero_ask(self, tmp_path: Path) -> None:
+        """**边界内零打扰**：不申请越界资源的命令直接放行，不问人。
+
+        曾经的实现对所有档位的 bash 一律 ask——每跑一次 ``ls``、跑一次测试
+        都要人点头，边界内零打扰就破了，人也会形成"闭眼点允许"的习惯。
+        """
+        decision = make_engine(tmp_path).decide(AccessRequest("bash", "exec", opaque=True))
+        assert decision.verdict == "allow"
+        assert decision.targets == ()
+
+    def test_opaque_with_outside_grant_asks(self, tmp_path: Path) -> None:
+        """申请了越界的具体值才问人——批准的是那些值，不是命令本身。"""
         decision = make_engine(tmp_path).decide(
-            AccessRequest("bash", "exec", opaque=True)
+            AccessRequest("bash", "exec", paths=("/etc/hosts",), opaque=True)
         )
         assert decision.verdict == "ask"
-        assert "无法静态解析" in decision.reason
+        assert decision.targets == (str(normalize("/etc/hosts")),)
+
+    def test_opaque_with_unlisted_host_asks(self, tmp_path: Path) -> None:
+        decision = make_engine(tmp_path, allowed_hosts=("pypi.org",)).decide(
+            AccessRequest("bash", "exec", hosts=("evil.example",), opaque=True)
+        )
+        assert decision.verdict == "ask"
+        assert "evil.example" in decision.targets
+
+    def test_opaque_outside_path_is_denied_by_rule(self, tmp_path: Path) -> None:
+        """规则 deny 对 opaque 工具同样生效——不能靠"无法解析"绕过。"""
+        rules = load_rules(
+            rules=[{"tool": "bash", "action": "exec", "prefix": "/etc", "verdict": "deny"}]
+        )
+        decision = make_engine(tmp_path, rules=rules).decide(
+            AccessRequest("bash", "exec", paths=("/etc/hosts",), opaque=True)
+        )
+        assert decision.verdict == "deny"
 
     def test_opaque_still_hits_constitutional(self, tmp_path: Path) -> None:
         """opaque 不等于免检：显式声明的宪法层路径照样 deny。"""

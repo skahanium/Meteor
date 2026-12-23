@@ -137,28 +137,66 @@ class PermissionEngine:
         if constitutional is not None:
             return constitutional
 
-        # 2. 无法静态解析的操作（bash 的自由文本命令等）：不做路径判定，
-        #    交由二段式显式授权处理（M3-7）。这里不默认放行，也不默认拒绝——
-        #    返回 ask，由管道按"申请的具体值"走审批。
-        if resolved.opaque:
+        # 2. read-only 档位（ADR-0018 决定一）：
+        #    - 写原语（write）一律 deny，不开放申请通道——"只读"是这一档的人设；
+        #    - exec（含 bash）每条命令 ask，提示展示完整命令，由人判断它是否只读。
+        #      第 1 级保证不了"只读"（rm 拦不住），deny 只是"更没用"不是"更安全"。
+        if self.mode == "read-only" and resolved.action in ("write", "exec"):
+            if resolved.action == "write":
+                return Decision(
+                    verdict="deny",
+                    reason=(
+                        "当前档位为 read-only，写操作被拒绝"
+                        "（写原语在只读档位下不开放申请通道）。"
+                    ),
+                    targets=self._targets(resolved),
+                )
+            # exec：read-only 下每条命令都要人点头。
             return Decision(
                 verdict="ask",
                 reason=(
-                    f"工具 {resolved.tool_name!r} 的操作无法静态解析"
-                    "（自由文本命令），需要按申请的具体值单独授权。"
+                    "当前档位为 read-only，每条命令都需要你确认它确实只读"
+                    "（第 1 级拦不住 rm 这类命令，所以不假装能自动判定）。"
                 ),
                 targets=self._targets(resolved),
             )
 
-        # 3. read-only 档位：写操作一律拒绝。
-        if self.mode == "read-only" and resolved.action in ("write", "exec"):
+        # 3. 无法静态解析的操作（bash 的自由文本命令等）：
+        #    **边界内零打扰**——工作区内的命令直接放行，不问人。
+        #    只有两种情况才需要人点头：
+        #    a) 申请了越界的具体值（grant_paths / grant_hosts）——二段式显式授权；
+        #    b) 目标路径不在边界内。
+        #    （曾经的实现对所有档位的 bash 一律 ask——每跑一次 ls、跑一次测试都要
+        #      人点头，边界内零打扰就破了，人也会形成"闭眼点允许"的习惯。）
+        if resolved.opaque:
+            outside = tuple(
+                path for path in resolved.paths if not self._is_inside_boundary(path)
+            )
+            if not outside and not self._unlisted_hosts(resolved.hosts):
+                return Decision(
+                    verdict="allow",
+                    reason="命令在边界内执行，不申请任何越界资源。",
+                    targets=self._targets(resolved),
+                )
+            denied = self._first_rule_verdict(resolved, outside, "deny")
+            if denied is not None:
+                return denied
+            remaining = tuple(
+                path for path in outside if not self._rule_allows(resolved, path)
+            )
+            if not remaining and not self._unlisted_hosts(resolved.hosts):
+                return Decision(
+                    verdict="allow",
+                    reason="申请的越界值已由权限规则显式允许。",
+                    targets=self._targets(resolved),
+                )
             return Decision(
-                verdict="deny",
+                verdict="ask",
                 reason=(
-                    f"当前档位为 read-only，{resolved.action} 操作被拒绝"
-                    "（写原语在只读档位下不开放申请通道）。"
+                    f"工具 {resolved.tool_name!r} 的命令申请了边界外的具体值，"
+                    "需要一次性批准（批准的是这些值，不是这条命令本身）。"
                 ),
-                targets=self._targets(resolved),
+                targets=tuple(str(p) for p in remaining) + self._unlisted_hosts(resolved.hosts),
             )
 
         # 4. 逐个路径判定；任何一个越界都让整次操作需要批准。
@@ -277,6 +315,15 @@ class PermissionEngine:
         """是否有规则显式允许这条路径。"""
         rule = self.rules.first_match(resolved.tool_name, resolved.action, path)
         return rule is not None and rule.verdict == "allow"
+
+    def _unlisted_hosts(self, hosts: tuple[str, ...]) -> tuple[str, ...]:
+        """不在 ``allowed_hosts`` 白名单里的主机。
+
+        **诚实说明**：这只约束"模型申请了什么"，不阻止子进程实际连出去——
+        真正拦住连接要等 M6 的操作系统沙箱。
+        """
+        allowed = tuple(self.boundary.allowed_hosts)
+        return tuple(host for host in hosts if host not in allowed)
 
     def _hosts_allowed(self, hosts: tuple[str, ...]) -> bool:
         """主机是否在边界声明的白名单内。

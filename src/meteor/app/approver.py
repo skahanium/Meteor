@@ -29,6 +29,8 @@ __all__ = ["TerminalApprover"]
 
 #: 只读档位下必须写明的提醒（D1）：批准一个值不等于批准写。
 _READ_ONLY_NOTE = "只读模式下批准这个值不等于批准写——写原语仍会被拒绝。"
+#: 没有具体值、但有完整命令时（read-only 下的 bash）：批准的是**这条命令**。
+_COMMAND_NOTE = "批准的是上面这条命令本身——请确认它确实只读。"
 
 
 class TerminalApprover:
@@ -73,8 +75,13 @@ class TerminalApprover:
         for target in request.targets:
             c.print(f"  具体值：[bold]{escape_markup(target)}[/bold]")
         if not request.targets:
-            c.print("  具体值：[dim]（无——这次操作不碰具体路径或主机）[/dim]")
-        if request.mode == "read-only":
+            if request.command:
+                # 有命令但没有具体值：批准的是这条命令，不是某个路径。
+                c.print("  具体值：[dim]（未申请任何越界路径或主机）[/dim]")
+                c.print(f"  [bold yellow]{_COMMAND_NOTE}[/bold yellow]")
+            else:
+                c.print("  具体值：[dim]（无——这次操作不碰具体路径或主机）[/dim]")
+        if request.mode == "read-only" and request.targets:
             c.print(f"  [dim]{_READ_ONLY_NOTE}[/dim]")
         c.print("[dim]  输入 y 批准这一次，其它任何输入都是拒绝。[/dim]")
 

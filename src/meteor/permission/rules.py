@@ -131,7 +131,17 @@ def _rule_from_table(table: Mapping[str, Any], index: int) -> Rule:
             f"{where} 的 verdict 取值 {verdict!r} 不在允许列表中：{'、'.join(_VERDICTS)}"
         )
 
-    prefix = normalize(str(table["prefix"]))
+    raw_prefix = str(table["prefix"])
+    # prefix 必须是绝对路径：相对路径会按**进程 cwd** 解析，
+    # 而 cwd 与工作区未必相同——规则就会在不知情的情况下指向别处。
+    # （与"相对路径按 cwd 解析"是同一类缺陷，这里在规则加载处直接拒绝。）
+    if not Path(raw_prefix).expanduser().is_absolute():
+        raise RuleError(
+            f"{where} 的 prefix 必须是绝对路径，实际为 {raw_prefix!r}。"
+            + "相对路径会按进程当前目录解析，可能指向你没打算保护/放行的地方。"
+        )
+
+    prefix = normalize(raw_prefix)
     return Rule(tool=str(table["tool"]), action=action, prefix=prefix, verdict=verdict)
 
 

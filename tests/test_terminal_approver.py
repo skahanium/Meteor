@@ -115,8 +115,12 @@ class TestRendering:
         assert "[red]evil[/red]" in text
         assert "probe[/bold]" in text
 
-    async def test_read_only_shows_full_command_and_warning(self) -> None:
-        """D1：只读档位下必须展示完整命令，并写明批准不等于批准写。"""
+    async def test_read_only_shows_full_command_and_what_is_approved(self) -> None:
+        """D1：只读档位下必须展示完整命令，并说清"批准的是什么"。
+
+        没有具体值时批准的是**这条命令本身**——提示不能写"批准这个值不等于批准写"
+        （根本没有值可批），也不能说"不碰具体路径"（命令明明可能碰）。
+        """
         console = CollectingConsole()
         session = FakeSession(["n"])
         await TerminalApprover(console=console, session=session).ask(
@@ -125,6 +129,19 @@ class TestRendering:
         )
         text = console.text()
         assert "rm -rf /tmp/x && cat ~/.ssh/id_rsa" in text
+        assert "批准的是上面这条命令本身" in text
+        assert "确认它确实只读" in text
+        assert "不碰具体路径或主机" not in text, "有命令时不能说'不碰具体路径'"
+
+    async def test_read_only_with_targets_keeps_value_warning(self) -> None:
+        """有具体值时（申请越界路径），才写"批准这个值不等于批准写"。"""
+        console = CollectingConsole()
+        session = FakeSession(["n"])
+        await TerminalApprover(console=console, session=session).ask(
+            request(action="exec", command="cat /etc/hosts",
+                    targets=("/etc/hosts",), mode="read-only")
+        )
+        text = console.text()
         assert "不等于批准写" in text
 
     async def test_no_targets_says_so(self) -> None:
