@@ -59,9 +59,12 @@ ToolCallBlock（模型提议）
 ## Meteor 怎么做
 
 1. **最小结构化原语 + Shell 逃生舱**（[ADR-0016](../20-design/decisions/0016-core-tool-surface.md)）：
-   M1 只内置两个原语——`read_file`（分页只读、拒绝二进制、在 metadata 记规范路径供 M4 活锁追踪）
+   **M1 起内置两个原语**——`read_file`（分页只读、拒绝二进制、在 metadata 记规范路径供 M4 活锁追踪）
    与 `bash`（通用逃生舱与 L1/L2 自造工具底座，独立进程组 + `stdin=DEVNULL` + 超时/取消杀整棵进程树）；
-   M3 补齐结构化写原语，M7 加入 `delegate`。
+   **M3 补齐了 `write_file` / `edit_file`**（原子替换、唯一精确匹配、多处匹配报行号），
+   核心原语收敛为四个；M7 加入 `delegate`。
+   四个原语的说明书让首轮输入 token 翻了一倍多——实测数据见
+   [原理 02 · 规律 3](02-context-assembly.md)。
 2. **安全与规范在管道里，不在工具里**（[解耦地图](../20-design/decoupling.md)）：
    工具本身不做参数校验、权限判断或输出截断，全部收口在 `meteor/tools/pipeline.py`；
    内置原语、自造工具（L2）和将来的 MCP 工具走完全同一条路。
@@ -75,7 +78,8 @@ ToolCallBlock（模型提议）
 ## 动手验证
 
 ```bash
-pdm run pytest -v tests/test_tool_validate.py tests/test_tool_pipeline.py tests/test_tool_read_file.py tests/test_tool_bash.py
+pdm run pytest -v tests/test_tool_validate.py tests/test_tool_pipeline.py \
+  tests/test_tool_read_file.py tests/test_tool_write.py tests/test_tool_bash.py
 ```
 
 下一步可以读 [调试指南](../30-guide/debugging.md)，看怎么用 `--json` 事件流和 X 光片排查真实运行中的工具与上下文问题。

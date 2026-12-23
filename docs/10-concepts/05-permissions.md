@@ -156,11 +156,21 @@
 ## 动手验证
 
 ```bash
-pdm run pytest -v tests/test_permission_*.py tests/test_tool_pipeline.py
+pdm run pytest -v tests/test_permission_engine.py tests/test_pipeline_fail_closed.py \
+  tests/test_approval.py tests/test_terminal_approver.py tests/test_bash_grants.py \
+  tests/test_bash_narrowing.py tests/test_audit_projection.py \
+  tests/test_fault_injection_matrix.py tests/test_m3_review_fixes.py
 ```
 
-最值得看的是**故障注入**那几条：判定器抛异常、返回垃圾、挂起超时——
-断言工具一次都没被调用、会话照常收尾、日志里有 `verdict="error"`。
+最值得看的是三处：
+
+1. **故障注入矩阵**（`test_fault_injection_matrix.py`）：每格一个独立用例——
+   判定器抛异常 / 返回垃圾 / 挂起、规则文件损坏、审批器失效、审批等待中取消、
+   混合批里一个失效不打断兄弟工具；
+2. **审计投影**（`test_audit_projection.py`）：为什么必须四项一起报——
+   "拦了很多但会话没完成"不是安全，是坏了；
+3. **M3 审查修复**（`test_m3_review_fixes.py`）：四个曾经真实存在的漏洞的回归测试，
+   最严重的一条是"边界内的 `bash` 也被强制审批"——它违反了边界内零打扰。
 
 ## 相关
 
