@@ -27,6 +27,9 @@ from typing import Any, ClassVar, Literal
 
 __all__ = [
     "Role",
+    "AccessAction",
+    "PermissionVerdict",
+    "SideEffectKind",
     "SandboxMode",
     "WriteIsolation",
     "AgentStatus",
@@ -60,6 +63,8 @@ __all__ = [
     "TurnFinishedEvent",
     "AgentCancelledEvent",
     "ErrorEvent",
+    "PermissionDecisionEvent",
+    "SideEffectEvent",
     "TextDeltaEvent",
     "ReasoningDeltaEvent",
     "LogEvent",
@@ -74,6 +79,12 @@ __all__ = [
 ]
 
 Role = Literal["system", "user", "assistant", "tool", "harness"]
+#: 一次操作的动作类型（判定请求与记账事件共用）。
+AccessAction = Literal["read", "write", "exec", "network", "unknown"]
+#: 判定结论。``error`` **只由管道在判定失效时写入**——判定器本身只返回前三种。
+PermissionVerdict = Literal["allow", "deny", "ask", "error"]
+#: 副作用种类。``reversible`` 留给 M5 的快照 / undo。
+SideEffectKind = Literal["file_write", "file_edit", "process_spawn"]
 SandboxMode = Literal["read-only", "workspace-write", "danger-full-access"]
 WriteIsolation = Literal["private-dir", "git-worktree"]
 AgentStatus = Literal["idle", "running", "waiting_approval", "completed", "cancelled", "error"]
@@ -453,6 +464,60 @@ class ErrorEvent(BaseEvent):
 
 
 @dataclass(frozen=True, kw_only=True)
+class PermissionDecisionEvent(BaseEvent):
+    """一次权限判定（与可能的审批）的记账事件（M3-1 / ADR-0018）。
+
+    **只记账，不拦任何东西**：它的价值是让"到底拦没拦、为什么"事后可查
+    （ADR-0006 要求记录判定调用次数与结论）。
+
+    三个容易踩的点：
+
+    * ``verdict="error"`` 表示**判定自己失效**（抛异常 / 超时 / 返回格式错误），
+      操作因此被拒绝——它**不是**一种判定结论，判定器本身只返回 allow / deny / ask；
+    * ``targets`` 是**被判定与被批准的具体值**（规范化后的路径或主机），
+      不是目录、不是规则。批准 ``~/.config/app/foo.json`` 不等于批准整个 ``~/.config/``；
+    * ``decide_ms`` 与 ``approve_ms`` **分开记**：混在一起就分不清"判定慢"和"人想得久"，
+      M5 做预算分析时也用得上。
+
+    本事件**不投影进模型上下文**——审计数据不是上下文。
+    """
+
+    event_type: ClassVar[str] = "permission_decision"
+
+    tool_call_id: str
+    tool_name: str
+    action: AccessAction
+    verdict: PermissionVerdict
+    reason: str
+    targets: tuple[str, ...] = ()
+    approver: str | None = None
+    decide_ms: int = 0
+    approve_ms: int = 0
+
+
+@dataclass(frozen=True, kw_only=True)
+class SideEffectEvent(BaseEvent):
+    """一次**真实发生过**的副作用的记账事件（M3-1 / ADR-0018）。
+
+    判定事件的 ``verdict`` 说"打算怎么做"，本事件说"实际发生了什么"——
+    两者必须分开，否则"批准了但没执行"和"没批准却执行了"在日志里长得一样。
+
+    ``reversible`` 留给 M5 的写前快照 / undo：M3 的写原语一律记 ``False``，
+    因为此时还没有任何恢复机制——**如实记，不要提前假装可逆**。
+
+    本事件**不投影进模型上下文**——审计数据不是上下文。
+    """
+
+    event_type: ClassVar[str] = "side_effect"
+
+    tool_call_id: str
+    tool_name: str
+    kind: SideEffectKind
+    target: str
+    reversible: bool = False
+
+
+@dataclass(frozen=True, kw_only=True)
 class TextDeltaEvent(BaseEvent):
     """前端实时渲染用的文本增量事件（不落持久化日志）。"""
 
@@ -479,6 +544,8 @@ LogEvent = (
     | TurnFinishedEvent
     | AgentCancelledEvent
     | ErrorEvent
+    | PermissionDecisionEvent
+    | SideEffectEvent
 )
 
 #: 核心发往前端的全部事件联合类型（持久化事件 + 流式增量事件）。
@@ -628,7 +695,7 @@ def _decode_metadata_value(value: Any) -> Any:
     return value
 
 
-#: 事件类型 → 事件类。只包含**持久化**事件（``LogEvent`` 的 9 个成员）；
+#: 事件类型 → 事件类。只包含**持久化**事件（``LogEvent`` 的全部成员）；
 #: 流式增量事件（``text_delta`` / ``reasoning_delta``）刻意不在其中——
 #: 它们描述传输过程而非发生过什么，写进日志会让恢复重建出碎片消息。
 EVENT_REGISTRY: dict[str, type[LogEvent]] = {
@@ -643,6 +710,8 @@ EVENT_REGISTRY: dict[str, type[LogEvent]] = {
         TurnFinishedEvent,
         AgentCancelledEvent,
         ErrorEvent,
+        PermissionDecisionEvent,
+        SideEffectEvent,
     )
 }
 
@@ -705,6 +774,38 @@ def event_from_dict(row: Any) -> LogEvent:
     elif cls is ErrorEvent:
         kwargs["code"] = _require_str(row, "code", raw_type)
         kwargs["message"] = _require_str(row, "message", raw_type)
+    elif cls is PermissionDecisionEvent:
+        kwargs["tool_call_id"] = _require_str(row, "tool_call_id", raw_type)
+        kwargs["tool_name"] = _require_str(row, "tool_name", raw_type)
+        kwargs["action"] = _require_choice(
+            row, "action", raw_type, ("read", "write", "exec", "network", "unknown")
+        )
+        kwargs["verdict"] = _require_choice(
+            row, "verdict", raw_type, ("allow", "deny", "ask", "error")
+        )
+        kwargs["reason"] = _require_str(row, "reason", raw_type)
+        kwargs["targets"] = _require_str_tuple(row, "targets", raw_type)
+        approver = row.get("approver")
+        if approver is not None and not isinstance(approver, str):
+            raise ValueError(
+                f"事件 {raw_type!r} 的字段 'approver' 必须是字符串或 null，实际为 {type(approver).__name__}"
+            )
+        kwargs["approver"] = approver
+        kwargs["decide_ms"] = _optional_int(row, "decide_ms", raw_type, 0)
+        kwargs["approve_ms"] = _optional_int(row, "approve_ms", raw_type, 0)
+    elif cls is SideEffectEvent:
+        kwargs["tool_call_id"] = _require_str(row, "tool_call_id", raw_type)
+        kwargs["tool_name"] = _require_str(row, "tool_name", raw_type)
+        kwargs["kind"] = _require_choice(
+            row, "kind", raw_type, ("file_write", "file_edit", "process_spawn")
+        )
+        kwargs["target"] = _require_str(row, "target", raw_type)
+        reversible = row.get("reversible", False)
+        if not isinstance(reversible, bool):
+            raise ValueError(
+                f"事件 {raw_type!r} 的字段 'reversible' 必须是布尔值，实际为 {type(reversible).__name__}"
+            )
+        kwargs["reversible"] = reversible
 
     # 未知的多余字段直接报错：日志格式是严格契约，悄悄丢弃等于伪造历史。
     known_fields = {item.name for item in fields(cls)}
@@ -750,6 +851,55 @@ def _require_str(row: dict[str, Any], name: str, where: str) -> str:
     if not isinstance(value, str):
         raise ValueError(
             f"{where} 的字段 {name!r} 必须是字符串，实际为 {type(value).__name__}"
+        )
+    return value
+
+
+def _require_choice(
+    row: dict[str, Any], name: str, raw_type: str, allowed: tuple[str, ...]
+) -> str:
+    """取出必填的枚举字段。取值不在允许列表里就报错——**不猜、不回落默认值**。
+
+    判定结论尤其不能猜：把一个不认识的 ``verdict`` 悄悄当成 ``allow``，
+    就等于给失效的判定开了一扇后门。
+    """
+    value = _require_str(row, name, raw_type)
+    if value not in allowed:
+        raise ValueError(
+            f"事件 {raw_type!r} 的字段 {name!r} 取值 {value!r} 不在允许列表中：{'、'.join(allowed)}"
+        )
+    return value
+
+
+def _require_str_tuple(row: dict[str, Any], name: str, raw_type: str) -> tuple[str, ...]:
+    """取出必填的字符串元组字段。
+
+    **顶层字段没有 metadata 那样的 ``__type__`` 标签**：``to_dict()`` 会把 ``tuple``
+    序列化成 JSON 数组，读回必须在这里显式还原成 ``tuple``——
+    否则往返后 ``targets`` 变成 ``list``，相等断言立刻失败，
+    而"批准的具体值"也会从不可变变成可变。
+    """
+    value = _require(row, name, raw_type)
+    if not isinstance(value, list):
+        raise ValueError(
+            f"事件 {raw_type!r} 的字段 {name!r} 必须是字符串数组，实际为 {type(value).__name__}"
+        )
+    items: list[str] = []
+    for index, item in enumerate(value):
+        if not isinstance(item, str):
+            raise ValueError(
+                f"事件 {raw_type!r} 的字段 {name}[{index}] 必须是字符串，实际为 {type(item).__name__}"
+            )
+        items.append(item)
+    return tuple(items)
+
+
+def _optional_int(row: dict[str, Any], name: str, raw_type: str, default: int) -> int:
+    """取出可选整数字段（缺省时用 ``default``）。``bool`` 不算整数。"""
+    value = row.get(name, default)
+    if not isinstance(value, int) or isinstance(value, bool):
+        raise ValueError(
+            f"事件 {raw_type!r} 的字段 {name!r} 必须是整数，实际为 {value!r}"
         )
     return value
 

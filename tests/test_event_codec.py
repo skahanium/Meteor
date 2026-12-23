@@ -2,7 +2,7 @@
 
 M2-1 的地基：只有 ``to_dict()`` 的系统等于只能写不能读，落盘只是单向倾倒。
 这里守三条：
-1. **往返无损**：9 种持久化事件写出去再读回来，逐字段相等；
+1. **往返无损**：每种持久化事件写出去再读回来，逐字段相等；
 2. **类型保真**：metadata 里的 ``Path`` / ``tuple`` 读回仍是原类型；
 3. **严格拒绝**：未知类型、流式增量事件、缺字段、多余字段一律报可读错误。
 """
@@ -27,6 +27,8 @@ from meteor.types import (
     HarnessMessageEvent,
     LogEvent,
     Message,
+    PermissionDecisionEvent,
+    SideEffectEvent,
     ReasoningBlock,
     ReasoningDeltaEvent,
     TextDeltaEvent,
@@ -42,6 +44,20 @@ from meteor.types import (
     encode_metadata,
     event_from_dict,
 )
+
+
+def _serialize_for_test(value: Any) -> Any:
+    """把内容块递归摊平成可 JSON 化的结构（测试专用，只为让断言不空转）。"""
+    from dataclasses import fields as _fields
+    from dataclasses import is_dataclass as _is_dataclass
+
+    if _is_dataclass(value) and not isinstance(value, type):
+        return {item.name: _serialize_for_test(getattr(value, item.name)) for item in _fields(value)}
+    if isinstance(value, (list, tuple)):
+        return [_serialize_for_test(item) for item in value]
+    if isinstance(value, dict):
+        return {str(k): _serialize_for_test(v) for k, v in value.items()}
+    return value
 
 
 def all_log_event_classes() -> list[type[BaseEvent]]:
@@ -112,6 +128,19 @@ def sample_events() -> list[BaseEvent]:
             agent_id="root", parent_id=None, seq=9, ts="2026-12-21T10:00:08+00:00",
             code="ModelHTTPError", message="模型请求失败（HTTP 429）：rate limited",
         ),
+        PermissionDecisionEvent(
+            agent_id="child-1", parent_id="root", seq=10, ts="2026-12-21T10:00:09+00:00",
+            tool_call_id="c2", tool_name="read_file", action="read", verdict="ask",
+            reason="路径 /etc/hosts 在工作区之外，需要一次性批准",
+            targets=("/etc/hosts", "/etc/hosts.bak"),
+            approver="terminal",
+            decide_ms=3, approve_ms=12_480,
+        ),
+        SideEffectEvent(
+            agent_id="child-1", parent_id="root", seq=11, ts="2026-12-21T10:00:10+00:00",
+            tool_call_id="c3", tool_name="write_file", kind="file_write",
+            target="/tmp/workspace/a.py", reversible=False,
+        ),
     ]
 
 
@@ -150,7 +179,7 @@ class TestRoundTripLossless:
             encoded = json.dumps(event.to_dict(), ensure_ascii=False)
             assert event_from_dict(json.loads(encoded)) == event
 
-    def test_all_nine_event_types_covered(self) -> None:
+    def test_all_registered_event_types_are_covered(self) -> None:
         covered = {type(e).event_type for e in sample_events()}
         assert covered == set(EVENT_REGISTRY)
 
@@ -374,6 +403,312 @@ class TestStrictRejection:
                     "usage": {"prompt_tokens": "很多"},
                 }
             )
+
+
+class TestAuditEventsM3:
+    """M3-1：判定与副作用的记账事件。
+
+    两条纪律最重要：
+    * **审计事件不进模型上下文**——它们是给人查的，不是给模型看的；
+    * **顶层字段没有 metadata 那样的类型标签**——``targets`` 读回必须仍是 ``tuple``。
+    """
+
+    def test_permission_decision_roundtrip_keeps_targets_as_tuple(self) -> None:
+        event = next(e for e in sample_events() if isinstance(e, PermissionDecisionEvent))
+        restored = event_from_dict(event.to_dict())
+        assert isinstance(restored, PermissionDecisionEvent)
+        assert restored == event
+        assert isinstance(restored.targets, tuple)
+        assert restored.targets == ("/etc/hosts", "/etc/hosts.bak")
+
+    def test_decide_and_approve_durations_stay_separate(self) -> None:
+        """判定快、等人久——两个耗时混在一起就分不清是谁慢（ADR-0018 决定四）。"""
+        event = next(e for e in sample_events() if isinstance(e, PermissionDecisionEvent))
+        restored = event_from_dict(event.to_dict())
+        assert isinstance(restored, PermissionDecisionEvent)
+        assert restored.decide_ms == 3
+        assert restored.approve_ms == 12_480
+
+    def test_audit_events_default_fields(self) -> None:
+        decision = event_from_dict(
+            {
+                "type": "permission_decision",
+                "agent_id": "root",
+                "seq": 1,
+                "tool_call_id": "c1",
+                "tool_name": "bash",
+                "action": "exec",
+                "verdict": "allow",
+                "reason": "工作区内",
+                "targets": [],
+            }
+        )
+        assert isinstance(decision, PermissionDecisionEvent)
+        assert decision.targets == ()
+        assert decision.approver is None
+        assert decision.decide_ms == 0
+        assert decision.approve_ms == 0
+
+        effect = event_from_dict(
+            {
+                "type": "side_effect",
+                "agent_id": "root",
+                "seq": 2,
+                "tool_call_id": "c1",
+                "tool_name": "bash",
+                "kind": "process_spawn",
+                "target": "pytest -q",
+            }
+        )
+        assert isinstance(effect, SideEffectEvent)
+        assert effect.reversible is False
+
+    def test_verdict_error_is_a_legal_verdict(self) -> None:
+        """``error`` 表示判定自己失效、操作被拒——它不是"放行"，必须能如实落盘。"""
+        event = PermissionDecisionEvent(
+            agent_id="root", seq=1, tool_call_id="c1", tool_name="bash",
+            action="exec", verdict="error", reason="判定模块抛异常（ValueError）",
+        )
+        restored = event_from_dict(event.to_dict())
+        assert isinstance(restored, PermissionDecisionEvent)
+        assert restored.verdict == "error"
+
+    @pytest.mark.parametrize(
+        ("field", "bad_value"),
+        [
+            ("verdict", "maybe"),
+            ("verdict", "ALLOW"),
+            ("action", "delete"),
+            ("kind", "file_delete"),
+        ],
+    )
+    def test_unknown_enum_value_is_rejected_not_guessed(
+        self, field: str, bad_value: str
+    ) -> None:
+        """把不认识的 verdict 悄悄当成 allow，等于给失效的判定开后门。"""
+        row: dict[str, Any] = {
+            "type": "permission_decision",
+            "agent_id": "root",
+            "seq": 1,
+            "tool_call_id": "c1",
+            "tool_name": "read_file",
+            "action": "read",
+            "verdict": "allow",
+            "reason": "x",
+            "targets": [],
+        }
+        if field == "kind":
+            row = {
+                "type": "side_effect",
+                "agent_id": "root",
+                "seq": 1,
+                "tool_call_id": "c1",
+                "tool_name": "write_file",
+                "kind": "file_write",
+                "target": "/tmp/a",
+            }
+        row[field] = bad_value
+        with pytest.raises(ValueError) as exc_info:
+            event_from_dict(row)
+        assert field in str(exc_info.value)
+        assert bad_value in str(exc_info.value)
+
+    def test_targets_must_be_a_string_array(self) -> None:
+        base = {
+            "type": "permission_decision",
+            "agent_id": "root",
+            "seq": 1,
+            "tool_call_id": "c1",
+            "tool_name": "read_file",
+            "action": "read",
+            "verdict": "ask",
+            "reason": "x",
+        }
+        with pytest.raises(ValueError, match="targets"):
+            event_from_dict({**base, "targets": "/etc/hosts"})
+        with pytest.raises(ValueError, match=r"targets\[0\]"):
+            event_from_dict({**base, "targets": [123]})
+
+    def test_missing_field_reports_missing_not_undefined(self) -> None:
+        """漏加解码分支时 M2 的严格契约会报"未定义字段"——那是 bug 的信号，不是缺字段。
+
+        这条用例锁死：缺字段必须报"缺少必填字段"。
+        """
+        with pytest.raises(ValueError) as exc_info:
+            event_from_dict(
+                {
+                    "type": "permission_decision",
+                    "agent_id": "root",
+                    "seq": 1,
+                    "tool_call_id": "c1",
+                    "tool_name": "read_file",
+                    "action": "read",
+                    "verdict": "allow",
+                    # 故意缺 reason 与 targets
+                }
+            )
+        message = str(exc_info.value)
+        assert "缺少必填字段" in message
+        assert "未定义的字段" not in message
+
+    def test_non_bool_reversible_is_rejected(self) -> None:
+        with pytest.raises(ValueError, match="reversible"):
+            event_from_dict(
+                {
+                    "type": "side_effect",
+                    "agent_id": "root",
+                    "seq": 1,
+                    "tool_call_id": "c1",
+                    "tool_name": "write_file",
+                    "kind": "file_write",
+                    "target": "/tmp/a",
+                    "reversible": "yes",
+                }
+            )
+
+    def test_duration_must_be_int_not_bool(self) -> None:
+        row = {
+            "type": "permission_decision",
+            "agent_id": "root",
+            "seq": 1,
+            "tool_call_id": "c1",
+            "tool_name": "read_file",
+            "action": "read",
+            "verdict": "allow",
+            "reason": "x",
+            "targets": [],
+            "decide_ms": True,
+        }
+        with pytest.raises(ValueError, match="decide_ms"):
+            event_from_dict(row)
+
+    def test_audit_events_never_enter_model_context(self) -> None:
+        """审计数据不是上下文：投影出的 ModelRequest 里不能出现它们。
+
+        这条用例曾经是空转的，两个原因叠加：
+        1. 样例里的判定事件属于 ``child-1``，而投影的是 ``root``——事件根本不在范围内；
+        2. 断言检查的关键词在样例文案里压根不存在。
+        所以这里**自己造一条属于 root 的审计事件**，并断言它独有的字段值都不出现。
+        """
+        from meteor.context.assembler import DefaultContextAssembler
+        from meteor.context.log import InMemoryLog
+        from meteor.types import AgentSpec, Boundary
+
+        decision = PermissionDecisionEvent(
+            agent_id="root", seq=1, tool_call_id="c-audit",
+            tool_name="read_file", action="read", verdict="ask",
+            reason="AUDIT_REASON_SENTINEL",
+            targets=("AUDIT_TARGET_SENTINEL",),
+            approver="AUDIT_APPROVER_SENTINEL",
+        )
+        effect = SideEffectEvent(
+            agent_id="root", seq=2, tool_call_id="c-audit",
+            tool_name="write_file", kind="file_write",
+            target="AUDIT_EFFECT_SENTINEL",
+        )
+        user = UserMessageEvent(agent_id="root", seq=3, message=Message.user("看看目录"))
+
+        log = InMemoryLog()
+        for event in (decision, effect, user):
+            log.append(event)
+
+        spec = AgentSpec(
+            name="root", model="deepseek-chat", boundary=Boundary(workspace=Path("/tmp"))
+        )
+        request = DefaultContextAssembler().assemble(log, "root", spec, ())
+
+        def _dump(message: Message) -> str:
+            parts: list[str] = [message.role]
+            for block in message.content:
+                parts.append(
+                    json.dumps(_serialize_for_test(block), ensure_ascii=False, default=str)
+                )
+            return " ".join(parts)
+
+        dumped = " ".join(_dump(message) for message in request.messages)
+
+        # 前置条件：审计事件确实在投影范围内，且投影器确实产出了内容（否则断言是空转）
+        assert {e.event_type for e in log.events_for("root")} >= {
+            "permission_decision", "side_effect", "user_message"
+        }
+        assert "看看目录" in dumped, "投影器没产出用户消息——这条断言是空转"
+
+        # 审计事件的独有字段值，一个都不许进上下文
+        for sentinel in (
+            "AUDIT_REASON_SENTINEL",
+            "AUDIT_TARGET_SENTINEL",
+            "AUDIT_APPROVER_SENTINEL",
+            "AUDIT_EFFECT_SENTINEL",
+            "permission_decision",
+            "side_effect",
+        ):
+            assert sentinel not in dumped, f"审计数据泄漏进模型上下文：{sentinel}"
+
+
+class TestAuditEventsDoNotBreakM2Invariants:
+    """M3-1：新事件是纯增量——不得破坏 M2 的四条不变量，也不得让旧日志读不出来。"""
+
+    def _audit_log(self) -> list[LogEvent]:
+        return [
+            UserMessageEvent(agent_id="root", seq=1, message=Message.user("读 a.py")),
+            AssistantMessageEvent(
+                agent_id="root", seq=2, finish_reason="tool_calls",
+                message=Message.assistant(
+                    "", tool_calls=(ToolCallBlock(id="c1", name="read_file", arguments_raw="{}"),)
+                ),
+            ),
+            ToolCallStartedEvent(
+                agent_id="root", seq=3, tool_call_id="c1", name="read_file", arguments_raw="{}"
+            ),
+            PermissionDecisionEvent(
+                agent_id="root", seq=4, tool_call_id="c1", tool_name="read_file",
+                action="read", verdict="ask", reason="路径在工作区之外",
+                targets=("/etc/hosts",), approver="terminal", decide_ms=2, approve_ms=900,
+            ),
+            ToolResultEvent(
+                agent_id="root", seq=5, name="read_file",
+                result=ToolResultBlock(tool_call_id="c1", content="已拒绝", is_error=True),
+            ),
+            SideEffectEvent(
+                agent_id="root", seq=6, tool_call_id="c1", tool_name="read_file",
+                kind="process_spawn", target="ls",
+            ),
+            TurnStartedEvent(agent_id="root", seq=7, turn_id="t1"),
+            TurnFinishedEvent(agent_id="root", seq=8, turn_id="t1", finish_reason="stop"),
+        ]
+
+    def test_validate_log_reports_nothing_for_audit_events(self) -> None:
+        """新事件不参与 tool_call_id 配对、不参与 turn 配对，也不带 parent_id 血缘。"""
+        from meteor.context.recovery import validate_log
+
+        assert validate_log(self._audit_log()) == []
+
+    def test_audit_events_are_not_treated_as_tool_results(self) -> None:
+        """判定事件有 tool_call_id，但**不是**工具结果——不能拿去配对提议。
+
+        反例：若校验器把判定事件当成结果，一个"提议了但从未执行"的调用
+        会被误判成已配对，悬空 tool_call_id 就漏检了。
+        """
+        from meteor.context.recovery import validate_log
+
+        events = [e for e in self._audit_log() if not isinstance(e, ToolResultEvent)]
+        problems = validate_log(events)
+        assert any("悬空 tool_call_id" in problem for problem in problems)
+
+    def test_m2_style_log_without_audit_events_still_roundtrips(self) -> None:
+        """旧日志（无新事件）读回行为完全不变——M3 日志向后兼容 M2。"""
+        m2_only = [e for e in self._audit_log()
+                   if not isinstance(e, (PermissionDecisionEvent, SideEffectEvent))]
+        for event in m2_only:
+            assert event_from_dict(event.to_dict()) == event
+        assert not any(
+            isinstance(event_from_dict(e.to_dict()), (PermissionDecisionEvent, SideEffectEvent))
+            for e in m2_only
+        )
+
+    def test_format_version_stays_one(self) -> None:
+        """纯增量不改版本号：改版本会让 M2 写出的日志被 M3 拒绝。"""
+        assert LOG_FORMAT_VERSION == 1
 
 
 class TestNoRegressionForJsonMode:
