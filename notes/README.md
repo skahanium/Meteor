@@ -27,14 +27,16 @@
   [调试指南](../docs/30-guide/debugging.md)；
 - 调研笔记的结论 → ADR-0004 / 0006 / 0014 与 [能力边界](../docs/20-design/boundary.md)。）
 
-## 当前内容
+## M4 施工计划（进行中）
 
-（空——M3 已结项，其施工计划的结论已全部回写进 `docs/`：
+- [`m4-plan.md`](m4-plan.md) —— M4 总计划：目标、明确不做、待拍板决定、分步表、已知的坑；
+- [`m4/`](m4/) —— M4-1 ~ M4-8 八份分步施工单。
+  生命周期：M4 阶段结束时删除，结论回写 `docs/`（**ADR-0014 定稿**、原理 02、调试指南）。
 
-- M3 施工计划的结论 → [原理 05](../docs/10-concepts/05-permissions.md)、
-  [ADR-0018](../docs/20-design/decisions/0018-permission-and-approval.md)、
-  [能力边界](../docs/20-design/boundary.md)、
-  [事件类型字典](../docs/40-reference/events.md)、
-  [调试指南](../docs/30-guide/debugging.md) 的"查权限问题"一节。）
+## 已结项
 
-M4 开工时在这里写新的施工计划。
+M3 的结论已全部回写进 `docs/`（[原理 05](../docs/10-concepts/05-permissions.md)、
+[ADR-0018](../docs/20-design/decisions/0018-permission-and-approval.md)、
+[能力边界](../docs/20-design/boundary.md)、
+[事件类型字典](../docs/40-reference/events.md)、
+[调试指南](../docs/30-guide/debugging.md) 的"查权限问题"一节），短期文档已删除。
