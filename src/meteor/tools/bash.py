@@ -17,10 +17,18 @@ from meteor.cancel import CancelError
 from meteor.tools.base import Tool, ToolAccess, ToolContext, ToolResult
 from meteor.tools.shell import ShellProvider, default_shell_provider
 
-__all__ = ["DEFAULT_BASH_TIMEOUT", "MAX_BASH_TIMEOUT", "BASH_SCHEMA", "make_bash_tool"]
+__all__ = [
+    "DEFAULT_BASH_TIMEOUT",
+    "MAX_BASH_TIMEOUT",
+    "MAX_GRANT_ITEMS",
+    "BASH_SCHEMA",
+    "make_bash_tool",
+]
 
 DEFAULT_BASH_TIMEOUT = 60.0
 MAX_BASH_TIMEOUT = 600.0
+#: 单次命令最多申请多少个越界值——人只该为少数几个具体值点头。
+MAX_GRANT_ITEMS = 8
 
 BASH_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -35,6 +43,24 @@ BASH_SCHEMA: dict[str, Any] = {
             "exclusiveMinimum": 0,
             "maximum": MAX_BASH_TIMEOUT,
             "description": f"超时秒数（默认 {int(DEFAULT_BASH_TIMEOUT)}，上限 {int(MAX_BASH_TIMEOUT)}）",
+        },
+        "grant_paths": {
+            "type": "array",
+            "items": {"type": "string", "minLength": 1},
+            "maxItems": MAX_GRANT_ITEMS,
+            "description": (
+                "需要越界访问的具体文件路径（二段式授权）。每条命令都要人批准，"
+                "批准只对这一次有效；宪法层路径（如 ~/.ssh）即使申请也会被拒绝。"
+            ),
+        },
+        "grant_hosts": {
+            "type": "array",
+            "items": {"type": "string", "minLength": 1},
+            "maxItems": MAX_GRANT_ITEMS,
+            "description": (
+                "需要访问的具体主机名（二段式授权）。批准的是具体主机，不是所有网络；"
+                "且只在本次命令内有效。"
+            ),
         },
     },
     "required": ["command"],
@@ -91,6 +117,9 @@ def make_bash_tool(
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            # 收窄（ADR-0007 第 1 级）：只传白名单里的环境变量。
+            # 不传 env 时子进程会继承 harness 的**全部**环境变量——包括 API key。
+            env=provider.child_env(),
             **provider.spawn_kwargs(),
         )
 

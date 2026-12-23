@@ -18,9 +18,14 @@ import signal
 import subprocess
 import sys
 import time
+from collections.abc import Mapping
 from typing import Any, Protocol
 
 __all__ = [
+    "ENV_ALLOWLIST",
+    "SENSITIVE_PREFIXES",
+    "SENSITIVE_EXACT",
+    "child_env_from",
     "ShellProvider",
     "PosixBashProvider",
     "WindowsPowerShellProvider",
@@ -42,11 +47,82 @@ class ShellProvider(Protocol):
         """返回启动子进程时需要的平台参数（如新建进程组）。"""
         ...
 
+    def child_env(self) -> dict[str, str]:
+        """返回**允许传给子进程**的环境变量（收窄，ADR-0007 第 1 级）。
+
+        **白名单，不是黑名单**：黑名单永远漏。只有列出的变量会传给子进程，
+        其余一律不传——"没给的东西就用不了"，这一条不需要操作系统强制。
+        """
+        ...
+
     async def kill_process_tree(
         self, proc: asyncio.subprocess.Process, *, grace_seconds: float = 0.3
     ) -> None:
         """终止子进程及其全部后代进程，并等待其退出回收。"""
         ...
+
+
+#: 允许传给子进程的环境变量（白名单）。其余一律不传。
+#: - ``PATH`` / ``HOME``：不传的话一半命令跑不起来；
+#: - ``LANG`` / ``LC_ALL``：影响 Python 等程序的输出编码；
+#: - ``TMPDIR``：临时文件位置（不传则用 /tmp，通常也没问题）；
+#: - ``TERM``：少数程序会读它决定是否输出颜色。
+ENV_ALLOWLIST: tuple[str, ...] = (
+    "PATH",
+    "HOME",
+    "LANG",
+    "LC_ALL",
+    "TMPDIR",
+    "TERM",
+    # Windows 平台必需项
+    "SYSTEMROOT",
+    "COMSPEC",
+    "PATHEXT",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "USERPROFILE",
+    "WINDIR",
+)
+
+#: 已知敏感变量族**即使出现在白名单里也要剔除**（双保险）。
+#: 这不是黑名单——黑名单是"只挡这些"，这里是"白名单之外再加一道"。
+SENSITIVE_PREFIXES: tuple[str, ...] = (
+    "DEEPSEEK_",
+    "METEOR_",
+    "AWS_",
+    "GITHUB_",
+    "OPENAI_",
+    "ANTHROPIC_",
+    "GOOGLE_",
+    "AZURE_",
+    "SSH_",
+    "GPG_",
+)
+SENSITIVE_EXACT: tuple[str, ...] = (
+    "SSH_AUTH_SOCK",
+    "GPG_TTY",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+)
+
+
+def child_env_from(environ: Mapping[str, str]) -> dict[str, str]:
+    """从给定环境里筛出允许传给子进程的变量。
+
+    ``environ`` 参数只为可测试性：测试可以传一份构造好的环境，
+    不必修改真实的 ``os.environ``。
+    """
+    result: dict[str, str] = {}
+    for key, value in environ.items():
+        upper = key.upper()
+        if upper not in ENV_ALLOWLIST:
+            continue
+        if upper.startswith(SENSITIVE_PREFIXES) or upper in SENSITIVE_EXACT:
+            continue
+        result[key] = value
+    return result
 
 
 class PosixBashProvider:
@@ -66,6 +142,9 @@ class PosixBashProvider:
 
     def spawn_kwargs(self) -> dict[str, Any]:
         return {"start_new_session": True}
+
+    def child_env(self) -> dict[str, str]:
+        return child_env_from(os.environ)
 
     async def kill_process_tree(
         self, proc: asyncio.subprocess.Process, *, grace_seconds: float = 0.3
@@ -120,6 +199,9 @@ class WindowsPowerShellProvider:
     def spawn_kwargs(self) -> dict[str, Any]:
         flag = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
         return {"creationflags": flag} if flag else {}
+
+    def child_env(self) -> dict[str, str]:
+        return child_env_from(os.environ)
 
     async def kill_process_tree(
         self, proc: asyncio.subprocess.Process, *, grace_seconds: float = 0.3

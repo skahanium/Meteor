@@ -21,6 +21,7 @@ from rich.console import Console
 from rich.markup import escape as escape_markup
 
 from meteor.agent.handle import AgentHandle
+from meteor.app.banner import permission_banner_lines
 from meteor.app.session_wiring import (
     SessionStartup,
     SessionWiringError,
@@ -173,6 +174,9 @@ async def run_repl(
         f"[bold]Meteor[/bold] · model=[cyan]{model_label}[/cyan] · "
         + f"workspace=[dim]{ws_label}[/dim]"
     )
+    # 诚实告知当前拦截级别：收窄防不住子进程用已有权限做的事（原则 3）。
+    for line in permission_banner_lines(agent.spec.boundary):
+        out.print(line, highlight=False)
     out.print(
         "[dim]命令：/snapshot 状态快照，/sessions 列会话，/fork <N> 分叉，"
         + "/help 帮助，/exit 或 Ctrl-D 退出。[/dim]"

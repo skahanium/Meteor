@@ -3,6 +3,11 @@
 > 生命周期：M3 阶段结束时删除。结论回写 `docs/20-design/decisions/0016-core-tool-surface.md`
 > 的"`bash` 的越界审批"一节与 `docs/20-design/boundary.md`。
 
+> **状态：已完成**（2026-12-22）。落地：`BASH_SCHEMA` 加 `grant_paths` / `grant_hosts`
+> （`maxItems=8`、`items.minLength=1`）、管道原样透传申请值、判定器逐个校验。
+> 新增 17 个测试。**反向验证**：注入"只检查第一个路径"后整批拒绝的测试立刻变红。
+> **诚实说明**：M3 无操作系统沙箱，`grant_*` 只是记账与提示，强制要等 M6。
+
 ## 一、目标
 
 兑现 ADR-0016 的二段式：**不假装能解析 shell 命令，也不幻想在子进程跑一半时弹窗**。

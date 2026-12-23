@@ -56,12 +56,25 @@ def build_access_request(tool: Tool, args: dict[str, Any]) -> AccessRequest:
     paths = tuple(
         str(args[name]) for name in access.path_args if name in args and args[name] is not None
     )
+    # 二段式显式授权（ADR-0016）：opaque 工具用结构化字段申请**具体值**。
+    # 这里把申请值**原样**交给判定器——不解析命令、不猜它会碰什么。
+    grant_paths, grant_hosts = _extract_grants(args)
     return AccessRequest(
         tool_name=tool.name,
         action=access.action,
-        paths=paths,
+        paths=paths + grant_paths,
+        hosts=grant_hosts,
         opaque=access.opaque,
     )
+
+
+def _extract_grants(args: dict[str, Any]) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """取出 ``grant_paths`` / ``grant_hosts``（只在参数里存在时）。"""
+    raw_paths = args.get("grant_paths")
+    raw_hosts = args.get("grant_hosts")
+    paths = tuple(str(item) for item in raw_paths) if isinstance(raw_paths, list) else ()
+    hosts = tuple(str(item) for item in raw_hosts) if isinstance(raw_hosts, list) else ()
+    return paths, hosts
 
 
 async def execute_tool_call(

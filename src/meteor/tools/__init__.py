@@ -12,7 +12,13 @@ from meteor.tools.base import (
     ToolRegistry,
     ToolResult,
 )
-from meteor.tools.bash import BASH_SCHEMA, DEFAULT_BASH_TIMEOUT, MAX_BASH_TIMEOUT, make_bash_tool
+from meteor.tools.bash import (
+    BASH_SCHEMA,
+    DEFAULT_BASH_TIMEOUT,
+    MAX_BASH_TIMEOUT,
+    MAX_GRANT_ITEMS,
+    make_bash_tool,
+)
 from meteor.tools.edit_file import EDIT_FILE_SCHEMA, make_edit_file_tool
 from meteor.tools.pipeline import (
     DEFAULT_DECISION_TIMEOUT,
@@ -84,6 +90,7 @@ __all__ = [
     "make_edit_file_tool",
     "DEFAULT_BASH_TIMEOUT",
     "MAX_BASH_TIMEOUT",
+    "MAX_GRANT_ITEMS",
     "BASH_SCHEMA",
     "make_bash_tool",
     "create_builtin_registry",

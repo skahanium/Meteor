@@ -17,6 +17,7 @@ import meteor
 from meteor.agent.handle import AgentHandle
 from meteor.agent.recovery import RecoveryError
 from meteor.app.approver import TerminalApprover
+from meteor.app.banner import permission_banner_lines
 from meteor.app.json_mode import run_json_mode
 from meteor.app.permissions import (
     PERMISSION_MODE_HELP,
@@ -348,6 +349,9 @@ async def _run_with_session(
     for error in permission_errors:
         console_for_permissions.print(f"[bold red]权限配置错误：{escape_markup(error)}[/bold red]",
                                        highlight=False)
+    if not args.json_mode:
+        for line in permission_banner_lines(agent.spec.boundary):
+            console_for_permissions.print(line, highlight=False)
 
     if args.json_mode:
         assert prompt is not None
