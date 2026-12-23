@@ -4,6 +4,14 @@
 > `docs/20-design/decisions/0016-core-tool-surface.md`（原语表补齐）与
 > `docs/20-design/overview.md`（目录结构）。
 
+> **状态：已完成**（2026-12-22）。落地：`tools/write_file.py`（原子替换、拒绝二进制、
+> 不静默截断）、`tools/edit_file.py`（唯一精确匹配、多处匹配报行号、空白提示）、
+> 管道副作用记账（`SideEffectEvent`）、`ToolContext.resolved_paths`（判定路径直传工具）。
+> 新增 30 个测试，共 754 passed。
+> **说明书成本实测**（写进原理 02）：2 → 4 个原语，说明书 242 → 498 token（+106%），
+> 占首轮输入 81% → 90%。
+> **反向验证**：注入"替换失败且不清理临时文件"后 8 个测试立刻变红。
+
 ## 一、目标
 
 补齐 ADR-0016 承诺的写原语。它们的价值不在"能写文件"（`bash` 早就能），

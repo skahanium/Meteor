@@ -67,6 +67,10 @@ class ToolContext:
     approval_lock: Any | None = None
     #: 本次调用获批的具体值（只对这一次有效，不落盘、不写回规则集）。
     grants: tuple[str, ...] = ()
+    #: **判定实际检查的规范化路径**（按声明顺序对应 ``access.path_args``）。
+    #: 工具应当直接使用它，而不是自己再 ``resolve()`` 一次——
+    #: 判定与执行各算各的，是 TOCTOU 漏洞最常见的来源。
+    resolved_paths: tuple[str, ...] = ()
     #: 记账出口（``AgentHandle.record``）；``None`` 时管道静默跳过记账。
     #: 声明成 ``Callable[[Any], Any]``：``record`` 是泛型方法，直接写死
     #: ``BaseEvent`` 会与 ``AgentHandle.record`` 的签名不兼容。

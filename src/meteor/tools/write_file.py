@@ -1,0 +1,179 @@
+"""核心原语：``write_file``（ADR-0016）。
+
+结构化写原语。它的价值不在"能写文件"（``bash`` 早就能），而在于
+**给判定、M4 标记、M5 快照提供精确的结构化支点**：路径是参数，不是猜出来的。
+
+四条工程纪律：
+
+* **用判定给的规范化路径**：``ctx.resolved_paths[0]`` 是判定实际检查过的路径。
+  工具自己再 ``resolve()`` 一次，就等于判定与执行各算各的（TOCTOU 的常见来源）；
+* **原子替换**：先写同目录临时文件，再 ``os.replace``。失败时删除临时文件，
+  目标文件**一个字节都不会变**——半截文件比没有文件更糟；
+* **不静默截断**：内容超限直接报错。截断是 M4 的事，写原语悄悄截断会让
+  模型以为写全了；
+* **不覆盖未读过的文件**不是这里的职责（那是 M4 的标记），但**拒绝写二进制文件**
+  是：往二进制里写文本会毁掉整个文件。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import tempfile
+from pathlib import Path
+from typing import Any
+
+from meteor.tools.base import Tool, ToolAccess, ToolContext, ToolResult
+
+__all__ = [
+    "MAX_WRITE_BYTES",
+    "WRITE_FILE_SCHEMA",
+    "make_write_file_tool",
+    "resolve_write_target",
+]
+
+#: 单次写入上限（字节；待实测调整）。超过直接报错，不静默截断。
+MAX_WRITE_BYTES = 2_000_000
+_BINARY_PROBE_BYTES = 8_192
+
+
+WRITE_FILE_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "path": {
+            "type": "string",
+            "minLength": 1,
+            "description": "要写入的文件路径（相对工作区或绝对路径）",
+        },
+        "content": {
+            "type": "string",
+            "description": "完整的文件内容（整文件覆盖写入）",
+        },
+    },
+    "required": ["path", "content"],
+    "additionalProperties": False,
+}
+
+
+def resolve_write_target(raw_path: str, ctx: ToolContext, index: int = 0) -> Path:
+    """返回写入目标：**优先用判定给的规范化路径**。
+
+    判定未接线（``resolved_paths`` 为空）时退回"相对工作区解析"——
+    但只要判定接了线，就必须用它检查过的那个路径。
+    """
+    if ctx.resolved_paths and index < len(ctx.resolved_paths):
+        return Path(ctx.resolved_paths[index])
+    candidate = Path(raw_path).expanduser()
+    if candidate.is_absolute():
+        return candidate
+    return ctx.workspace / candidate
+
+
+def _looks_binary(path: Path) -> bool:
+    """目标已存在且是二进制文件时，拒绝用文本覆盖。"""
+    if not path.exists() or not path.is_file():
+        return False
+    try:
+        with path.open("rb") as fh:
+            return b"\x00" in fh.read(_BINARY_PROBE_BYTES)
+    except OSError:
+        return False
+
+
+def _write_atomically(target: Path, content: str) -> tuple[int, int]:
+    """原子写入：临时文件 → ``os.replace``。失败时清理临时文件，目标不变。
+
+    Returns:
+        ``(写入前字节数, 写入后字节数)``。目标不存在时写入前为 0。
+    """
+    before = target.stat().st_size if target.exists() else 0
+    parent = target.parent
+    parent.mkdir(parents=True, exist_ok=True)
+
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{target.name}.", suffix=".tmp", dir=str(parent)
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, target)
+    except BaseException:
+        # 失败不留半截文件：临时文件可能已部分写入，必须删掉。
+        tmp_path.unlink(missing_ok=True)
+        raise
+    return before, target.stat().st_size
+
+
+async def _execute(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+    ctx.cancel.raise_if_cancelled()
+    raw_path = str(args["path"])
+    content = str(args["content"])
+
+    encoded_bytes = len(content.encode("utf-8"))
+    if encoded_bytes > MAX_WRITE_BYTES:
+        return ToolResult(
+            content=(
+                f"错误：内容 {encoded_bytes} 字节超过单次写入上限 {MAX_WRITE_BYTES} 字节。"
+                "请分段写入或精简内容——写入不会静默截断。"
+            ),
+            is_error=True,
+        )
+
+    target = resolve_write_target(raw_path, ctx)
+
+    if _looks_binary(target):
+        return ToolResult(
+            content=f"错误：{raw_path} 是二进制文件，不能用文本覆盖写入。",
+            is_error=True,
+            metadata={"path": target, "binary": True},
+        )
+
+    if target.exists() and target.is_dir():
+        return ToolResult(
+            content=f"错误：{raw_path} 是目录，不能当作文件写入。",
+            is_error=True,
+            metadata={"path": target},
+        )
+
+    try:
+        before, after = await asyncio.to_thread(_write_atomically, target, content)
+    except OSError as exc:
+        return ToolResult(
+            content=f"错误：无法写入 {raw_path}：{exc}",
+            is_error=True,
+            metadata={"path": target},
+        )
+
+    created = before == 0
+    return ToolResult(
+        content=(
+            f"已{'创建' if created else '覆盖'} {raw_path}"
+            f"（{after} 字节{'' if created else f'，原 {before} 字节'}）。"
+        ),
+        is_error=False,
+        metadata={
+            # ``Path`` 而非 ``str``：M2-1 的类型标签让它落盘读回仍是 Path，
+            # M4 的标记与 M5 的快照都靠它做跨平台比较。
+            "path": target,
+            "bytes_before": before,
+            "bytes_after": after,
+            "created": created,
+        },
+    )
+
+
+def make_write_file_tool() -> Tool:
+    """构造内置 ``write_file`` 原语工具。"""
+    return Tool(
+        name="write_file",
+        description=(
+            "把完整内容写入一个文件（整文件覆盖）。"
+            "修改已有文件的一部分请优先使用 edit_file，运行命令请使用 bash。"
+        ),
+        parameters=WRITE_FILE_SCHEMA,
+        execute=_execute,
+        access=ToolAccess(action="write", path_args=("path",)),
+    )

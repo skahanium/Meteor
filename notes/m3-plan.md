@@ -36,7 +36,7 @@
 | `session.py` | 只有会话日志目录（宪法层）；`_ensure_outside_workspace()` 可直接照抄 | 另定会话**临时目录**（边界内），不能复用日志目录 |
 | `agent/loop.py` | **280 行**（原则 1 红线 300 行） | 只加传参（约 2 行），判定与审批全部落在管道与 `permission/` |
 | 架构守卫 | 7 条（`tests/test_architecture_guard.py`），`tools/` 不得导入 `agent/model/context/app` | 已加 `permission/` 三条规则（共 10 条） |
-| 测试基线 | 547 passed / 2 skipped（已跑通） | 每步都要求零回归；M3-1 后 566，M3-2/3 后 659，M3-4 后为 **724 passed / 2 skipped** |
+| 测试基线 | 547 passed / 2 skipped（已跑通） | 每步都要求零回归；M3-1 后 566，M3-2/3 后 659，M3-4 后 724，M3-5 后为 **754 passed / 2 skipped** |
 
 **没有 `src/meteor/permission/` 目录**——M3 新建。依赖方向按解耦地图 #4：
 `tools/pipeline.py` → `permission/` → `types.py`（单向）；`permission/` 不导入任何上层。
@@ -83,7 +83,7 @@
 | M3-2 | 权限规则与进程内判定器（`permission/paths.py` + `rules.py` + `engine.py`） | [step-02-rules-and-engine.md](m3/step-02-rules-and-engine.md) | M3-1 | 500–700 行（**已完成**） |
 | M3-3 | 管道接入判定 + 失效即拒绝（含故障注入） | [step-03-pipeline-fail-closed.md](m3/step-03-pipeline-fail-closed.md) | M3-1、M3-2 | 500–700 行（**已完成**） |
 | M3-4 | 审批接缝（`ask` → 人 → 一次性具体值） | [step-04-approval-seam.md](m3/step-04-approval-seam.md) | M3-3 | 500–700 行（**已完成**） |
-| M3-5 | 结构化写原语 `write_file` / `edit_file` | [step-05-write-primitives.md](m3/step-05-write-primitives.md) | M3-3 | 500–700 行 |
+| M3-5 | 结构化写原语 `write_file` / `edit_file` | [step-05-write-primitives.md](m3/step-05-write-primitives.md) | M3-3 | 500–700 行（**已完成**） |
 | M3-6 | `bash` 收窄（新增 `child_env()`、环境变量白名单） | [step-06-bash-narrowing.md](m3/step-06-bash-narrowing.md) | M3-3 | 300–450 行 |
 | M3-7 | `bash` 二段式显式授权（`grant_paths` / `grant_hosts`） | [step-07-bash-grants.md](m3/step-07-bash-grants.md) | M3-4、M3-6 | 400–600 行 |
 | M3-8 | 收尾：故障注入全矩阵、记账四项、文档回写、清理 | [step-08-closure.md](m3/step-08-closure.md) | 全部 | 文档 + 审计 |

@@ -28,6 +28,7 @@ from meteor.tools.validate import validate_args
 from meteor.types import (
     PermissionDecisionEvent,
     PermissionVerdict,
+    SideEffectEvent,
     ToolCallBlock,
     ToolResultBlock,
 )
@@ -111,12 +112,15 @@ async def execute_tool_call(
 
     # 4. 权限判定与审批（失效即拒绝，会话继续）
     if ctx.engine is not None:
-        denied, granted = await _authorize(call, tool, args, ctx, decision_timeout)
+        denied, granted, resolved_paths = await _authorize(
+            call, tool, args, ctx, decision_timeout
+        )
         if denied is not None:
             return denied
-        if granted:
-            # 授权只对这一次调用有效：换一个带 grants 的上下文，不改原上下文、不落盘。
-            ctx = replace(ctx, grants=granted)
+        if granted or resolved_paths:
+            # 授权与规范化路径只对这一次调用有效：换一个新上下文，
+            # 不改原上下文、不落盘。
+            ctx = replace(ctx, grants=granted, resolved_paths=resolved_paths)
 
     # 5. 执行工具
     try:
@@ -131,6 +135,8 @@ async def execute_tool_call(
         )
 
     # 5b. 校验工具返回契约：工具必须返回 ToolResult，否则管道无从截断与包装。
+    #     **必须先校验再记账**：返回值不是 ToolResult 时没有 is_error 可读，
+    #     对一个违约的返回值记账等于伪造历史。
     if not isinstance(result, ToolResult):
         return ToolResultBlock(
             tool_call_id=call.id,
@@ -140,6 +146,11 @@ async def execute_tool_call(
             ),
             is_error=True,
         )
+
+    # 5c. 记账副作用：**只记真实发生过的**——判定事件说"打算怎么做"，
+    #      副作用事件说"实际发生了什么"，两者必须分开。
+    if not result.is_error:
+        _record_side_effect(call, tool, args, ctx, result)
 
     # 6. 截断超长输出，并保留截断元信息
     original_chars = len(result.content)
@@ -189,12 +200,13 @@ async def _authorize(
     args: dict[str, Any],
     ctx: ToolContext,
     decision_timeout: float,
-) -> tuple[ToolResultBlock | None, tuple[str, ...]]:
+) -> tuple[ToolResultBlock | None, tuple[str, ...], tuple[str, ...]]:
     """执行判定与审批。
 
     Returns:
-        ``(拒绝块, ())`` 表示拒绝；``(None, 获批值)`` 表示放行。
-        获批值在普通 allow 下为空元组，在 ask 获批后是**用户实际批准的具体值**。
+        ``(拒绝块, (), ())`` 表示拒绝；``(None, 获批值, 规范化路径)`` 表示放行。
+        获批值在普通 allow 下为空元组，在 ask 获批后是**用户实际批准的具体值**；
+        规范化路径是判定实际检查的路径，交给工具直接使用（防 TOCTOU）。
 
     **绝不向上抛异常**（取消除外）：任何失效都转成"这次操作被拒绝"，循环照常继续。
     """
@@ -220,7 +232,7 @@ async def _authorize(
                 + _FAIL_CLOSED_HINT
             ),
             decide_ms=int((time.perf_counter() - started) * 1000),
-        ), ()
+        ), (), ()
     except (CancelError, asyncio.CancelledError):
         raise
     except Exception as exc:
@@ -233,7 +245,7 @@ async def _authorize(
                 f"权限检查失败（{type(exc).__name__}：{exc}），操作未执行。" + _FAIL_CLOSED_HINT
             ),
             decide_ms=int((time.perf_counter() - started) * 1000),
-        ), ()
+        ), (), ()
 
     decide_ms = int((time.perf_counter() - started) * 1000)
 
@@ -251,11 +263,11 @@ async def _authorize(
                 + _FAIL_CLOSED_HINT
             ),
             decide_ms=decide_ms,
-        ), ()
+        ), (), ()
 
     if decision.verdict == "allow":
         _record_decision(call, ctx, request, decision, decide_ms, approve_ms=0)
-        return None, ()
+        return None, (), _resolved_paths(decision)
 
     if decision.verdict == "ask":
         return await _approve(call, tool, args, ctx, request, decision, decide_ms)
@@ -268,7 +280,7 @@ async def _authorize(
         reason=f"操作被拒绝（仅本次）：{decision.reason}",
         decide_ms=decide_ms,
         targets=decision.targets,
-    ), ()
+    ), (), ()
 
 
 def _reject(
@@ -341,7 +353,7 @@ async def _approve(
     request: AccessRequest,
     decision: Decision,
     decide_ms: int,
-) -> tuple[ToolResultBlock | None, tuple[str, ...]]:
+) -> tuple[ToolResultBlock | None, tuple[str, ...], tuple[str, ...]]:
     """``ask`` → 审批 → 批准则带 ``grants`` 放行，否则拒绝。
 
     **任何失败都拒绝**（失败即关闭）：没有回答者、回答者抛异常、返回格式错误、
@@ -359,7 +371,7 @@ async def _approve(
                 "当前没有可用的审批者，操作未执行。请改用边界内的做法，或把情况告诉用户。"
             ),
             decide_ms=decide_ms, targets=decision.targets,
-        ), ()
+        ), (), ()
 
     approval_request = ApprovalRequest(
         tool_name=request.tool_name,
@@ -389,7 +401,7 @@ async def _approve(
             ),
             decide_ms=decide_ms, approve_ms=int((time.perf_counter() - started) * 1000),
             targets=decision.targets,
-        ), ()
+        ), (), ()
     approve_ms = int((time.perf_counter() - started) * 1000)
 
     # 回答格式错误：按"没有结论"处理，而不是"按默认值"。
@@ -401,7 +413,7 @@ async def _approve(
                 + _FAIL_CLOSED_HINT
             ),
             decide_ms=decide_ms, approve_ms=approve_ms, targets=decision.targets,
-        ), ()
+        ), (), ()
 
     if not response.approved:
         _record_decision(
@@ -417,7 +429,7 @@ async def _approve(
             ),
             is_error=True,
             metadata={"denied_by": "approval", "verdict": "ask"},
-        ), ()
+        ), (), ()
 
     # 批准的值必须是请求的子集：批准了别的东西等于没批准。
     granted = tuple(response.targets)
@@ -431,15 +443,15 @@ async def _approve(
             ),
             decide_ms=decide_ms, approve_ms=approve_ms, targets=decision.targets,
             approver=response.approver,
-        ), ()
+        ), (), ()
 
     _record_decision(
         call, ctx, request, decision, decide_ms, approve_ms=approve_ms,
         verdict="ask", reason=f"已获一次性批准：{'、'.join(granted) or '（无具体值）'}",
         targets=granted, approver=response.approver,
     )
-    # 授权只进本次调用的上下文——不写回规则集、不落盘。
-    return None, granted
+    # 授权与规范化路径只进本次调用的上下文——不写回规则集、不落盘。
+    return None, granted, _resolved_paths(decision)
 
 
 async def _ask_approver(
@@ -476,6 +488,15 @@ async def _silence(task: asyncio.Task[Any]) -> None:
         pass
 
 
+def _resolved_paths(decision: Decision) -> tuple[str, ...]:
+    """判定实际检查的规范化路径（``Decision.targets`` 里是路径的部分）。
+
+    只对声明了 ``path_args`` 的工具有意义；opaque 工具（如 ``bash``）没有路径，
+    这里返回空元组，工具按原样使用自己的参数。
+    """
+    return tuple(decision.targets)
+
+
 def _command_text(tool: Tool, args: dict[str, Any]) -> str | None:
     """工具参数里的完整命令文本（``bash`` 用）。
 
@@ -484,3 +505,43 @@ def _command_text(tool: Tool, args: dict[str, Any]) -> str | None:
     """
     value = args.get("command")
     return value if isinstance(value, str) and value else None
+
+
+def _record_side_effect(
+    call: ToolCallBlock,
+    tool: Tool,
+    args: dict[str, Any],
+    ctx: ToolContext,
+    result: ToolResult,
+) -> None:
+    """写一条副作用事件（``ctx.record is None`` 时跳过）。
+
+    只在**操作真的成功**时记：被拒绝、失败、取消的操作没有副作用。
+    ``reversible`` 如实记 ``False``——M3 还没有快照/undo（M5 才有），
+    提前假装可逆会让审计失真。
+    """
+    if ctx.record is None or tool.access is None:
+        return
+    action = tool.access.action
+    if action == "write":
+        kind = "file_edit" if tool.name == "edit_file" else "file_write"
+        metadata = result.metadata or {}
+        target_value = metadata.get("path", "")
+        target = str(target_value) if target_value else next(
+            (str(args[name]) for name in tool.access.path_args if name in args), ""
+        )
+    elif action == "exec":
+        kind = "process_spawn"
+        target = _command_text(tool, args) or tool.name
+    else:
+        return  # 读操作没有副作用需要记
+    ctx.record(
+        SideEffectEvent(
+            agent_id=ctx.agent_id,
+            tool_call_id=call.id,
+            tool_name=tool.name,
+            kind=kind,  # type: ignore[arg-type]
+            target=target,
+            reversible=False,
+        )
+    )

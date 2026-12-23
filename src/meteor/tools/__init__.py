@@ -13,6 +13,7 @@ from meteor.tools.base import (
     ToolResult,
 )
 from meteor.tools.bash import BASH_SCHEMA, DEFAULT_BASH_TIMEOUT, MAX_BASH_TIMEOUT, make_bash_tool
+from meteor.tools.edit_file import EDIT_FILE_SCHEMA, make_edit_file_tool
 from meteor.tools.pipeline import (
     DEFAULT_DECISION_TIMEOUT,
     build_access_request,
@@ -31,12 +32,28 @@ from meteor.tools.shell import (
     default_shell_provider,
 )
 from meteor.tools.truncate import DEFAULT_MAX_OUTPUT_CHARS, truncate_output
+from meteor.tools.write_file import (
+    MAX_WRITE_BYTES,
+    WRITE_FILE_SCHEMA,
+    make_write_file_tool,
+)
 from meteor.tools.validate import validate_args
 
 
 def create_builtin_registry(shell: ShellProvider | None = None) -> ToolRegistry:
-    """创建 M1 阶段的内置最小原语注册表（``read_file`` + ``bash``，顺序稳定）。"""
-    return ToolRegistry((make_read_file_tool(), make_bash_tool(shell=shell)))
+    """创建内置原语注册表（顺序稳定——说明书前缀抖动会打掉前缀缓存）。
+
+    顺序：``read_file`` → ``write_file`` → ``edit_file`` → ``bash``。
+    读写原语在前、逃生舱在后，与 ADR-0016 的原语表一致。
+    """
+    return ToolRegistry(
+        (
+            make_read_file_tool(),
+            make_write_file_tool(),
+            make_edit_file_tool(),
+            make_bash_tool(shell=shell),
+        )
+    )
 
 
 __all__ = [
@@ -60,6 +77,11 @@ __all__ = [
     "MAX_READ_LIMIT",
     "READ_FILE_SCHEMA",
     "make_read_file_tool",
+    "MAX_WRITE_BYTES",
+    "WRITE_FILE_SCHEMA",
+    "make_write_file_tool",
+    "EDIT_FILE_SCHEMA",
+    "make_edit_file_tool",
     "DEFAULT_BASH_TIMEOUT",
     "MAX_BASH_TIMEOUT",
     "BASH_SCHEMA",

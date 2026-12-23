@@ -91,9 +91,11 @@ class TestShellProviders:
         assert isinstance(default_shell_provider("win32"), WindowsPowerShellProvider)
 
     def test_builtin_registry_order_and_specs(self) -> None:
+        """注册顺序固定：说明书前缀抖动会打掉前缀缓存（ADR-0016 的原语表顺序）。"""
         registry = create_builtin_registry()
-        assert registry.names() == ("read_file", "bash")
-        assert [spec.name for spec in registry.specs()] == ["read_file", "bash"]
+        expected = ("read_file", "write_file", "edit_file", "bash")
+        assert registry.names() == expected
+        assert [spec.name for spec in registry.specs()] == list(expected)
 
 
 @pytest.mark.skipif(sys.platform.startswith("win"), reason="POSIX bash 集成测试")

@@ -35,9 +35,9 @@ Meteor 的愿景提出"通用：让模型自己造工具"，不预置几十个�
 
 | 原语 | 阶段 | 承担的结构化职责 |
 |---|---|---|
-| `read_file(path, offset?, limit?)` | M1 | M3 读路径判定；M4 重复读取标记与活锁路径追踪 |
-| `write_file` / `edit_file`（结构化写原语） | M3 | M3 写边界判定；M4 旧读失效标记；M5 写前单文件快照与 undo |
-| `bash(command, timeout?, grant_paths?, grant_hosts?)` | M1 | 通用逃生舱、跑测试/构建、以及 L1/L2 自造工具的底座 |
+| `read_file(path, offset?, limit?)` | M1 | M3 读路径判定（**已落地**）；M4 重复读取标记与活锁路径追踪 |
+| `write_file` / `edit_file`（结构化写原语） | **M3（已落地）** | M3 写边界判定；M4 旧读失效标记；M5 写前单文件快照与 undo |
+| `bash(command, timeout?, grant_paths?, grant_hosts?)` | M1（`grant_*` 在 M3-7） | 通用逃生舱、跑测试/构建、以及 L1/L2 自造工具的底座 |
 | `delegate(spec, task)` | M7 | 多智能体委派 |
 
 （说明：列表、搜索、Git、数据处理等领域操作**不**做成几十个内置工具，仍由模型用 `bash` 完成。）
