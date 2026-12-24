@@ -25,6 +25,16 @@
 
 本模块**不导入 ``tools/``**：它通过事件里的 ``metadata`` 拿路径，
 不直接依赖任何工具实现（架构守卫守着这条）。
+
+## 畸形 metadata：跳过并**记警告**（M4-8）
+
+``metadata["path"]`` 不是 ``Path``、``metadata["command"]`` 不是非空 ``str`` 时，
+该条**不做路径/命令维度的标记**（其余维度照常），并把问题交给
+``find_marks(..., warnings=out)`` 的调用方。
+
+**不崩、不猜**：日志来自外部数据，``metadata`` 可能被手工改过、被旧版本写过、
+或来自一个没按约定返回路径的工具。猜一个路径等于让标记指向错的东西——
+清扫会清掉模型还需要的内容。
 """
 
 from __future__ import annotations
@@ -77,11 +87,17 @@ def normalize_signature(text: str) -> str:
     return " ".join(collapsed.split())
 
 
-def _candidates(events: tuple[LogEvent, ...]) -> list[_Candidate]:
+def _candidates(
+    events: tuple[LogEvent, ...], warnings: list[str] | None = None
+) -> list[_Candidate]:
     """从事件里取出所有**成功**的工具结果作为标记候选。
 
     失败的工具结果不标——错误信息往往是模型下一步的依据
     （它要看到"上次为什么失败"才能改对）。
+
+    Args:
+        warnings: 传入列表时，畸形的 ``metadata`` 会往里追加一条可读警告。
+            缺省 ``None`` 表示调用方不关心（静默跳过）。
     """
     result: list[_Candidate] = []
     for event in events:
@@ -91,10 +107,27 @@ def _candidates(events: tuple[LogEvent, ...]) -> list[_Candidate]:
         if block.is_error:
             continue
         metadata = block.metadata or {}
+
         raw_path = metadata.get("path")
         path = raw_path if isinstance(raw_path, Path) else None
+        if raw_path is not None and path is None and warnings is not None:
+            warnings.append(
+                f"seq={event.seq} 的 metadata['path'] 不是 Path"
+                + f"（实际为 {type(raw_path).__name__}），该条不做路径维度的标记"
+            )
+
         raw_command = metadata.get("command")
         command = raw_command if isinstance(raw_command, str) and raw_command else None
+        if (
+            raw_command is not None
+            and command is None
+            and warnings is not None
+        ):
+            warnings.append(
+                f"seq={event.seq} 的 metadata['command'] 不是非空 str"
+                + f"（实际为 {type(raw_command).__name__}），该条不做命令维度的标记"
+            )
+
         result.append(
             _Candidate(
                 seq=event.seq,
@@ -122,14 +155,16 @@ def _mark(
     )
 
 
-def find_marks(events: tuple[LogEvent, ...]) -> tuple[ContextMarkedEvent, ...]:
+def find_marks(
+    events: tuple[LogEvent, ...], *, warnings: list[str] | None = None
+) -> tuple[ContextMarkedEvent, ...]:
     """从事件序列算出全部标记（**不写日志**，纯函数）。
 
     返回的标记按 ``target_seq`` 升序，且**同一目标只标一次**——
     一个目标既被 superseded 又被 duplicate 时，只保留优先级最高的那条
     （优先级见 ADR-0014 决定 3：已被取代 > 重复 > 相似 > 旧的）。
     """
-    candidates = _candidates(events)
+    candidates = _candidates(events, warnings)
     marks: dict[int, ContextMarkedEvent] = {}
     # 同一目标可能被多类规则命中：按优先级保留最高的那条。
     priority = {"superseded": 0, "stale": 1, "duplicate": 2, "similar": 3}
@@ -225,12 +260,16 @@ def find_marks(events: tuple[LogEvent, ...]) -> tuple[ContextMarkedEvent, ...]:
     return tuple(marks[seq] for seq in sorted(marks))
 
 
-def mark_context(log: EventLog, agent_id: str) -> tuple[ContextMarkedEvent, ...]:
+def mark_context(
+    log: EventLog, agent_id: str, *, warnings: list[str] | None = None
+) -> tuple[ContextMarkedEvent, ...]:
     """算出标记并**追加**到日志（幂等：已标记过的目标不重复标）。
 
     Args:
         log: 事件日志（只追加）。
         agent_id: 标记属于哪个智能体。
+        warnings: 传入列表时，畸形的 ``metadata`` 会往里追加一条可读警告
+            （不崩、不猜——见模块文档）。
 
     Returns:
         本次**新追加**的标记事件（已存在的不重复追加）。
@@ -242,7 +281,7 @@ def mark_context(log: EventLog, agent_id: str) -> tuple[ContextMarkedEvent, ...]
         if isinstance(event, ContextMarkedEvent) and event.source == "rule"
     }
     appended: list[ContextMarkedEvent] = []
-    for mark in find_marks(events):
+    for mark in find_marks(events, warnings=warnings):
         if mark.target_seq in existing_targets:
             continue
         stamped = log.append(

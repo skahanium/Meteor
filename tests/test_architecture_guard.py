@@ -142,6 +142,44 @@ def test_context_layer_does_not_depend_on_permission() -> None:
             )
 
 
+def test_context_layer_does_not_depend_on_tools() -> None:
+    """M4：标记与清扫靠结构化原语的 ``metadata["path"]``，但**通过事件**拿，不直接依赖。
+
+    ``context/`` 一旦导入 ``tools/``，日志层就知道了工具怎么实现——
+    换一套原语、改一个工具名都要牵动标记器与活锁检测。
+    反向（tools → context）同样不允许：工具只声明事实，记账走 ``ToolContext.record``。
+    """
+    for file_path in sorted(Path("src/meteor/context").glob("*.py")):
+        for mod in _imports_in_file(file_path):
+            assert not (mod == "meteor.tools" or mod.startswith("meteor.tools.")), (
+                f"架构分层违规：{file_path} 不应导入 tools——路径要从事件里读"
+            )
+    for file_path in sorted(Path("src/meteor/tools").glob("*.py")):
+        for mod in _imports_in_file(file_path):
+            assert not (mod == "meteor.context" or mod.startswith("meteor.context.")), (
+                f"架构分层违规：{file_path} 不应导入 context——记账走 ToolContext.record"
+            )
+
+
+def test_compaction_lives_in_the_assembler_not_the_loop() -> None:
+    """原则 1：压缩决策在装配器里，循环只调 ``assemble()``。
+
+    ``loop.py`` 里出现租金、清扫、活锁或标记就是在循环里做压缩决策——
+    那正是 M4 计划"明确不做"的第一条。
+    """
+    source = Path("src/meteor/agent/loop.py").read_text(encoding="utf-8")
+    for forbidden in (
+        "sweep",
+        "project_rent",
+        "mark_context",
+        "livelock",
+        "CompactionSummaryEvent",
+        "CompactionPausedEvent",
+        "ContextMarkedEvent",
+    ):
+        assert forbidden not in source, f"loop.py 不应出现压缩逻辑：{forbidden}"
+
+
 def test_tools_layer_uses_permission_but_not_the_reverse() -> None:
     """解耦地图 #4：管道依赖权限模块（这是明确允许的耦合），反向不允许。"""
     pipeline = Path("src/meteor/tools/pipeline.py")

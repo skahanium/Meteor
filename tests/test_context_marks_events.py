@@ -242,11 +242,12 @@ class TestWhatEntersModelContext:
         for sentinel in ("MARK_REASON_SENTINEL", "SENTINEL_PATH", "context_marked"):
             assert sentinel not in dumped, f"标记泄漏进模型上下文：{sentinel}"
 
-    def test_summary_does_not_yet_enter_context_but_is_recorded(self) -> None:
-        """摘要**目前**还没被投影进上下文——那是 M4-4 的活。
+    def test_summary_enters_context_as_harness_message(self) -> None:
+        """摘要**必须让模型知道**（ADR-0014 的共同原则，M4-4 已实现）。
 
-        这条用例记录现状，防止有人误以为已经实现；同时它锁住一个事实：
-        摘要事件本身完好地存在于日志里，M4-4 可以随时读它。
+        模型不知道自己的历史被清掉了，就会重读被清掉的文件——
+        **这正是活锁的起点**（2612.29384 实测六个 harness 里四个转到超时）。
+        摘要以 ``HarnessMessageEvent`` 的形式追加在末尾（原则 4：只追加）。
         """
         from meteor.types import AgentSpec, Boundary
 
@@ -260,13 +261,28 @@ class TestWhatEntersModelContext:
             [{"role": m.role, "text": m.text} for m in request.messages],
             ensure_ascii=False, default=str,
         )
-        # M4-4 之前：摘要还没进上下文
-        assert "SWEEP_REASON_SENTINEL" not in dumped
-        # 但事件完好地躺在日志里，M4-4 能读到
-        assert any(
-            isinstance(e, CompactionSummaryEvent) and e.reason == "SWEEP_REASON_SENTINEL"
-            for e in log.all_events()
+        assert "SWEEP_REASON_SENTINEL" in dumped, "摘要必须让模型知道"
+        assert "上下文已压缩" in dumped
+        # 以 harness 声音出现（原理 02 规律 4 的"第三个声音"）
+        assert any(m.role == "harness" for m in request.messages)
+
+    def test_summary_can_be_turned_off_for_comparison(self) -> None:
+        """关掉压缩开关能对比"压缩前后"的请求差异（调试用）。"""
+        from meteor.types import AgentSpec, Boundary
+
+        log = InMemoryLog()
+        log.append(UserMessageEvent(agent_id="root", message=Message.user("看看目录")))
+        log.append(summary(reason="SWEEP_REASON_SENTINEL"))
+
+        spec = AgentSpec(name="root", model="m", boundary=Boundary(workspace=Path("/tmp")))
+        request = DefaultContextAssembler(apply_compaction=False).assemble(
+            log, "root", spec, ()
         )
+        dumped = json.dumps(
+            [{"role": m.role, "text": m.text} for m in request.messages],
+            ensure_ascii=False, default=str,
+        )
+        assert "SWEEP_REASON_SENTINEL" not in dumped
 
     def test_mark_and_summary_are_distinguished_in_docs(self) -> None:
         """两者的文档字符串必须写明待遇不同——防止后人照搬错。"""

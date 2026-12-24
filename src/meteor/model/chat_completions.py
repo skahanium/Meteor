@@ -8,6 +8,9 @@
    在收到 ``[DONE]`` 后合并 ``finish_reason`` 与 ``usage`` 产出唯一的 ``MessageDone``；
 3. **缓存用量归一化**：兼容 OpenAI ``prompt_tokens_details.cached_tokens`` 与
    DeepSeek ``prompt_cache_hit_tokens`` / ``prompt_cache_miss_tokens``；
+   **显式缓存断点（``ModelRequest.cache_breakpoints``）本适配器不支持**——
+   Chat Completions 协议里没有这个字段，DeepSeek 只做隐式前缀缓存。
+   读到它时**静默忽略**（见 ``build_payload`` 的注释），不报错、不假装生效；
 4. **全链路协作取消**：连接建立与逐行读取均与 ``CancelToken.wait()`` 竞争，
    取消后立即关闭 HTTP 流并抛出 ``CancelError``；
 5. **回环绕过代理**：访问 ``127.0.0.1`` / ``localhost`` / ``::1`` 时自动 ``trust_env=False``，
@@ -196,6 +199,18 @@ def build_payload(
 
     if cache_key_field and request.cache_key:
         payload[cache_key_field] = request.cache_key
+
+    # M4-7：``ModelRequest.cache_breakpoints`` 由装配器在稳定前缀末尾填好，
+    # 但**本适配器不支持显式断点**——Chat Completions 协议没有这个字段，
+    # DeepSeek 只做隐式前缀缓存（前缀逐字不变即命中，由厂商自己判定）。
+    #
+    # 所以这里**显式读一次然后忽略**：读是为了让"有人填了断点"这件事在代码里可见，
+    # 忽略是因为传过去也没有任何效果。**不报错**——上层填断点是为了将来接入
+    # Anthropic 等支持显式断点的厂商，本适配器不该因为一个用不上的字段拒绝请求。
+    #
+    # 接入支持显式断点的厂商时，在**那个**适配器里把它映射成对方的字段即可；
+    # 这里刻意不写"透传"，那会让请求带上一个对方不认识的字段。
+    _ = request.cache_breakpoints
 
     return payload
 

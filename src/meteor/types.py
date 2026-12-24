@@ -69,6 +69,8 @@ __all__ = [
     "SideEffectEvent",
     "ContextMarkedEvent",
     "CompactionSummaryEvent",
+    "CompactionPausedEvent",
+    "SweepRequestedEvent",
     "TextDeltaEvent",
     "ReasoningDeltaEvent",
     "LogEvent",
@@ -90,7 +92,7 @@ PermissionVerdict = Literal["allow", "deny", "ask", "error"]
 #: 副作用种类。``reversible`` 留给 M5 的快照 / undo。
 SideEffectKind = Literal["file_write", "file_edit", "process_spawn"]
 #: 标记种类（ADR-0014 决定 1 的四类死内容）。
-MarkKind = Literal["superseded", "stale", "duplicate", "similar"]
+MarkKind = Literal["superseded", "stale", "duplicate", "similar", "explicit"]
 #: 标记来源——**2×2 实验的第二个变量就靠它区分**（规则标记 vs 模型显式标记）。
 MarkSource = Literal["rule", "model"]
 SandboxMode = Literal["read-only", "workspace-write", "danger-full-access"]
@@ -584,6 +586,59 @@ class CompactionSummaryEvent(BaseEvent):
 
 
 @dataclass(frozen=True, kw_only=True)
+class CompactionPausedEvent(BaseEvent):
+    """活锁命中后写入的"暂停清扫"标记（M4-5 / ADR-0014 决定 4）。
+
+    压缩会诱发自诱导活锁：压缩丢掉模型需要的文件 → 模型重读 → 又触发压缩
+    → 丢掉另一个文件 → 无限循环（2612.29384 实测六个已发布 harness 里四个转到超时）。
+    命中后必须**暂停清扫**，否则每一轮都在重复同一个循环。
+
+    **暂停必须落日志**：放内存会在恢复会话后丢失，而"恢复后接着烧同一个活锁"
+    正是要防的事。读侧只需要拿 ``until_turn`` 与当前用户轮次比一下就知道是否仍生效。
+
+    三个容易踩的点：
+
+    * ``summary_seq`` 指向**诱发这次重读的那次清扫**（一条 ``CompactionSummaryEvent``），
+      用来去重——同一次清扫的同一个路径只提示一次，不刷屏；
+    * ``paths`` 是被重读的路径，只认 ``read_file`` 的 ``metadata["path"]`` **精确匹配**；
+      ``bash`` 绕道读（``sed`` / ``python -c``）追踪不到，这是诚实的盲区；
+    * ``until_turn`` 按**用户轮次**算（不按 step）：暂停到该轮结束，
+      下一条用户消息到来即自动失效——所以**不会永久卡死**。
+
+    本事件**不投影进模型上下文**——给模型看的是那条 ``HarnessMessageEvent`` 提示
+    （原理 02 规律 4 的"第三个声音"），暂停标记本身是给清扫器看的内部信号。
+    """
+
+    event_type: ClassVar[str] = "compaction_paused"
+
+    summary_seq: int
+    paths: tuple[Path, ...]
+    reason: str
+    until_turn: int
+
+
+@dataclass(frozen=True, kw_only=True)
+class SweepRequestedEvent(BaseEvent):
+    """模型**请求**清扫某些条目（M4-4 的"模型自管"触发）。
+
+    **它只是一个请求，不是结果**：真正扫哪几条由装配器的 ``sweep_context()`` 判定——
+    不存在的序号、暂停期间的清扫都不会兑现。
+    工具不能绕过判定直接清，否则活锁防护形同虚设。
+
+    **不要求先标记**：模型自己点名就是它的判断。``model_self`` 的定义是"模型自己管"，
+    框架再要求"必须先 mark_context"就等于替模型管了一半。
+
+    本事件**不投影进模型上下文**：模型的意图已经在它的工具调用里，
+    真正要告诉模型的是之后那条 ``CompactionSummaryEvent``（"你的历史被清掉了什么"）。
+    """
+
+    event_type: ClassVar[str] = "sweep_requested"
+
+    requested_seqs: tuple[int, ...]
+    reason: str = ""
+
+
+@dataclass(frozen=True, kw_only=True)
 class TextDeltaEvent(BaseEvent):
     """前端实时渲染用的文本增量事件（不落持久化日志）。"""
 
@@ -614,6 +669,8 @@ LogEvent = (
     | SideEffectEvent
     | ContextMarkedEvent
     | CompactionSummaryEvent
+    | CompactionPausedEvent
+    | SweepRequestedEvent
 )
 
 #: 核心发往前端的全部事件联合类型（持久化事件 + 流式增量事件）。
@@ -782,6 +839,8 @@ EVENT_REGISTRY: dict[str, type[LogEvent]] = {
         SideEffectEvent,
         ContextMarkedEvent,
         CompactionSummaryEvent,
+        CompactionPausedEvent,
+        SweepRequestedEvent,
     )
 }
 
@@ -879,7 +938,8 @@ def event_from_dict(row: Any) -> LogEvent:
     elif cls is ContextMarkedEvent:
         kwargs["target_seq"] = _require_int(row, "target_seq", raw_type)
         kwargs["kind"] = _require_choice(
-            row, "kind", raw_type, ("superseded", "stale", "duplicate", "similar")
+            row, "kind", raw_type,
+            ("superseded", "stale", "duplicate", "similar", "explicit"),
         )
         kwargs["reason"] = _require_str(row, "reason", raw_type)
         kwargs["paths"] = _require_path_tuple(row, "paths", raw_type)
@@ -897,6 +957,19 @@ def event_from_dict(row: Any) -> LogEvent:
         kwargs["saved_tokens_estimate"] = _optional_int(
             row, "saved_tokens_estimate", raw_type, 0
         )
+    elif cls is CompactionPausedEvent:
+        kwargs["summary_seq"] = _require_int(row, "summary_seq", raw_type)
+        kwargs["paths"] = _require_path_tuple(row, "paths", raw_type)
+        kwargs["reason"] = _require_str(row, "reason", raw_type)
+        kwargs["until_turn"] = _require_int(row, "until_turn", raw_type)
+    elif cls is SweepRequestedEvent:
+        kwargs["requested_seqs"] = _require_int_tuple(row, "requested_seqs", raw_type)
+        reason = row.get("reason", "")
+        if not isinstance(reason, str):
+            raise ValueError(
+                f"事件 {raw_type!r} 的字段 'reason' 必须是字符串，实际为 {type(reason).__name__}"
+            )
+        kwargs["reason"] = reason
 
     # 未知的多余字段直接报错：日志格式是严格契约，悄悄丢弃等于伪造历史。
     known_fields = {item.name for item in fields(cls)}

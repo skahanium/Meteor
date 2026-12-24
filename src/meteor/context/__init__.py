@@ -8,8 +8,17 @@
 
 from meteor.context.assembler import (
     DEFAULT_IDENTITY_PROMPT,
+    CompactingAssembler,
     ContextAssembler,
     DefaultContextAssembler,
+)
+from meteor.context.livelock import (
+    DEFAULT_WITHIN_TURNS,
+    LivelockHit,
+    active_pauses,
+    check_livelock,
+    detect_livelock,
+    is_paused,
 )
 from meteor.context.audit import AuditSummary, project_audit
 from meteor.context.marks import find_marks, mark_context, normalize_signature
@@ -25,6 +34,20 @@ from meteor.context.log import (
     read_events_readonly,
 )
 from meteor.context.recovery import validate_log
+from meteor.context.sweep import (
+    DEFAULT_CACHE_READ_RATIO,
+    RentEntry,
+    RentLedger,
+    SweepDecision,
+    SweepTrigger,
+    pending_model_requests,
+    plan_sweep,
+    project_rent,
+    should_sweep,
+    sweep_context,
+    sweepable_seqs,
+    swept_seqs_from,
+)
 
 __all__ = [
     "EventLog",
@@ -42,9 +65,28 @@ __all__ = [
     "DEFAULT_IDENTITY_PROMPT",
     "ContextAssembler",
     "DefaultContextAssembler",
+    "CompactingAssembler",
     "AuditSummary",
     "project_audit",
     "find_marks",
     "mark_context",
     "normalize_signature",
+    "RentEntry",
+    "RentLedger",
+    "SweepDecision",
+    "SweepTrigger",
+    "DEFAULT_CACHE_READ_RATIO",
+    "project_rent",
+    "should_sweep",
+    "swept_seqs_from",
+    "sweepable_seqs",
+    "pending_model_requests",
+    "plan_sweep",
+    "sweep_context",
+    "LivelockHit",
+    "DEFAULT_WITHIN_TURNS",
+    "detect_livelock",
+    "is_paused",
+    "active_pauses",
+    "check_livelock",
 ]

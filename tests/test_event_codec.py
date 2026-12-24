@@ -29,7 +29,9 @@ from meteor.types import (
     Message,
     PermissionDecisionEvent,
     SideEffectEvent,
+    CompactionPausedEvent,
     CompactionSummaryEvent,
+    SweepRequestedEvent,
     ContextMarkedEvent,
     ReasoningBlock,
     ReasoningDeltaEvent,
@@ -156,6 +158,18 @@ def sample_events() -> list[BaseEvent]:
             paths=(Path("/tmp/workspace/a.py"), Path("/tmp/workspace/b.py")),
             reason="累计租金达到买断价",
             saved_tokens_estimate=1200,
+        ),
+        CompactionPausedEvent(
+            agent_id="root", parent_id=None, seq=14, ts="2026-12-21T10:00:13+00:00",
+            summary_seq=13,
+            paths=(Path("/tmp/workspace/a.py"),),
+            reason="路径 /tmp/workspace/a.py 在清扫（seq=13）后 1 个用户轮次内被 read_file 重读",
+            until_turn=2,
+        ),
+        SweepRequestedEvent(
+            agent_id="root", parent_id=None, seq=15, ts="2026-12-21T10:00:14+00:00",
+            requested_seqs=(3, 5),
+            reason="这两条输出已经用不上了",
         ),
     ]
 
