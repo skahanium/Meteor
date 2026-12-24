@@ -32,7 +32,7 @@
 | `types.py` | 词汇表：内容块、消息、模型请求、事件、智能体规格、边界、预算 | M1 |
 | `cancel.py` | 树形协作取消令牌（沿智能体树与工具任务向下传播） | M1 |
 | `config.py` | 配置加载：CLI > 环境变量 > TOML > 默认值 | M1 |
-| `session.py` | 会话身份与目录约定（`SessionInfo`、`session.json`，工作区之外硬约束） | M2 |
+| `session.py` | 会话身份与目录约定（`SessionInfo`、`session.json`、会话私有临时目录，工作区之外硬约束） | M2（临时目录 M4） |
 | `context/log.py` | 只追加的事件日志接缝（`EventLog`）；M1 内存实现，M2 落盘与恢复/分叉 | M1 起（M2 落盘） |
 | `context/assembler.py` | 日志 → 模型消息的确定性投影；系统提示分段；**成对跳过**被扫内容；`CompactingAssembler` 在此触发标记/活锁检测/清扫（循环不感知）；填 `cache_breakpoints` | M1 起（M4 压缩） |
 | `context/marks.py` | 确定性标记器：四类死内容（已被取代 / 已过期 / 重复 / 相似），零模型调用、零 I/O；畸形 `metadata` 跳过并记警告 | M4 |
@@ -46,7 +46,7 @@
 | `sandbox/` | 边界定义 + 沙箱提供者（三阶段）；M3 只做第 1 级收窄，第 2 级在 M6 | M3 起 |
 | `agent/` | 智能体句柄、事件流、状态快照、核心循环、恢复（`restore_agent`）、分叉（`fork_agent`）；M7 补齐树、委派、消息、预算 | M1 起（M2 恢复/分叉，M7 完整） |
 | `app/` | CLI 入口、会话接线 `session_wiring.py`、JSON 模式、终端 REPL、共享取消辅助 `turn.py` | M1 起（M2 接线） |
-| `testing/` | 假模型服务器 + 抓包 + 重放 | M0 |
+| `testing/` | 假模型服务器 + 抓包 + 重放；M4 的 2×2 压缩实验脚本（`compaction_experiment.py`，可复跑） | M0（M4 实验） |
 
 ## 三、三个关键接口
 
@@ -93,7 +93,13 @@ class Tool:
 
 ```python
 class ContextAssembler(Protocol):
-    def assemble(self, log: SessionLog, view: ViewOptions) -> ModelRequest: ...
+    def assemble(
+        self,
+        log: EventLog,
+        agent_id: str,
+        spec: AgentSpec,
+        tools: tuple[ToolSpec, ...],
+    ) -> ModelRequest: ...
 ```
 
 模型看到的消息序列永远是从日志**投影**出来的，不直接维护（原则 2）。
@@ -211,7 +217,11 @@ src/meteor/
   context/          事件日志接缝 + 上下文投影 + 审计投影
                     + 标记（marks）+ 清扫（sweep）+ 活锁检测（livelock）
     log.py          EventLog 协议、InMemoryLog、FileSessionLog 与只读解析
-    assembler.py    日志 → ModelRequest 的确定性投影
+    assembler.py    日志 → ModelRequest 的确定性投影；CompactingAssembler 触发压缩；
+                    填 cache_breakpoints
+    marks.py        确定性标记器（四类死内容，零模型调用）
+    sweep.py        租金账本、买断判定与清扫摘要
+    livelock.py     压缩后重读检测、harness 提示与暂停
     recovery.py     恢复时的日志不变量校验（validate_log）
     audit.py        权限审计投影（记账四项，给人看不进模型）
     fork.py         分叉点解析（ForkPoint）与只读视图（ForkView）
@@ -222,8 +232,11 @@ src/meteor/
     base.py         Tool / ToolContext / ToolRegistry
     validate.py     手写 JSON Schema 校验器
     truncate.py     输出截断
-    pipeline.py     统一执行管道
+    pipeline.py     统一执行管道（含按类型分档截断与完整输出落盘）
     read_file.py    内置原语：分页读文件
+    write_file.py   内置原语：原子写文件
+    edit_file.py    内置原语：唯一精确匹配编辑
+    context_control.py  上下文控制原语：mark_context / sweep_context
     bash.py         内置原语：执行命令
     shell.py        轻层跨平台 Shell 提供者
   permission/       权限判定、规则集与审批协议（M3 已落地）
@@ -244,7 +257,7 @@ src/meteor/
     turn.py         共享的 Ctrl-C 取消辅助
     json_mode.py    JSON 模式消费者
     repl.py         终端 REPL 消费者
-  testing/          假模型、抓包、重放
+  testing/          假模型、抓包、重放（compaction_experiment.py 为 M4 实验脚本）
 tests/              测试
 docs/               文档
 ```

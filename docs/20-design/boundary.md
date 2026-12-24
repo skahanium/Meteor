@@ -94,6 +94,9 @@
 | Windows | `%LOCALAPPDATA%\meteor\sessions\<id>\` |
 
 目录权限 `0o700`，每个会话一个目录（`events.jsonl` + `session.json`）。
+每个会话还有一个私有临时目录 `<session>/tmp/`（同样 `0o700`，在能力边界内但不含日志）：
+M4-6 把超长工具输出的完整原文落在这里，截断提示里告诉模型路径——模型可读，
+因为它在边界内，不需要人批准。
 这条不靠约定而靠代码执行：`new_session()` 会**主动校验**解析出的会话目录，
 一旦落在工作区之内就抛 `SessionLocationError` 拒绝（典型触发场景是
 `XDG_STATE_HOME` 被指到项目目录里）。

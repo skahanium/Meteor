@@ -56,7 +56,8 @@ Meteor 的清理策略见 [ADR-0014](../20-design/decisions/0014-context-edit-sc
 **标记（marking）**
 认出"这段历史已经没用了"，只往日志追加一条 `context_marked` 事件。
 **标记廉价**：不改写历史、不破坏前缀缓存、零额外模型调用。
-Meteor 的四类确定性标记：已被取代（superseded）、已过期（stale）、重复（duplicate）、相似（similar）。
+Meteor 的四类确定性标记：已被取代（superseded）、已过期（stale）、重复（duplicate）、相似（similar）；
+另有模型显式标记（explicit，`source=model`，由 `mark_context` 工具写入）。
 
 **清扫（sweeping）**
 真正让请求不再带上被标记的内容。**清扫昂贵**：它改写历史中段，

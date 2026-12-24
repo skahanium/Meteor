@@ -5,9 +5,9 @@
 Meteor 是一个学习项目。目标不是做出一个流行的产品，而是把一个 agent harness 的完整体系亲手实现一遍：
 循环、上下文装配、工具、权限、会话日志、多智能体、压缩、沙箱。
 
-> **当前状态：M2（事件日志、恢复与分叉）已完成，即将进入 M3（工具管道与权限）。**
-> 会话自动落盘，可用 `--resume` / `--session <id>` 续写、`--fork-at <N>` 分叉、`--list-sessions` 列出会话。
-> 进度见 [docs/90-roadmap.md](docs/90-roadmap.md)。
+> **当前状态：M4（上下文装配 + 压缩）已完成，下一步进入 M5（可靠性）。**
+> 已具备工具管道与权限审批（M3）、会话落盘 / 恢复 / 分叉（M2）与确定性标记、清扫、
+> 活锁检测、上下文控制原语（M4）。进度见 [docs/90-roadmap.md](docs/90-roadmap.md)。
 
 ## 它是什么
 
@@ -39,8 +39,9 @@ pdm run meteor     # 启动终端 REPL（需设置 DEEPSEEK_API_KEY）
 ## 目录
 
 ```
-src/meteor/        源码（已实现 M0 测试台、M1 最小 harness 与 M2 会话日志：
-                   model / tools / context / agent / app / session）
+src/meteor/        源码（已实现 M0 测试台、M1 最小 harness、M2 会话日志、
+                   M3 工具管道与权限、M4 上下文装配与压缩：
+                   model / permission / tools / context / agent / app / session）
 tests/             测试
 docs/              文档体系
 pyproject.toml     项目与依赖声明

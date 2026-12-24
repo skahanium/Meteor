@@ -70,9 +70,10 @@ swept = swept_seqs_from(events)
 
 | 事件 | 回答什么 |
 |---|---|
-| `context_marked` | **谁被标记了、为什么**（`kind` 是四类死内容里的哪一类、`source` 是规则还是模型） |
+| `context_marked` | **谁被标记了、为什么**（`kind` 是四类确定性标记之一，或 `explicit` 模型显式标记；`source` 区分规则 / 模型） |
 | `compaction_summary` | **清掉了什么、为什么现在扫、涉及哪些路径、保留了哪些**（`reason` 里带租金与买断的具体数字） |
 | `compaction_paused` | **清扫被暂停了**（活锁命中；`until_turn` 说明暂停到第几轮） |
+| `sweep_requested` | **模型请求清扫了哪些条目**（`sweep_context` 工具写入；只是请求，兑现与否看装配器判定） |
 
 被扫的内容**仍在日志里**——压缩只是"投影时跳过"，所以永远可以回溯。
 
@@ -80,12 +81,12 @@ swept = swept_seqs_from(events)
 
 看 `compaction_summary` 有没有出现。没有就是账没算过来：买断费按
 "被扫内容**之后**所有内容"算，中段的小条目几乎扫不动（实测：反复读同一个大文件
-12 次，标记 12 条、清扫 0 次）。想确认账本：
+12 次，标记 11 条、清扫 0 次）。想确认账本：
 
 ```python
 from meteor.context import project_rent
 print(project_rent(log, "root").describe())
-# seq=5 租金=10368 买断=10000 该扫；seq=8 租金=1200 买断=30000 不扫
+# 示例：seq=5 租金=10368 买断=10000 该扫；seq=8 租金=1200 买断=30000 不扫
 ```
 
 ### 3. "清扫为什么停了？"

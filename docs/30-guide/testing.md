@@ -133,7 +133,8 @@ pdm run python -m meteor.testing.capture /tmp/captures.jsonl
 从 X 光片里可以直接读出两条规律：
 
 - **前缀稳定**：第 2、3 次请求中 `[tools]` 与前面已有消息全部标为`旧（前缀）`，缓存命中率达到 82%；
-- **首轮开销在说明书上**：第 1 次请求里 2 个内置原语说明书占 79%，到第 3 次请求被摊薄至 53%。
+- **首轮开销在说明书上**：M1 时点 2 个内置原语占 79%，到第 3 次请求被摊薄至 53%
+  （当前默认注册 6 个工具，说明书固定成本更高——见 [原理 02](../10-concepts/02-context-assembly.md) 的现测数字）。
 
 ## 测试的三个层次
 
@@ -145,6 +146,16 @@ pdm run python -m meteor.testing.capture /tmp/captures.jsonl
 
 写测试时优先考虑纯函数层与假模型集成层——它们在 5 秒内全量跑完且零成本。
 
+## 复跑 M4 的 2×2 压缩实验
+
+```bash
+pdm run python -m meteor.testing.compaction_experiment --all        # 3 个任务 × 4 格
+pdm run python -m meteor.testing.compaction_experiment --cell C --task T3 --json
+```
+
+输出每格的完成率、轮数、估算输入 token、缓存命中、标记数、活锁命中与"本格是否可用于对比"的注记。
+实验数字与结论见 [ADR-0014](../20-design/decisions/0014-context-edit-scheduling.md)。
+
 ## 架构守卫与回归测试
 
 | 文件 | 守住什么 |
@@ -152,6 +163,9 @@ pdm run python -m meteor.testing.capture /tmp/captures.jsonl
 | `tests/test_architecture_guard.py` | 分层单向依赖；业务代码只有 `model/` 能导入 `httpx`；前端不碰核心私有属性 |
 | `tests/test_agent_loop.py` | 原则 1 的 300 行硬上限、取消与截断下的 `tool_call_id` 配对、预算上限 |
 | `tests/test_m1_review_fixes.py` | M1 复盘发现的六处缺陷（监听器故障隔离、序号唯一、工具返回契约等）的回归 |
+| `tests/test_m4_fault_injection.py` | M4 压缩链路六格故障注入（畸形 metadata、账本重放、悬空 id、空 paths、空日志、确定性守卫） |
+| `tests/test_sweep_rent.py` / `test_livelock_*.py` / `test_context_control_tools.py` | M4 清扫、活锁、模型自管与默认接线的回归 |
+| `tests/test_truncation_policy.py` | M4-6 三档截断、完整输出落盘，以及真实循环接入分档的回归 |
 
 ## 前端监听器崩溃不会影响核心
 

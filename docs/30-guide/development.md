@@ -128,8 +128,10 @@ Meteor/
 pdm run pytest -v tests/test_architecture_guard.py
 ```
 
-它目前有 **12 条**，检查这些事：各层只向下依赖（`types` / `cancel` 不导入任何内部模块，
+它目前有 **14 条**，检查这些事：各层只向下依赖（`types` / `cancel` 不导入任何内部模块，
 `model` / `tools` / `context` 互不越权，`agent` 不依赖 `app`）、
+**`context/` 与 `tools/` 互不依赖**（路径信息从事件 metadata 读，记账走 `ToolContext`）、
+**压缩逻辑不得出现在 `loop.py`**（标记 / 清扫 / 活锁只在装配器里）、
 业务代码中只有 `model/` 允许导入 `httpx`（原则 5：所有外部通信走一个门）、
 前端渲染器不访问核心私有属性（ADR-0011）、
 **`permission/` 只依赖 `types.py`**（判定器谁都不认识才能被单独测试）、
