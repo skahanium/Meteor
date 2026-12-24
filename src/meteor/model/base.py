@@ -27,11 +27,22 @@ class ModelError(Exception):
 
 
 class ModelHTTPError(ModelError):
-    """模型端点返回了非 2xx HTTP 状态码（如 401 / 429 / 500）。"""
+    """模型端点返回了非 2xx HTTP 状态码（如 401 / 429 / 500）。
 
-    def __init__(self, status_code: int, body: Any, message: str | None = None) -> None:
+    ``headers`` 保留响应头（大小写按服务端原样），供重试策略读取 ``Retry-After``。
+    默认空字典，旧调用方无需改动。
+    """
+
+    def __init__(
+        self,
+        status_code: int,
+        body: Any,
+        message: str | None = None,
+        headers: dict[str, str] | None = None,
+    ) -> None:
         self.status_code = status_code
         self.body = body
+        self.headers: dict[str, str] = dict(headers) if headers else {}
         detail = message or _extract_error_message(body) or f"HTTP {status_code}"
         super().__init__(f"模型请求失败（HTTP {status_code}）：{detail}")
 

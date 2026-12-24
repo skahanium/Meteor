@@ -274,6 +274,14 @@ def _decode_error_body(raw: bytes) -> Any:
         return text
 
 
+def _response_headers(response: httpx.Response) -> dict[str, str]:
+    """把响应头转成普通字典，保留服务端原始大小写（供 ``Retry-After`` 读取）。"""
+    return {
+        key.decode("latin-1"): value.decode("latin-1")
+        for key, value in response.headers.raw
+    }
+
+
 class ChatCompletionsProvider:
     """基于 ``httpx.AsyncClient`` 的 Chat Completions 流式提供者。"""
 
@@ -353,7 +361,11 @@ class ChatCompletionsProvider:
             cancel.raise_if_cancelled()
             if response.status_code >= 400:
                 raw_body = await _await_or_cancel(response.aread(), cancel)
-                raise ModelHTTPError(response.status_code, _decode_error_body(raw_body))
+                raise ModelHTTPError(
+                    response.status_code,
+                    _decode_error_body(raw_body),
+                    headers=_response_headers(response),
+                )
 
             finish_reason: str | None = None
             usage = Usage()

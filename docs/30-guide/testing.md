@@ -55,20 +55,33 @@ with FakeModel(script) as fake:              # 端口由操作系统分配
 
 `finish_reason` 不写时自动推导：有工具调用是 `tool_calls`，否则是 `stop`。
 
-### 五种故障
+### 九种故障
 
 用来测 harness 的容错。写作 `{"type": "fault", "fault": "<名字>"}`：
 
 | 故障 | 模拟什么 | 哪个阶段用 |
 |---|---|---|
-| `timeout` | 挂住不回，调用方必须自己超时放弃 | M5 重试与超时 |
-| `http_error` | 返回指定状态码（`status`）与响应体（`body`） | M5 重试与退避 |
+| `timeout` | 挂住不回，调用方必须自己超时放弃（`seconds` 可配） | M5 重试与超时 |
+| `http_error` | 返回指定状态码（`status`）、响应体（`body`）与响应头（`headers`） | M5 重试与退避 |
 | `empty_reply` | 200 但内容为空、也没有工具调用 | M5 空回复重试 |
-| `truncated` | `finish_reason=length` 且工具参数是残缺 JSON | M5 截断保护 |
-| `malformed_stream` | SSE 流里混入非 JSON 的垃圾行 | M5 流式解析容错 |
+| `truncated` | `finish_reason=length` 且工具参数是残缺 JSON（`tool_name` / `arguments_raw` 可配） | M5 截断保护 |
+| `malformed_stream` | SSE 流里混入非 JSON 的垃圾行；`stream=False` 时返回 200 的非 JSON 响应体 | M5 流式解析容错 |
+| `stream_cut` | 流提前结束：先产出一个文本分片，然后不发 `finish_reason` 也不发 `[DONE]` 就关流 | M5 断流重试 / 已产出 delta 不重试 |
+| `empty_stream` | 空流：200 的 SSE 响应零 chunk 就关流 | M5 空流处理 |
+| `connection_reset` | 发完响应头与首个分片后连接被截断（`Content-Length` 不匹配） | M5 连接中断重试 |
+| `retry_after` | 429 + `Retry-After` 响应头（`status` / `headers` / `body` 可配，默认 `Retry-After: 1`） | M5 退避读取响应头 |
 
-`empty_reply` 与 `truncated` 会遵循请求的 `stream` 标志（`stream=True` 时走真实 SSE 分片返回），
-可直接测试流式循环的空回复重试与截断保护。
+`empty_reply` / `truncated` / `malformed_stream` 会遵循请求的 `stream` 标志
+（`stream=True` 时走真实 SSE 分片返回），可直接测试流式循环的空回复重试与截断保护。
+
+**`times`：同一故障连续 N 次**。故障项可带 `{"times": 2}`，解析时展开成连续 N 条
+同样的故障——重试测试用它造"前 N 次失败后成功"的场景。
+
+**故障也抓包**：抓包的 `reply` 记录 `{"fault": "...", ...}`，新故障的参数
+（`status` / `headers` / `tool_name` / `arguments_raw`）都会保留，供剧本导出往返。
+
+**响应头契约**：`ModelHTTPError.headers` 保留服务端响应头（`Retry-After` 可读），
+供 M5 重试策略决定退避延迟。
 
 **剧本耗尽会返回 500**（`script_exhausted`），而不是悄悄给空回复——测试应该大声失败。
 
@@ -114,7 +127,8 @@ roundtrip_check(captures, script)       # 这份剧本和抓包对得上吗
 ```
 
 导出时 `arguments` 保持字符串形式（与 API 一致，往返无损）；
-`stop` 与 `tool_calls` 是推导出来的，不写进剧本；`length` 以及故障参数（`status` / `seconds` / `body`）必须保留。
+`stop` 与 `tool_calls` 是推导出来的，不写进剧本；`length` 以及故障参数
+（`status` / `seconds` / `body` / `headers` / `tool_name` / `arguments_raw`）必须保留。
 `roundtrip_check` 会完整核对文本、工具调用（含 `id` / `name` / `arguments`）、`finish_reason` 与故障参数。
 
 **自检的价值**：剧本改了但抓包没重跑（或反之）时，它能报出来。

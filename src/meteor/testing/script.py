@@ -17,12 +17,17 @@
 剧本格式——故障（用来测 harness 的容错）::
 
     {"type": "fault", "fault": "timeout", "seconds": 5}
-    {"type": "fault", "fault": "http_error", "status": 429}
+    {"type": "fault", "fault": "http_error", "status": 429, "headers": {"Retry-After": "1"}}
     {"type": "fault", "fault": "empty_reply"}
     {"type": "fault", "fault": "truncated"}
     {"type": "fault", "fault": "malformed_stream"}
+    {"type": "fault", "fault": "stream_cut"}
+    {"type": "fault", "fault": "empty_stream"}
+    {"type": "fault", "fault": "connection_reset"}
+    {"type": "fault", "fault": "retry_after"}
 
-五种故障模拟什么、哪个阶段用，见 `docs/30-guide/testing.md`。
+九种故障模拟什么、哪个阶段用，见 `docs/30-guide/testing.md`。
+故障项可带 ``"times": N``：解析时展开成连续 N 条同样的故障（重试测试用）。
 
 导出与自检：从抓包反推剧本（`export_script`），并检查往返有没有信息损失
 （`roundtrip_check`）。M0 产出的场景因此能被 M1 的循环直接复用。
@@ -41,8 +46,24 @@ class ScriptExhausted(RuntimeError):
     """剧本用完了：收到的请求比剧本里的条目多。"""
 
 
-#: 五种故障的名字。
-FAULTS = ("timeout", "http_error", "empty_reply", "truncated", "malformed_stream")
+#: 九种故障的名字。
+FAULTS = (
+    "timeout",
+    "http_error",
+    "empty_reply",
+    "truncated",
+    "malformed_stream",
+    "stream_cut",
+    "empty_stream",
+    "connection_reset",
+    "retry_after",
+)
+
+#: truncated 故障默认的残缺参数（未闭合的 JSON 字符串）。
+DEFAULT_TRUNCATED_ARGUMENTS = '{"command": "ls -1 && wc'
+
+#: retry_after 故障默认的响应头。
+DEFAULT_RETRY_AFTER_HEADERS: dict[str, str] = {"Retry-After": "1"}
 
 
 @dataclass(frozen=True)
@@ -51,15 +72,33 @@ class FaultStep:
 
     Attributes:
         fault: 故障类型，取值见 FAULTS。
-        status: 仅 http_error 用——返回的 HTTP 状态码。
+        status: 仅 http_error / retry_after 用——返回的 HTTP 状态码。
         seconds: 仅 timeout 用——挂住多久（秒）。
         body: 仅 http_error 用——响应体；为 None 时用默认错误体。
+        headers: 仅 http_error / retry_after 用——响应头（如 ``Retry-After``）。
+        times: 仅解析时用——展开成连续 N 条同样的故障（解析产物里恒为 1）。
+        tool_name / arguments_raw: 仅 truncated 用——残缺工具调用的名称与参数。
     """
 
     fault: str
     status: int = 500
     seconds: float = 30.0
     body: dict[str, Any] | None = None
+    headers: dict[str, str] | None = None
+    times: int = 1
+    tool_name: str = "bash"
+    arguments_raw: str = DEFAULT_TRUNCATED_ARGUMENTS
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.times, int) or isinstance(self.times, bool) or self.times < 1:
+            raise ValueError(f"times 必须是正整数，实际为 {self.times!r}")
+        if self.headers is not None:
+            object.__setattr__(self, "headers", dict(self.headers))
+        if self.fault == "retry_after":
+            if self.status == 500:
+                object.__setattr__(self, "status", 429)
+            if self.headers is None:
+                object.__setattr__(self, "headers", dict(DEFAULT_RETRY_AFTER_HEADERS))
 
 
 @dataclass(frozen=True)
@@ -133,14 +172,25 @@ def parse_script(raw: Any) -> list[ScriptStep | FaultStep]:
             body = item.get("body")
             if body is not None and not isinstance(body, dict):
                 raise ValueError(f"剧本第 {index + 1} 项的 body 必须是对象")
-            steps.append(
-                FaultStep(
-                    fault=name,
-                    status=int(item.get("status", 500)),
-                    seconds=float(item.get("seconds", 30.0)),
-                    body=body,
-                )
+            headers = item.get("headers")
+            if headers is not None and not (
+                isinstance(headers, dict)
+                and all(isinstance(k, str) and isinstance(v, str) for k, v in headers.items())
+            ):
+                raise ValueError(f"剧本第 {index + 1} 项的 headers 必须是字符串到字符串的对象")
+            times = item.get("times", 1)
+            if not isinstance(times, int) or isinstance(times, bool) or times < 1:
+                raise ValueError(f"剧本第 {index + 1} 项的 times 必须是正整数")
+            fault_step = FaultStep(
+                fault=name,
+                status=int(item.get("status", 429 if name == "retry_after" else 500)),
+                seconds=float(item.get("seconds", 30.0)),
+                body=body,
+                headers=dict(headers) if headers is not None else None,
+                tool_name=str(item.get("tool_name", "bash")),
+                arguments_raw=str(item.get("arguments_raw", DEFAULT_TRUNCATED_ARGUMENTS)),
             )
+            steps.extend(fault_step for _ in range(times))
             continue
         if "type" in item and item["type"] != "reply":
             raise ValueError(f"剧本第 {index + 1} 项的类型 {item['type']!r} 本版本尚未支持")
@@ -203,6 +253,12 @@ def export_script(captures: list[Any]) -> list[dict[str, Any]]:
                 fault_step["seconds"] = reply["seconds"]
             if "body" in reply and reply["body"] is not None:
                 fault_step["body"] = reply["body"]
+            if "headers" in reply and reply["headers"] is not None:
+                fault_step["headers"] = reply["headers"]
+            if "tool_name" in reply and reply["tool_name"] is not None:
+                fault_step["tool_name"] = reply["tool_name"]
+            if "arguments_raw" in reply and reply["arguments_raw"] is not None:
+                fault_step["arguments_raw"] = reply["arguments_raw"]
             exported.append(fault_step)
             continue
 
@@ -281,7 +337,7 @@ def roundtrip_check(
             if fault != step.fault:
                 problems.append(f"第 {position} 条：故障 {fault!r} 往返后变成 {step.fault!r}")
                 continue
-            if step.fault == "http_error":
+            if step.fault in ("http_error", "retry_after"):
                 if "status" in reply and int(reply["status"]) != step.status:
                     problems.append(
                         f"第 {position} 条：故障状态码 {reply['status']!r} 往返后变成 {step.status!r}"
@@ -290,10 +346,23 @@ def roundtrip_check(
                     problems.append(
                         f"第 {position} 条：故障响应体 {reply.get('body')!r} 往返后变成 {step.body!r}"
                     )
+                if "headers" in reply and reply.get("headers") != step.headers:
+                    problems.append(
+                        f"第 {position} 条：响应头 {reply.get('headers')!r} 往返后变成 {step.headers!r}"
+                    )
             elif step.fault == "timeout":
                 if "seconds" in reply and float(reply["seconds"]) != step.seconds:
                     problems.append(
                         f"第 {position} 条：超时秒数 {reply['seconds']!r} 往返后变成 {step.seconds!r}"
+                    )
+            elif step.fault == "truncated":
+                if "tool_name" in reply and reply.get("tool_name") != step.tool_name:
+                    problems.append(
+                        f"第 {position} 条：截断工具名 {reply.get('tool_name')!r} 往返后变成 {step.tool_name!r}"
+                    )
+                if "arguments_raw" in reply and reply.get("arguments_raw") != step.arguments_raw:
+                    problems.append(
+                        f"第 {position} 条：截断参数 {reply.get('arguments_raw')!r} 往返后变成 {step.arguments_raw!r}"
                     )
             continue
         if fault is not None:

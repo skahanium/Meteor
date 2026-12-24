@@ -135,12 +135,17 @@ def build_usage(
 def _fault_record(step: FaultStep) -> dict[str, Any]:
     """构造写入抓包的故障记录（保留参数以便剧本无损往返）。"""
     record: dict[str, Any] = {"fault": step.fault}
-    if step.fault == "http_error":
+    if step.fault in ("http_error", "retry_after"):
         record["status"] = step.status
         if step.body is not None:
             record["body"] = step.body
+        if step.headers is not None:
+            record["headers"] = dict(step.headers)
     elif step.fault == "timeout":
         record["seconds"] = step.seconds
+    elif step.fault == "truncated":
+        record["tool_name"] = step.tool_name
+        record["arguments_raw"] = step.arguments_raw
     return record
 
 
@@ -342,16 +347,24 @@ def _make_handler(fake: FakeModel) -> type[BaseHTTPRequestHandler]:
 
         # -- 两种响应方式 ---------------------------------------------------- #
 
-        def _send_json(self, status: int, body: dict[str, Any]) -> None:
+        def _send_json(
+            self,
+            status: int,
+            body: dict[str, Any],
+            headers: dict[str, str] | None = None,
+        ) -> None:
             data = json.dumps(body, ensure_ascii=False).encode("utf-8")
             self.send_response(status)
+            if headers:
+                for key, value in headers.items():
+                    self.send_header(key, value)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             self.wfile.write(data)
 
         def _send_fault(self, step: FaultStep, request: dict[str, Any]) -> None:
-            """按故障类型返回（empty_reply / truncated 遵循请求的 stream 标志）。"""
+            """按故障类型返回（empty_reply / truncated / malformed_stream 遵循请求的 stream 标志）。"""
             try:
                 if step.fault == "timeout":
                     # 挂住不回：调用方必须在超时后自己放弃；服务器停止时立即唤醒。
@@ -362,7 +375,13 @@ def _make_handler(fake: FakeModel) -> type[BaseHTTPRequestHandler]:
                     body = step.body or {
                         "error": {"message": f"HTTP {step.status}", "type": "fake_error"}
                     }
-                    self._send_json(step.status, body)
+                    self._send_json(step.status, body, headers=step.headers)
+                elif step.fault == "retry_after":
+                    # 限流：429 带 Retry-After 响应头（默认 1 秒，可配 status/headers/body）。
+                    body = step.body or {
+                        "error": {"message": f"HTTP {step.status}", "type": "rate_limited"}
+                    }
+                    self._send_json(step.status, body, headers=step.headers)
                 elif step.fault == "empty_reply":
                     # 完成正常，但内容为空、也没有工具调用。
                     reply = _envelope(request, {"role": "assistant", "content": ""}, "stop", {})
@@ -379,7 +398,10 @@ def _make_handler(fake: FakeModel) -> type[BaseHTTPRequestHandler]:
                             {
                                 "id": "call_truncated",
                                 "type": "function",
-                                "function": {"name": "bash", "arguments": '{"command": "ls -1 && wc'},
+                                "function": {
+                                    "name": step.tool_name,
+                                    "arguments": step.arguments_raw,
+                                },
                             }
                         ],
                     }
@@ -389,10 +411,34 @@ def _make_handler(fake: FakeModel) -> type[BaseHTTPRequestHandler]:
                     else:
                         self._send_json(200, reply)
                 elif step.fault == "malformed_stream":
-                    # SSE 流里混入非 JSON 的垃圾行，测 harness 的流式解析容错。
+                    # stream=True：SSE 流里混入非 JSON 的垃圾行，测解析容错；
+                    # stream=False：200 但响应体不是合法 JSON，行为明确（不是悄悄正常）。
+                    if request.get("stream"):
+                        self._send_response_head_stream()
+                        self._write_event("这不是 JSON")
+                        self._write_done()
+                    else:
+                        self._send_raw_json(200, b"\xe8\xbf\x99\xe4\xb8\x8d\xe6\x98\xaf JSON")
+                elif step.fault == "stream_cut":
+                    # 流提前结束：先产出 role + 一段文本，然后既没有 finish_reason
+                    # 也没有 [DONE] 就关流——适配器应抛 "提前结束" 的 ModelStreamError。
                     self._send_response_head_stream()
-                    self._write_event("这不是 JSON")
-                    self._write_done()
+                    self._write_chunk(reply_id="chatcmpl-fake-fault", model="fake-model",
+                                      delta={"role": "assistant", "content": ""})
+                    self._write_chunk(reply_id="chatcmpl-fake-fault", model="fake-model",
+                                      delta={"content": "半截"})
+                elif step.fault == "empty_stream":
+                    # 空流：200 的 SSE 响应，一个 chunk 都不发就关流——
+                    # 适配器应抛 "为空" 的 ModelStreamError。
+                    self._send_response_head_stream()
+                elif step.fault == "connection_reset":
+                    # 断连：发了响应头和 role 分片（还没产出任何事件）后直接断连接，
+                    # 客户端读下一条时会遇到连接错误。
+                    self._send_reset_head_stream()
+                    self._write_chunk(reply_id="chatcmpl-fake-fault", model="fake-model",
+                                      delta={"role": "assistant", "content": ""})
+                    self.wfile.flush()
+                    self.close_connection = True
                 else:  # parse_script 已经拦住了未知的故障名，这里只是兜底
                     self._send_json(500, {"error": {"message": f"unknown fault {step.fault}"}})
             except (BrokenPipeError, ConnectionResetError):
@@ -493,6 +539,45 @@ def _make_handler(fake: FakeModel) -> type[BaseHTTPRequestHandler]:
             self.send_header("Cache-Control", "no-cache")
             self.send_header("Connection", "close")
             self.end_headers()
+
+        def _send_reset_head_stream(self) -> None:
+            """断连故障的响应头：声明比实际发送更长的 Content-Length，随后断开。"""
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Content-Length", "4096")
+            self.send_header("Connection", "close")
+            self.end_headers()
+
+        def _send_raw_json(self, status: int, data: bytes) -> None:
+            """发送非 JSON 内容的 JSON 响应（malformed_stream 在 stream=False 下用）。"""
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def _write_chunk(
+            self,
+            *,
+            reply_id: str,
+            model: str,
+            delta: dict[str, Any],
+            finish: str | None = None,
+        ) -> None:
+            """写一个 SSE 数据分片并立即 flush。"""
+            self._write_event(
+                json.dumps(
+                    {
+                        "id": reply_id,
+                        "object": "chat.completion.chunk",
+                        "created": int(time.time()),
+                        "model": model,
+                        "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
+                    },
+                    ensure_ascii=False,
+                )
+            )
 
         def _write_event(self, data: str) -> None:
             self.wfile.write(f"data: {data}\n\n".encode())

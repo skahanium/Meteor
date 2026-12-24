@@ -2,6 +2,11 @@
 
 > 生命周期：M5 阶段结束时删除。结论回写 `docs/30-guide/testing.md` 与 `docs/40-reference/events.md`。
 
+> **状态：已完成**（2026-12-24）。落地：`script.py` 九种故障 + `FaultStep.times/headers/tool_name/arguments_raw`
+> 与往返；`fake_model.py` 四种新故障（`stream_cut` / `empty_stream` / `connection_reset` / `retry_after`）、
+> `malformed_stream` 遵守 `stream`、`truncated` 可配；`ModelHTTPError.headers` 保留原始响应头。
+> 新增 19 个测试（`tests/test_m5_faults.py`），共 1101 passed / 2 skipped。
+
 ## 一、目标
 
 先有可复现的故障，才谈得上重试、降级、预算与中断的验收。补齐假模型与模型层的
