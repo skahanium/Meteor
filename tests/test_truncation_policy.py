@@ -3,7 +3,7 @@
 三条关键纪律：
 * **错误信息上限最小**——模型需要的是原因，不是整段堆栈；
 * **截断后告知完整内容在哪**——模型能自己决定要不要去读；
-* **不改说明书文本**——原理 02 实测说明书已占首轮输入 90%，改它等于打掉缓存。
+* **不改说明书文本**——当前六个工具的说明书估算已占首轮输入九成以上，改它等于打掉缓存。
 """
 
 from __future__ import annotations
@@ -13,7 +13,11 @@ from typing import Any, cast
 
 import pytest
 
+from meteor.agent import AgentHandle, run_agent
 from meteor.cancel import CancelToken
+from meteor.model import ChatCompletionsProvider
+from meteor.testing.fake_model import FakeModel
+from meteor.testing.script import parse_replies
 from meteor.tools import (
     Tool,
     ToolAccess,
@@ -31,7 +35,13 @@ from meteor.tools.truncate import (
     max_chars_for,
     truncate_output,
 )
-from meteor.types import ToolCallBlock
+from meteor.types import (
+    AgentSpec,
+    Boundary,
+    Budget,
+    ToolCallBlock,
+    ToolResultEvent,
+)
 
 
 def make_ctx(workspace: Path) -> ToolContext:
@@ -221,3 +231,92 @@ class TestToolDescriptionsUnchanged:
             assert description, f"{name} 的说明书不该为空"
             assert "truncat" not in description.lower()
             assert "截断" not in description
+
+
+class TestLoopUsesTieredLimitsByDefault:
+    """M4-6 接线的回归：分档截断必须在**真实循环**里生效。
+
+    缺陷：``loop.py`` 曾经始终传 ``max_output_chars=20000``（M1 默认值），
+    把 command 12000 / error 4000 两档全部覆盖掉——管道单测全绿，真实会话却
+    只有一档。这里用真实 ``run_agent`` 与假模型把三档钉死。
+    """
+
+    async def test_command_and_error_tiers_apply_in_the_loop(self, tmp_path: Path) -> None:
+        exec_tool = big_tool(
+            "big_exec", 30_000, access=ToolAccess(action="exec", opaque=True)
+        )
+        fail_tool = big_tool(
+            "big_fail", 10_000, is_error=True, access=ToolAccess(action="exec", opaque=True)
+        )
+        script = parse_replies(
+            [
+                {"tool_calls": [{"id": "ok", "name": "big_exec", "arguments": {}}]},
+                {"tool_calls": [{"id": "bad", "name": "big_fail", "arguments": {}}]},
+                {"text": "完成"},
+            ]
+        )
+        with FakeModel(script) as fake:
+            async with ChatCompletionsProvider(base_url=fake.base_url) as provider:
+                agent = AgentHandle(
+                    id="root",
+                    spec=AgentSpec(
+                        name="root", model="fake-model",
+                        boundary=Boundary(workspace=tmp_path),
+                        budget=Budget(max_steps=10),
+                    ),
+                    model=provider,
+                    tools=ToolRegistry((exec_tool, fail_tool)),
+                )
+                assert agent.max_output_chars is None, "默认必须是自动分档"
+                agent.add_user_message("跑两个大输出")
+                await run_agent(agent)
+
+        results = {
+            e.result.tool_call_id: e.result
+            for e in agent.log.all_events()
+            if isinstance(e, ToolResultEvent)
+        }
+        ok = results["ok"]
+        bad = results["bad"]
+        assert ok.metadata is not None and ok.metadata["output_kind"] == "command"
+        assert len(ok.content) <= MAX_COMMAND_CHARS, "command 档必须真的生效"
+        assert bad.metadata is not None and bad.metadata["output_kind"] == "error"
+        assert len(bad.content) <= MAX_ERROR_CHARS, "error 档必须真的生效"
+
+    async def test_full_output_is_spilled_when_handle_has_a_dir(self, tmp_path: Path) -> None:
+        spill_dir = tmp_path / "session-tmp"
+        tool = big_tool("big_exec", 30_000, access=ToolAccess(action="exec", opaque=True))
+        script = parse_replies(
+            [
+                {"tool_calls": [{"id": "ok", "name": "big_exec", "arguments": {}}]},
+                {"text": "完成"},
+            ]
+        )
+        with FakeModel(script) as fake:
+            async with ChatCompletionsProvider(base_url=fake.base_url) as provider:
+                agent = AgentHandle(
+                    id="root",
+                    spec=AgentSpec(
+                        name="root", model="fake-model",
+                        boundary=Boundary(workspace=tmp_path),
+                        budget=Budget(max_steps=10),
+                    ),
+                    model=provider,
+                    tools=ToolRegistry((tool,)),
+                    full_output_dir=spill_dir,
+                )
+                agent.add_user_message("跑一个大输出")
+                await run_agent(agent)
+
+        result = next(
+            e.result
+            for e in agent.log.all_events()
+            if isinstance(e, ToolResultEvent)
+        )
+        assert result.metadata is not None
+        full_path = result.metadata.get("full_output_path")
+        assert full_path is not None
+        assert Path(full_path).exists()
+        assert len(Path(full_path).read_text(encoding="utf-8")) == 30_000
+        assert full_path in result.content, "截断提示里必须告诉模型完整输出在哪"
+        assert len(result.content) <= MAX_COMMAND_CHARS

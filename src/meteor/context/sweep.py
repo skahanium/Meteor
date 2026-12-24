@@ -48,6 +48,7 @@ from meteor.types import (
     ContextMarkedEvent,
     LogEvent,
     SweepRequestedEvent,
+    ToolCallBlock,
     ToolResultEvent,
 )
 
@@ -214,29 +215,38 @@ def _project_rent_from_events(
     # 已被清扫过的不再算租金——它们已经不进请求了。
     already_swept = swept_seqs_from(events)
 
-    marks = [
-        e
-        for e in events
-        if isinstance(e, ContextMarkedEvent) and e.target_seq not in already_swept
-    ]
+    # 同一个目标可能被标多次（规则 + 模型显式）：取**最早**的那条标记事件，
+    # 因为内容从那时起就被记为"不再需要"，租金从标记之后开始累积。
+    marks: dict[int, ContextMarkedEvent] = {}
+    for event in events:
+        if not isinstance(event, ContextMarkedEvent):
+            continue
+        if event.target_seq in already_swept:
+            continue
+        existing = marks.get(event.target_seq)
+        if existing is None or event.seq < existing.seq:
+            marks[event.target_seq] = event
     if not marks:
         return ledger
 
     # 每个 seq 的 token 估算（按事件类型取文本长度）。
     tokens_by_seq: dict[int, int] = {event.seq: _tokens_of(event) for event in events}
 
-    for mark in marks:
+    for target_seq, mark in marks.items():
+        # **标记之后的调用次数**（不是目标事件之后）：标记之前模型还没被告知
+        # "这段内容不再需要"，那些调用不该收租金；标记落账后，每次模型调用
+        # 都要为这段死内容付缓存读取成本。
         calls_since = sum(
             1
             for e in events
-            if isinstance(e, AssistantMessageEvent) and e.seq > mark.target_seq
+            if isinstance(e, AssistantMessageEvent) and e.seq > mark.seq
         )
-        ledger.entries[mark.target_seq] = RentEntry(
-            target_seq=mark.target_seq,
-            tokens=tokens_by_seq.get(mark.target_seq, 0),
+        ledger.entries[target_seq] = RentEntry(
+            target_seq=target_seq,
+            tokens=tokens_by_seq.get(target_seq, 0),
             calls_since_marked=calls_since,
             tokens_after=sum(
-                tokens for seq, tokens in tokens_by_seq.items() if seq > mark.target_seq
+                tokens for seq, tokens in tokens_by_seq.items() if seq > target_seq
             ),
         )
     return ledger
@@ -332,14 +342,28 @@ def _result_seqs(events: tuple[LogEvent, ...]) -> frozenset[int]:
 
 
 def _paths_of(events: tuple[LogEvent, ...], targets: tuple[int, ...]) -> tuple[Path, ...]:
-    """被扫内容涉及的路径（标记事件的 ``paths``，按首次出现顺序去重）。"""
+    """被扫内容涉及的路径（按首次出现顺序去重）。
+
+    两个来源都要看：
+
+    * 规则标记会带 ``paths``；
+    * **模型显式标记**的 ``paths`` 可能为空（``mark_context`` 工具只解析
+      ``tool_call_id``，拿不到路径）；此时从被扫工具结果的 ``metadata["path"]``
+      取——否则活锁检测对"模型自管"这一默认路径完全失明。
+    """
     wanted = set(targets)
     paths: list[Path] = []
     for event in events:
         if isinstance(event, ContextMarkedEvent) and event.target_seq in wanted:
-            for path in event.paths:
-                if path not in paths:
-                    paths.append(path)
+            candidates = event.paths
+        elif isinstance(event, ToolResultEvent) and event.seq in wanted:
+            raw = (event.result.metadata or {}).get("path")
+            candidates = (raw,) if isinstance(raw, Path) else ()
+        else:
+            continue
+        for path in candidates:
+            if path not in paths:
+                paths.append(path)
     return tuple(paths)
 
 
@@ -366,17 +390,25 @@ def _saved_tokens(
         for event in events
         if isinstance(event, ToolResultEvent) and event.seq in wanted
     }
-    proposal_seqs = {
-        event.seq
-        for event in events
-        if isinstance(event, AssistantMessageEvent)
-        and any(call.id in call_ids for call in event.message.tool_calls)
-    }
-    return sum(
-        _tokens_of(event)
-        for event in events
-        if event.seq in wanted or event.seq in proposal_seqs
-    )
+    saved = sum(_tokens_of(event) for event in events if event.seq in wanted)
+    # 提议可能和**未被扫**的其它调用/正文在同一条助手消息里：只能算被丢掉的
+    # 那个调用块的参数；只有整条消息都被清空（没有任何保留块）时才按整条算。
+    for event in events:
+        if not isinstance(event, AssistantMessageEvent):
+            continue
+        dropped = [call for call in event.message.tool_calls if call.id in call_ids]
+        if not dropped:
+            continue
+        kept_blocks = [
+            block
+            for block in event.message.content
+            if not (isinstance(block, ToolCallBlock) and block.id in call_ids)
+        ]
+        if kept_blocks:
+            saved += sum(_estimate_tokens(call.arguments_raw) for call in dropped)
+        else:
+            saved += _tokens_of(event)
+    return saved
 
 
 def plan_sweep(

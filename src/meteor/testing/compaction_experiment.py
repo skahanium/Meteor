@@ -14,12 +14,12 @@
 * 假模型的 token 是 ``estimate_tokens`` 估算（4 字符 1 token），
   **只用于排序，不报绝对成本**；
 * 真实后端（DeepSeek）的数据是实测，结论要逐项标注"估算/实测"；
-* 每格**独立进程**跑——前缀缓存状态跨配置泄漏会让结论失真。
+* 每格**独立运行**（独立 FakeModel 与缓存账本）——缓存状态跨配置泄漏会让结论失真。
 
 用法::
 
-    pdm run python -m meteor.testing.compaction_experiment --cell A
-    pdm run python -m meteor.testing.compaction_experiment --all
+    pdm run python -m meteor.testing.compaction_experiment --cell A --task T1
+    pdm run python -m meteor.testing.compaction_experiment --all   # 全部 3 任务 × 4 格
 """
 
 from __future__ import annotations
@@ -36,7 +36,6 @@ from meteor.agent import AgentHandle, run_agent
 from meteor.app.permissions import wire_permissions
 from meteor.context import InMemoryLog
 from meteor.context.assembler import CompactingAssembler, DefaultContextAssembler
-from meteor.context.livelock import detect_livelock
 from meteor.context.sweep import SweepTrigger, pending_model_requests
 from meteor.model import ChatCompletionsProvider
 from meteor.testing.fake_model import FakeModel
@@ -46,6 +45,7 @@ from meteor.types import (
     AgentSpec,
     Boundary,
     Budget,
+    CompactionPausedEvent,
     CompactionSummaryEvent,
 )
 
@@ -78,7 +78,7 @@ class ExperimentResult:
     cache_creation_tokens: int = 0
     #: 标记了多少条历史。
     marks: int = 0
-    #: 活锁触发次数（M4-5 才有，这里先记 0）。
+    #: 活锁命中次数（按已落账的 ``CompactionPausedEvent`` 计数）。
     livelock_hits: int = 0
     notes: list[str] = field(default_factory=list)
 
@@ -100,43 +100,70 @@ def swept_now(events: tuple[Any, ...]) -> bool:
     return any(isinstance(e, CompactionSummaryEvent) for e in events)
 
 
-def _self_manage_step(call_id: str, tool: str, **arguments: Any) -> dict[str, Any]:
-    """一步"模型自管"：模型主动调上下文控制原语。
-
-    **为什么需要它**：B/C/D 三格的自变量是"模型自己管不管"。剧本里不写这一步，
-    模型就永远不会调 ``mark_context`` / ``sweep_context``，那三格就成了空转
-    ——M4-3 曾因此空转过一次（清扫没实现），这里同理：变量必须真的存在。
-    """
-    return {"tool_calls": [{"id": call_id, "name": tool, "arguments": arguments}]}
-
-
-def _task_script(task: str) -> list[dict[str, Any]]:
+def _task_script(
+    task: str, *, mark_source: str, sweep: str
+) -> list[dict[str, Any]]:
     """三个任务各一份剧本——都足够长，能触发标记与**清扫**。
 
-    **注意**：剧本是"模型怎么回"，任务本身的意义在于制造真实的上下文增长。
+    **自变量必须隔离**（M4 复盘修复）：剧本里只放该格配置真正允许的
+    自管步骤——``mark_source == "model"`` 才调 ``mark_context``，
+    ``sweep == "model_self"`` 才调 ``sweep_context``；后者两者都开时
+    合并在**同一条助手回复**里（一次模型调用，不让"自管"多付一轮往返成本）。
 
-    三个任务都遵守同一条**量级**要求：先读几块大内容，再跑十几步小增量。
-    这是实测出来的前提——若每条内容一样大、对话匀速增长，
-    租金/买断比值恒定在 1:10 附近，**永远**达不到买断价，清扫不发生，
-    四格的 token 数就会完全相同，实验成了空转（M4-3 曾因此空转过一次）。
+    曾经的剧本无条件塞进这两个调用：A 格（规则标记 + LazySweep）因此调用了
+    未注册的工具（两条错误结果混进成本账），C 格（规则标记）却由模型显式
+    标记，把"标记来源"第二个变量污染了——C/D 的清扫由同一个显式标记驱动，
+    对比失去意义。
+
+    **自管发生在什么时候**：一发现重复读/重跑（第二次读的结果回来之后）
+    就标记并请求清扫——这是"模型自己判断何时清"的合理策略（内容剛确认作废）。
+    如果把清扫请求拖到十几步小增量之后，模型自管就被人为拖慢，不再是
+    "模型决定时机"的对照。
+
+    **注意**：剧本是"模型怎么回"，任务本身的意义在于制造真实的上下文增长。
+    之后的 16 步小增量让 LazySweep 的租金有机会在任务结束前跨过买断价
+    （M4 复盘修正租金起点后，原 12 步在正确公式下追不上，A/B 会整格不扫）。
     """
+    mark_steps = mark_source == "model"
+    sweep_steps = sweep == "model_self"
+
+    def manage_step(target: str, mark_reason: str, sweep_reason: str) -> dict[str, Any]:
+        calls: list[dict[str, Any]] = []
+        if mark_steps:
+            calls.append(
+                {"id": "m1", "name": "mark_context",
+                 "arguments": {"tool_call_id": target, "reason": mark_reason}}
+            )
+        if sweep_steps:
+            calls.append(
+                {"id": "s1", "name": "sweep_context",
+                 "arguments": {"tool_call_ids": [target], "reason": sweep_reason}}
+            )
+        return {"tool_calls": calls}
+
+    def small_reads() -> list[dict[str, Any]]:
+        return [
+            {"tool_calls": [{"id": f"n{i}", "name": "read_file",
+                             "arguments": {"path": "small.py"}}]}
+            for i in range(16)
+        ]
+
     if task == "T1":  # 多文件阅读后修改：制造重复读（superseded）
         replies: list[dict[str, Any]] = [
             {"tool_calls": [{"id": "c1", "name": "read_file", "arguments": {"path": "a.py"}}]},
             {"tool_calls": [{"id": "c2", "name": "read_file", "arguments": {"path": "a.py"}}]},
-            # 模型自己判断：第一次读 a.py 已被第二次取代，不再需要。
-            _self_manage_step("m1", "mark_context", tool_call_id="c1",
-                              reason="a.py 已重新读过，第一版内容用不上了"),
+        ]
+        if mark_steps or sweep_steps:
+            replies.append(
+                manage_step(
+                    "c1",
+                    "a.py 已重新读过，第一版内容用不上了",
+                    "a.py 的旧内容确认不再需要",
+                )
+            )
+        replies += small_reads()
+        replies += [
             {"tool_calls": [{"id": "c3", "name": "read_file", "arguments": {"path": "b.py"}}]},
-        ]
-        replies += [
-            {"tool_calls": [{"id": f"n{i}", "name": "read_file",
-                             "arguments": {"path": "small.py"}}]}
-            for i in range(12)
-        ]
-        replies += [
-            _self_manage_step("s1", "sweep_context", tool_call_ids=["c1"],
-                              reason="a.py 的旧内容确认不再需要"),
             {"tool_calls": [{"id": "w1", "name": "write_file",
                              "arguments": {"path": "b.py", "content": "x = 1\n"}}]},
             {"text": "已修改 b.py。"},
@@ -148,45 +175,46 @@ def _task_script(task: str) -> list[dict[str, Any]]:
                              "arguments": {"command": "seq 1 400"}}]},
             {"tool_calls": [{"id": "c2", "name": "bash",
                              "arguments": {"command": "seq 1 400"}}]},
-            _self_manage_step("m1", "mark_context", tool_call_id="c1",
-                              reason="同一条命令已重跑，旧输出不再需要"),
         ]
+        if mark_steps or sweep_steps:
+            replies.append(
+                manage_step(
+                    "c1",
+                    "同一条命令已重跑，旧输出不再需要",
+                    "旧输出确认不再需要",
+                )
+            )
         replies += [
             {"tool_calls": [{"id": f"n{i}", "name": "bash",
                              "arguments": {"command": f"echo step-{i}"}}]}
-            for i in range(12)
+            for i in range(16)
         ]
-        replies += [
-            _self_manage_step("s1", "sweep_context", tool_call_ids=["c1"],
-                              reason="旧输出确认不再需要"),
-            {"text": "测试已通过。"},
-        ]
+        replies.append({"text": "测试已通过。"})
         return replies
     # T3：跨多轮重构：长对话 + 活锁风险（清扫后再重读）
+    # 前两次都读 m0.py，这样"规则标记"格也能凭 superseded 规则标出 c0；
+    # 后三次重读 m0.py 触发活锁检测。
     replies = [
-        {"tool_calls": [{"id": f"c{i}", "name": "read_file",
-                         "arguments": {"path": f"m{i % 2}.py"}}]}
-        for i in range(2)
+        {"tool_calls": [{"id": "c0", "name": "read_file",
+                         "arguments": {"path": "m0.py"}}]},
+        {"tool_calls": [{"id": "c1", "name": "read_file",
+                         "arguments": {"path": "m0.py"}}]},
     ]
-    replies += [
-        _self_manage_step("m1", "mark_context", tool_call_id="c0",
-                          reason="m0.py 已重新读过，第一版用不上了"),
-    ]
-    replies += [
-        {"tool_calls": [{"id": f"n{i}", "name": "read_file",
-                         "arguments": {"path": "small.py"}}]}
-        for i in range(12)
-    ]
-    replies += [
-        _self_manage_step("s1", "sweep_context", tool_call_ids=["c0"],
-                          reason="m0.py 的旧内容确认不再需要"),
-    ]
+    if mark_steps or sweep_steps:
+        replies.append(
+            manage_step(
+                "c0",
+                "m0.py 已重新读过，第一版用不上了",
+                "m0.py 的旧内容确认不再需要",
+            )
+        )
+    replies += small_reads()
     replies += [
         {"tool_calls": [{"id": f"r{i}", "name": "read_file",
                          "arguments": {"path": "m0.py"}}]}
         for i in range(3)
     ]
-    replies += [{"text": "重构完成。"}]
+    replies.append({"text": "重构完成。"})
     return replies
 
 
@@ -207,7 +235,8 @@ async def run_cell(
 ) -> ExperimentResult:
     """跑一格配置的一个任务，返回度量结果。
 
-    **每格独立进程调用**（``main`` 负责），避免前缀缓存状态跨配置泄漏。
+    **每格独立运行**：每次调用新建独立的 ``FakeModel``（独立缓存账本），
+    缓存状态不会跨格泄漏；``main`` 顺序执行它们。
 
     Args:
         require_sweep: 是否要求清扫真的发生。**实验有效性的前提**——
@@ -216,7 +245,7 @@ async def run_cell(
     """
     sweep, mark_source = CELLS[cell]
     workspace = _prepare_workspace(task, root)
-    script = parse_replies(_task_script(task))
+    script = parse_replies(_task_script(task, mark_source=mark_source, sweep=sweep))
 
     result = ExperimentResult(
         cell=cell, sweep=sweep, mark_source=mark_source, task=task, completed=False
@@ -265,7 +294,11 @@ async def run_cell(
                     "模型自管这一格没有主动请求清扫——本格结果不能用于对比"
                     + "（清扫决策是 2×2 的第一个变量，缺了就是空转）"
                 )
-            result.livelock_hits = len(detect_livelock(events))
+            # 命中后检测器已经写过暂停事件，``detect_livelock`` 会去重返回空——
+            # 计数必须看**已落账的暂停事件**（M4 复盘修复：原来恒报 0）。
+            result.livelock_hits = len(
+                [e for e in events if isinstance(e, CompactionPausedEvent)]
+            )
 
             for capture in fake.captures:
                 usage = capture.usage
@@ -311,7 +344,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="M4-3 的 2×2 压缩实验")
     parser.add_argument("--cell", choices=sorted(CELLS), help="只跑一格")
     parser.add_argument("--task", default="T1", choices=["T1", "T2", "T3"])
-    parser.add_argument("--all", action="store_true", help="跑全部四格（顺序执行）")
+    parser.add_argument("--all", action="store_true", help="跑全部任务 × 全部四格")
     parser.add_argument("--root", type=Path, default=Path("/tmp/meteor-m4-experiment"))
     parser.add_argument("--json", action="store_true", help="输出 JSON")
     parser.add_argument(
@@ -322,16 +355,18 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     cells = sorted(CELLS) if args.all else [args.cell or "A"]
+    tasks = ["T1", "T2", "T3"] if args.all else [args.task]
     results: list[ExperimentResult] = []
-    for cell in cells:
-        result = asyncio.run(
-            run_cell(cell, args.task, root=args.root, require_sweep=not args.allow_no_sweep)
-        )
-        results.append(result)
-        if not args.json:
-            print(result.describe())
-            for note in result.notes:
-                print(f"    注：{note}")
+    for task in tasks:
+        for cell in cells:
+            result = asyncio.run(
+                run_cell(cell, task, root=args.root, require_sweep=not args.allow_no_sweep)
+            )
+            results.append(result)
+            if not args.json:
+                print(result.describe())
+                for note in result.notes:
+                    print(f"    注：{note}")
 
     if args.json:
         print(json.dumps([asdict(r) for r in results], ensure_ascii=False, indent=2))

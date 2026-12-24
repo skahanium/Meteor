@@ -18,7 +18,6 @@ from pathlib import Path
 from typing import Any
 
 from meteor.model.chat_completions import HarnessRoleMode
-from meteor.tools.truncate import DEFAULT_MAX_OUTPUT_CHARS
 
 __all__ = [
     "DEFAULT_BASE_URL",
@@ -48,7 +47,9 @@ class Config:
     max_steps: int = DEFAULT_MAX_STEPS
     timeout: float = DEFAULT_TIMEOUT
     harness_role: HarnessRoleMode = "user_prefix"
-    max_output_chars: int = DEFAULT_MAX_OUTPUT_CHARS
+    #: 工具输出总上限（字符）。``None`` = 按输出类型自动分档（M4-6 默认）；
+    #: 显式配置正整数则覆盖分档，保留给需要统一上限的场景。
+    max_output_chars: int | None = None
 
 
 def _load_toml(path: Path, *, required: bool) -> dict[str, Any]:
@@ -153,15 +154,18 @@ def load_config(
         )
     )
 
-    max_output_chars = int(
-        _first(
-            cli.get("max_output_chars"),
-            file_cfg.get("max_output_chars"),
-            default=DEFAULT_MAX_OUTPUT_CHARS,
-        )
+    raw_max_output = _first(
+        cli.get("max_output_chars"),
+        file_cfg.get("max_output_chars"),
+        default=None,
     )
-    if max_output_chars <= 0:
-        raise ValueError(f"max_output_chars 必须大于 0，实际为 {max_output_chars}")
+    max_output_chars: int | None
+    if raw_max_output is None:
+        max_output_chars = None
+    else:
+        max_output_chars = int(raw_max_output)
+        if max_output_chars <= 0:
+            raise ValueError(f"max_output_chars 必须大于 0，实际为 {max_output_chars}")
 
     return Config(
         api_key=api_key,

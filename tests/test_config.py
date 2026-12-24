@@ -20,6 +20,15 @@ class TestLoadConfig:
         assert cfg.api_key == ""
         assert cfg.max_steps == 30
         assert cfg.harness_role == "user_prefix"
+        assert cfg.max_output_chars is None, "默认自动分档（M4-6），不传统一上限"
+
+    def test_max_output_chars_can_override_tiers(self, tmp_path: Path) -> None:
+        empty = tmp_path / "empty.toml"
+        empty.write_text("", encoding="utf-8")
+        cfg = load_config(
+            overrides={"max_output_chars": 500}, env={}, config_path=empty
+        )
+        assert cfg.max_output_chars == 500
 
     def test_precedence_cli_over_env_over_toml(self, tmp_path: Path) -> None:
         toml_file = tmp_path / "config.toml"
@@ -83,3 +92,5 @@ class TestLoadConfig:
             load_config(overrides={"timeout": -1}, env={}, config_path=empty)
         with pytest.raises(ValueError, match="harness_role"):
             load_config(overrides={"harness_role": "invalid"}, env={}, config_path=empty)
+        with pytest.raises(ValueError, match="max_output_chars"):
+            load_config(overrides={"max_output_chars": 0}, env={}, config_path=empty)

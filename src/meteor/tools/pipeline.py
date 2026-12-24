@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import time
 from dataclasses import replace
 from typing import Any
@@ -603,6 +604,9 @@ def _spill_full_output(call: ToolCallBlock, content: str, directory: Any) -> str
 
         base = _Path(directory)
         base.mkdir(parents=True, exist_ok=True)
+        if os.name != "nt":
+            # 会话临时目录按约定是私有的（0o700）；写完整工具输出可能含敏感内容。
+            os.chmod(base, 0o700)
         safe_id = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in call.id)
         target = base / f"{call.name}-{safe_id}.txt"
         target.write_text(content, encoding="utf-8")

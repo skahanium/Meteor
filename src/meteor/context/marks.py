@@ -236,8 +236,9 @@ def find_marks(
                     f"工具输出与 seq={candidate.seq} 的输出完全重复",
                 )
             )
-        else:
-            seen_signatures[candidate.signature] = candidate
+        # **始终更新为最新一条**：三条相同输出 A/B/C 时，A 与 B 都该被标
+        # （只有 C 是最新需要保留的）；只记第一条会把 B 漏成"看起来还在用"。
+        seen_signatures[candidate.signature] = candidate
 
     # ⑤ similar：前 N 个字符相同（易混淆）
     seen_prefixes: dict[str, _Candidate] = {}
@@ -254,8 +255,7 @@ def find_marks(
                     f"输出前 {SIMILAR_PREFIX_CHARS} 字符与 seq={candidate.seq} 相同，容易混淆",
                 )
             )
-        else:
-            seen_prefixes.setdefault(prefix, candidate)
+        seen_prefixes[prefix] = candidate
 
     return tuple(marks[seq] for seq in sorted(marks))
 
@@ -275,10 +275,12 @@ def mark_context(
         本次**新追加**的标记事件（已存在的不重复追加）。
     """
     events = log.events_for(agent_id)
+    # 同一目标只记一条标记（不论规则还是模型显式）：重复事件只让日志变脏，
+    # 不会让清扫更准确。``find_marks`` 自身也已按目标去重。
     existing_targets = {
         event.target_seq
         for event in events
-        if isinstance(event, ContextMarkedEvent) and event.source == "rule"
+        if isinstance(event, ContextMarkedEvent)
     }
     appended: list[ContextMarkedEvent] = []
     for mark in find_marks(events, warnings=warnings):

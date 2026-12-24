@@ -28,14 +28,17 @@ from pathlib import Path
 
 from meteor.agent.events import EventStream
 from meteor.agent.handle import AgentHandle
-from meteor.context.assembler import ContextAssembler, DefaultContextAssembler
+from meteor.context.assembler import (
+    CompactingAssembler,
+    ContextAssembler,
+    DefaultContextAssembler,
+)
 from meteor.context.fork import ForkError, ForkPoint, ForkView
 from meteor.context.log import FileSessionLog, read_events_readonly
 from meteor.context.recovery import validate_log
 from meteor.model.base import ModelProvider
-from meteor.session import SessionInfo, new_session
+from meteor.session import SessionInfo, new_session, session_temp_dir
 from meteor.tools.base import ToolRegistry
-from meteor.tools.truncate import DEFAULT_MAX_OUTPUT_CHARS
 from meteor.types import AgentSpec, AssistantMessageEvent, Boundary, LogEvent
 
 __all__ = ["ForkedAgent", "fork_agent"]
@@ -92,7 +95,7 @@ def fork_agent(
     agent_id: str = "root",
     events: EventStream | None = None,
     assembler: ContextAssembler | None = None,
-    max_output_chars: int = DEFAULT_MAX_OUTPUT_CHARS,
+    max_output_chars: int | None = None,
     new_session: bool = True,
     state_dir: Path | None = None,
     session_id: str | None = None,
@@ -107,8 +110,9 @@ def fork_agent(
         spec: 智能体规格；缺省时沿用源会话的 model / workspace。
         agent_id: 分叉出的智能体 id。
         events: 事件流；缺省新建。
-        assembler: 上下文投影器；缺省 ``DefaultContextAssembler``。
-        max_output_chars: 工具输出截断上限。
+        assembler: 上下文投影器；缺省**带压缩的** ``CompactingAssembler``
+            （与 ``AgentHandle`` 默认一致；只读分叉视图上它自动跳过记账）。
+        max_output_chars: 工具输出总上限；``None`` 按类型自动分档（M4-6）。
         new_session: 为真时把前缀复制进一个新会话目录（后续写入新日志）；
             为假时只返回一个只读视图上的句柄，不落盘。
         state_dir: 新会话的状态目录；缺省沿用源会话所在的状态目录。
@@ -134,7 +138,11 @@ def fork_agent(
 
     resolved_spec = spec if spec is not None else _spec_from_base(base, agent_id)
     stream = events if events is not None else EventStream()
-    ctx = assembler if assembler is not None else DefaultContextAssembler()
+    ctx = (
+        assembler
+        if assembler is not None
+        else CompactingAssembler(inner=DefaultContextAssembler())
+    )
 
     if not new_session:
         view = ForkView(prefix)
@@ -179,6 +187,7 @@ def fork_agent(
         events=stream,
         assembler=ctx,
         max_output_chars=max_output_chars,
+        full_output_dir=session_temp_dir(info),
     )
     handle.step = sum(
         1 for event in log.events_for(agent_id) if isinstance(event, AssistantMessageEvent)

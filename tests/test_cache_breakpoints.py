@@ -330,7 +330,7 @@ class TestPrefixStabilityGuard:
         ]
         replies += [
             {"tool_calls": [{"id": f"b{i}", "name": "read_file", "arguments": {"path": "b.py"}}]}
-            for i in range(12)
+            for i in range(14)
         ]
         replies.append({"text": "完成。"})
 

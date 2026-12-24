@@ -572,3 +572,129 @@ class TestReviewRegressions:
         assert captured["state_dir"] == _state(tmp_path)
         assert captured["session_info"] is not None
         assert captured["session_info"].session_id
+
+
+class TestM4SessionWiring:
+    """M4 复盘回归：真实会话路径的压缩配置不能静默丢失。"""
+
+    def test_new_session_defaults_match_documented_three(self, tmp_path: Path) -> None:
+        from meteor.app.session_wiring import start_new_session
+        from meteor.context.assembler import CompactingAssembler
+        from meteor.tools import create_builtin_registry
+        from meteor.types import AgentSpec, Boundary
+
+        ws = _ws(tmp_path)
+        startup = start_new_session(
+            model="deepseek-chat",
+            workspace=ws,
+            provider=_NullProvider(),
+            tools=create_builtin_registry(),
+            spec=AgentSpec(name="root", model="deepseek-chat", boundary=Boundary(workspace=ws)),
+            state_dir=_state(tmp_path),
+        )
+        try:
+            assert isinstance(startup.agent.assembler, CompactingAssembler)
+            assert startup.agent.assembler.trigger == "model_self"
+            assert "mark_context" in startup.agent.tools.names()
+            assert startup.agent.full_output_dir == startup.info.temp_dir
+            assert startup.agent.max_output_chars is None, "M4-6 默认按类型自动分档"
+        finally:
+            startup.close()
+
+    def test_resume_keeps_compaction_and_session_temp_dir(self, tmp_path: Path) -> None:
+        from meteor.app.session_wiring import resume_session, start_new_session
+        from meteor.context.assembler import CompactingAssembler
+        from meteor.tools import create_builtin_registry
+        from meteor.types import AgentSpec, Boundary
+
+        ws = _ws(tmp_path)
+        startup = start_new_session(
+            model="deepseek-chat",
+            workspace=ws,
+            provider=_NullProvider(),
+            tools=create_builtin_registry(),
+            spec=AgentSpec(name="root", model="deepseek-chat", boundary=Boundary(workspace=ws)),
+            state_dir=_state(tmp_path),
+        )
+        info = startup.info
+        startup.close()
+
+        restored = resume_session(
+            info.session_id,
+            provider=_NullProvider(),
+            tools=create_builtin_registry(),
+            state_dir=_state(tmp_path),
+        )
+        try:
+            assert isinstance(restored.agent.assembler, CompactingAssembler), (
+                "恢复后压缩不能静默退回只投影的 DefaultContextAssembler"
+            )
+            assert restored.agent.full_output_dir == info.temp_dir
+        finally:
+            restored.close()
+
+    def test_fork_keeps_compaction_and_new_branch_temp_dir(self, tmp_path: Path) -> None:
+        from meteor.app.session_wiring import fork_session, start_new_session
+        from meteor.context.assembler import CompactingAssembler
+        from meteor.context.fork import ForkPoint
+        from meteor.tools import create_builtin_registry
+        from meteor.types import AgentSpec, Boundary
+
+        ws = _ws(tmp_path)
+        startup = start_new_session(
+            model="deepseek-chat",
+            workspace=ws,
+            provider=_NullProvider(),
+            tools=create_builtin_registry(),
+            spec=AgentSpec(name="root", model="deepseek-chat", boundary=Boundary(workspace=ws)),
+            state_dir=_state(tmp_path),
+        )
+        base = startup.info
+        startup.close()
+
+        forked = fork_session(
+            base,
+            ForkPoint(),
+            provider=_NullProvider(),
+            tools=create_builtin_registry(),
+            state_dir=_state(tmp_path),
+        )
+        try:
+            assert isinstance(forked.agent.assembler, CompactingAssembler)
+            assert forked.info is not None
+            assert forked.agent.full_output_dir == forked.info.temp_dir
+        finally:
+            forked.close()
+
+    def test_session_temp_dir_is_inside_the_permission_boundary(self, tmp_path: Path) -> None:
+        """完整输出落在会话临时目录后，模型读它不该再申请越界批准。"""
+        from meteor.agent import AgentHandle
+        from meteor.app.permissions import wire_permissions
+        from meteor.permission import AccessRequest, PermissionEngine
+        from meteor.tools import create_builtin_registry
+        from meteor.types import AgentSpec, Boundary
+
+        ws = _ws(tmp_path)
+        temp_dir = tmp_path / "session" / "tmp"
+        temp_dir.mkdir(parents=True)
+        output = temp_dir / "big_exec-c1.txt"
+        output.write_text("完整输出", encoding="utf-8")
+
+        agent = AgentHandle(
+            id="root",
+            spec=AgentSpec(name="root", model="m", boundary=Boundary(workspace=ws)),
+            model=_NullProvider(),  # type: ignore[arg-type]
+            tools=create_builtin_registry(),
+            full_output_dir=temp_dir,
+        )
+        wire_permissions(
+            agent, workspace=ws, rules_path=tmp_path / "no-rules.toml"
+        )
+        engine = agent.engine
+        assert isinstance(engine, PermissionEngine)
+        decision = engine.decide(
+            AccessRequest(
+                tool_name="read_file", action="read", paths=(str(output),)
+            )
+        )
+        assert decision.verdict == "allow", "会话临时目录必须在能力边界内"

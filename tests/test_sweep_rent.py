@@ -366,30 +366,121 @@ class TestPlanSweepIsPure:
 
 class TestCompactingAssemblerWiresEverything:
     def test_assembler_marks_and_sweeps_without_touching_the_loop(self) -> None:
-        """压缩触发在装配器里（原则 1）：循环只调 assemble()。"""
+        """压缩触发在装配器里（原则 1）：循环只调 assemble()。
+
+        **仿真真实时序**：标记在装配时落账，租金从标记之后的模型调用开始累积。
+        不能先在日志里堆完所有调用再第一次装配——那等价于"标记时已经历 14 次调用"
+        （旧实现按目标事件之后算调用次数，会误把标记前的调用也收租）。
+        """
         log = InMemoryLog()
         user(log, "任务")
         propose(log, "c1", "read_file", '{"path": "a.py"}')
         result(log, "c1", "read_file", "第一版" + BIG, path=Path("/tmp/a.py"))
         propose(log, "c2", "read_file", '{"path": "a.py"}')
         result(log, "c2", "read_file", "第二版" + BIG, path=Path("/tmp/a.py"))
+        assembler = CompactingAssembler(
+            inner=DefaultContextAssembler(), trigger="lazy_sweep"
+        )
+        # 第一次装配：标记落账，但此时还没有任何"标记之后的模型调用"→租金 0。
+        assembler.assemble(log, "root", SPEC, ())
+        marks = [e for e in log.all_events() if isinstance(e, ContextMarkedEvent)]
+        assert marks, "装配器应先跑确定性标记器"
+        assert not [
+            e for e in log.all_events() if isinstance(e, CompactionSummaryEvent)
+        ], "标记刚落账、租金为 0 时不该清扫"
+
         for index in range(14):
             propose(log, f"n{index}", "read_file", '{"path": "x.py"}')
             result(log, f"n{index}", "read_file", TINY, path=Path("/tmp/x.py"))
 
-        request = CompactingAssembler(
-            inner=DefaultContextAssembler(), trigger="lazy_sweep"
-        ).assemble(
-            log, "root", SPEC, ()
-        )
+        request = assembler.assemble(log, "root", SPEC, ())
 
-        marks = [e for e in log.all_events() if isinstance(e, ContextMarkedEvent)]
         summaries = [e for e in log.all_events() if isinstance(e, CompactionSummaryEvent)]
-        assert marks, "装配器应先跑确定性标记器"
         assert summaries, "租金付满后应发生清扫"
         assert "第一版" not in repr(request.messages), "被取代的旧读不该再进请求"
         assert "第二版" in repr(request.messages), "新读必须留着"
         assert dangling(request.messages) == []
+
+    def test_rent_starts_after_the_mark_lands(self) -> None:
+        """标记之前的调用不收租金——否则在旧日志上补跑标记会立刻误扫。
+
+        场景：目标早已死掉、模型又调用了 15 次，**之后**才补上标记；
+        租金应从标记落账（seq 更大）起算为 0，而不是把 15 次历史调用算进来。
+        """
+        log = InMemoryLog()
+        user(log, "任务")
+        propose(log, "c1", "read_file")
+        dead = result(log, "c1", "read_file", BIG, path=Path("/tmp/a.py"))
+        # 后续内容必须有非零 token 估算，否则买断价为 0（"尾部条目"可零成本立即扫）。
+        meaningful = "小输出内容" * 10
+        for index in range(15):
+            propose(log, f"n{index}", "read_file")
+            result(log, f"n{index}", "read_file", meaningful)
+        mark(log, dead.seq, paths=(Path("/tmp/a.py"),))
+
+        entry = project_rent(log, "root").entries[dead.seq]
+        assert entry.calls_since_marked == 0, "标记之后的模型调用次数才是租金基数"
+        decision, summary = sweep_context(log, "root")
+        assert decision.is_empty and summary is None
+
+    def test_model_sweep_paths_fall_back_to_result_metadata(self) -> None:
+        """模型显式标记的 paths 可能为空：清扫摘要仍要从工具结果 metadata 取路径。"""
+        from meteor.types import SweepRequestedEvent
+
+        log = InMemoryLog()
+        user(log, "任务")
+        propose(log, "c1", "read_file")
+        dead = result(log, "c1", "read_file", BIG, path=Path("/tmp/a.py"))
+        log.append(
+            SweepRequestedEvent(
+                agent_id="root", requested_seqs=(dead.seq,), reason="模型点名"
+            )
+        )
+
+        decision, summary = sweep_context(log, "root", trigger="model_self")
+
+        assert dead.seq in decision.swept_seqs
+        assert summary is not None
+        assert summary.paths == (Path("/tmp/a.py"),), (
+            "路径必须来自被扫工具结果的 metadata——否则模型自管下活锁检测失明"
+        )
+
+    def test_saved_tokens_only_counts_dropped_call_blocks(self) -> None:
+        """同一条助手消息里保留的正文与其它调用不该算进"节省的 token"。"""
+        from meteor.types import SweepRequestedEvent
+
+        log = InMemoryLog()
+        user(log, "任务")
+        args_dead = '{"path": "a.py", "note": "' + "x" * 80 + '"}'
+        args_keep = '{"path": "b.py", "note": "' + "y" * 80 + '"}'
+        log.append(
+            AssistantMessageEvent(
+                agent_id="root",
+                message=Message.assistant(
+                    "保留正文" * 20,
+                    tool_calls=(
+                        ToolCallBlock(id="c1", name="read_file", arguments_raw=args_dead),
+                        ToolCallBlock(id="c2", name="read_file", arguments_raw=args_keep),
+                    ),
+                ),
+                finish_reason="tool_calls",
+            )
+        )
+        dead = result(log, "c1", "read_file", BIG, path=Path("/tmp/a.py"))
+        result(log, "c2", "read_file", TINY, path=Path("/tmp/b.py"))
+        log.append(
+            SweepRequestedEvent(
+                agent_id="root", requested_seqs=(dead.seq,), reason="只清一条"
+            )
+        )
+
+        _decision, summary = sweep_context(log, "root", trigger="model_self")
+
+        assert summary is not None
+        expected = len(BIG) // 4 + len(args_dead) // 4
+        assert summary.saved_tokens_estimate == expected, (
+            "只算被扫结果 + 被丢掉的调用块参数，不能把保留正文/另一个调用算进去"
+        )
 
     def test_default_assembler_never_writes(self) -> None:
         """不带压缩的装配器只投影——日志一条都不多。"""

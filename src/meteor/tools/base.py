@@ -48,7 +48,7 @@ class ToolAccess:
 class ToolContext:
     """管道传给工具执行函数的运行期上下文。
 
-    后三个字段带默认值：管道单测直接调 ``execute_tool_call``、不经过循环，
+    多数字段带默认值：管道单测直接调 ``execute_tool_call``、不经过循环，
     没有句柄也没有边界——**``engine is None`` 表示判定未接线**（M3-3 的过渡态），
     此时管道跳过判定；接线后由 ``loop.py`` 传入。
     """

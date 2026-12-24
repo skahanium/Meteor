@@ -78,7 +78,14 @@ def wire_permissions(
         )
         agent.spec = _replace_boundary(agent.spec, boundary)
 
-    agent.engine = PermissionEngine(boundary=boundary, rules=rules)
+    # 会话私有临时目录（完整工具输出落盘位置）在能力边界内：
+    # 否则模型想读"完整输出在哪"时会被判定越界、需要人批准，边界内零打扰又破了。
+    extra_roots = (
+        (agent.full_output_dir,) if agent.full_output_dir is not None else ()
+    )
+    agent.engine = PermissionEngine(
+        boundary=boundary, rules=rules, extra_roots=extra_roots
+    )
     # ``approver`` 由 run_agent 构造 ToolContext 时读取；默认永不等待、一律拒绝。
     agent.approver = approver if approver is not None else DenyAllApprover()
     return warnings, errors

@@ -203,7 +203,11 @@ async def _execute_tool_batch(
             approver=agent.approver, approval_lock=approval_lock,
             resolve_result_seq=agent.resolve_result_seq,
         )
-        result = await execute_tool_call(call, registry, ctx, max_output_chars=agent.max_output_chars)
+        result = await execute_tool_call(
+            call, registry, ctx,
+            max_output_chars=agent.max_output_chars,
+            full_output_dir=agent.full_output_dir,
+        )
         return result, int((time.perf_counter() - started) * 1000)
 
     tasks = [asyncio.create_task(run_one(call)) for call in tool_calls]

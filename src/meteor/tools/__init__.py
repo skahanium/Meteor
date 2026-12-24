@@ -57,8 +57,10 @@ def create_builtin_registry(
 ) -> ToolRegistry:
     """创建内置原语注册表（顺序稳定——说明书前缀抖动会打掉前缀缓存）。
 
-    顺序：``read_file`` → ``write_file`` → ``edit_file`` → ``bash``。
-    读写原语在前、逃生舱在后，与 ADR-0016 的原语表一致。
+    顺序固定：``read_file`` → ``write_file`` → ``edit_file`` → ``bash``
+    （核心原语，与 ADR-0016 的原语表一致），默认再追加
+    ``mark_context`` → ``sweep_context``（M4 上下文控制原语）。
+    说明书顺序抖动会打掉前缀缓存。
 
     Args:
         context_control: 是否注册上下文控制原语（``mark_context`` /
@@ -68,9 +70,9 @@ def create_builtin_registry(
             "交给模型"就成了空话（实测踩过：只改默认触发方式、不注册工具，
             等于永不压缩）。
 
-            **代价要说清**：原理 02 实测四个原语的说明书已占首轮输入 90%，
-            多两个工具就多两份每一轮都要重付的固定成本（实测约 +15%）。
-            这是为"模型能自己管"付的固定成本，不是免费的。
+            **代价要说清**：工具说明书每轮都要重付；四个核心原语当前约
+            582 token，加上这两个后 842 token（+44.7%，估算）。这是为
+            "模型能自己管"付的固定成本，不是免费的。
             传 ``context_control=False`` 可关掉——那等于明确选择"不让模型管"。
     """
     tools: tuple[Tool, ...] = (

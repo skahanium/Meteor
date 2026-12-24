@@ -180,6 +180,17 @@ class TestDuplicate:
         )
         assert marks_by_seq(log) == {}
 
+    def test_three_identical_outputs_mark_both_old_ones(self) -> None:
+        """三条相同输出：前两条都该标 duplicate，只有最后一条保留。"""
+        log = log_of(
+            result_event(1, "bash", "same output", command="cmd1"),
+            result_event(2, "bash", "same output", command="cmd2"),
+            result_event(3, "bash", "same output", command="cmd3"),
+        )
+        marks = marks_by_seq(log)
+        assert set(marks) == {1, 2}
+        assert all(m.kind == "duplicate" for m in marks.values())
+
 
 class TestSimilar:
     def test_same_prefix_different_content_marks_similar(self) -> None:
@@ -199,6 +210,17 @@ class TestSimilar:
             result_event(2, "bash", "OK then more", command="cmd2"),
         )
         assert marks_by_seq(log) == {}
+
+    def test_three_similar_outputs_mark_both_old_ones(self) -> None:
+        head = "x" * SIMILAR_PREFIX_CHARS
+        log = log_of(
+            result_event(1, "bash", head + "AAA", command="cmd1"),
+            result_event(2, "bash", head + "BBB", command="cmd2"),
+            result_event(3, "bash", head + "CCC", command="cmd3"),
+        )
+        marks = marks_by_seq(log)
+        assert set(marks) == {1, 2}
+        assert all(m.kind == "similar" for m in marks.values())
 
     def test_identical_output_is_duplicate_not_similar(self) -> None:
         """完全相同是 duplicate，不是 similar——优先级更高。"""
@@ -274,6 +296,22 @@ class TestMarkingNeverRewritesHistory:
 
 
 class TestIdempotent:
+    def test_rule_marker_skips_target_already_marked_by_model(self) -> None:
+        """同一目标只留一条标记：模型先标了，规则标记不再重复写。"""
+        log = log_of(
+            result_event(1, "read_file", "v1", path=Path("/ws/a.py")),
+            result_event(2, "read_file", "v2", path=Path("/ws/a.py")),
+        )
+        log.append(
+            ContextMarkedEvent(
+                agent_id="root", target_seq=1, kind="explicit",
+                reason="模型先标了", source="model",
+            )
+        )
+        assert mark_context(log, "root") == ()
+        marks = [e for e in log.all_events() if isinstance(e, ContextMarkedEvent)]
+        assert len(marks) == 1, "同一目标不能既有一条模型标记又有一条规则标记"
+
     def test_second_run_appends_nothing(self) -> None:
         log = log_of(
             result_event(1, "read_file", "v1", path=Path("/ws/a.py")),

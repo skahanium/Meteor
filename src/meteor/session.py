@@ -36,6 +36,8 @@ from meteor.types import LOG_FORMAT_VERSION
 __all__ = [
     "SESSION_META_NAME",
     "EVENTS_LOG_NAME",
+    "SESSION_TEMP_DIR_NAME",
+    "session_temp_dir",
     "SessionInfo",
     "SessionError",
     "SessionNotFoundError",
@@ -54,6 +56,9 @@ SESSION_META_NAME = "session.json"
 
 #: 事件日志文件名。
 EVENTS_LOG_NAME = "events.jsonl"
+
+#: 会话私有临时目录名（工具完整输出落盘等；在会话目录内、工作区外）。
+SESSION_TEMP_DIR_NAME = "tmp"
 
 #: POSIX 上会话目录的权限位：只有本人可读写执行。
 SESSION_DIR_MODE = 0o700
@@ -95,6 +100,11 @@ class SessionInfo:
     def meta_path(self) -> Path:
         """会话元信息文件路径。"""
         return self.path / SESSION_META_NAME
+
+    @property
+    def temp_dir(self) -> Path:
+        """会话私有临时目录（按需创建；权限 0o700）。"""
+        return self.path / SESSION_TEMP_DIR_NAME
 
     def to_dict(self) -> dict[str, Any]:
         """序列化为可写入 ``session.json`` 的字典。"""
@@ -249,6 +259,11 @@ def new_session(
         encoding="utf-8",
     )
     return info
+
+
+def session_temp_dir(info: SessionInfo) -> Path:
+    """返回会话私有临时目录路径（不保证已存在，写入方按需创建并收紧权限）。"""
+    return info.temp_dir
 
 
 def load_session(

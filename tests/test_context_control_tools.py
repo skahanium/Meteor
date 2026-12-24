@@ -22,6 +22,7 @@ from typing import Any
 
 from meteor.cancel import CancelToken
 from meteor.context.assembler import CompactingAssembler, DefaultContextAssembler
+from meteor.context.livelock import detect_livelock
 from meteor.context.log import InMemoryLog
 from meteor.context.sweep import pending_model_requests, plan_sweep, sweep_context
 from meteor.permission import AccessRequest, PermissionEngine
@@ -258,6 +259,66 @@ class TestSweepContextTool:
 
 
 class TestModelSelfTrigger:
+    async def test_model_requested_sweep_carries_paths_and_triggers_livelock(self) -> None:
+        """模型自管默认路径：清扫摘要必须带路径，否则压缩后重读无法被活锁检测看到。"""
+        log = InMemoryLog()
+        log.append(UserMessageEvent(agent_id="root", message=Message.user("任务")))
+        log.append(
+            AssistantMessageEvent(
+                agent_id="root",
+                message=Message.assistant(
+                    "", tool_calls=(ToolCallBlock(id="c0", name="read_file", arguments_raw="{}"),)
+                ),
+                finish_reason="tool_calls",
+            )
+        )
+        log.append(
+            ToolResultEvent(
+                agent_id="root",
+                name="read_file",
+                result=ToolResultBlock(
+                    tool_call_id="c0",
+                    content="内容" * 4000,
+                    metadata={"path": Path("/tmp/a.py")},
+                ),
+            )
+        )
+        await _call(
+            make_sweep_context_tool(),
+            {"tool_call_ids": ["c0"], "reason": "直接用不上了"},
+            _ctx(log),
+        )
+
+        _decision, summary = sweep_context(log, "root", trigger="model_self")
+
+        assert summary is not None
+        assert summary.paths == (Path("/tmp/a.py"),), "path 必须来自被扫结果的 metadata"
+
+        log.append(
+            AssistantMessageEvent(
+                agent_id="root",
+                message=Message.assistant(
+                    "", tool_calls=(ToolCallBlock(id="c1", name="read_file", arguments_raw="{}"),)
+                ),
+                finish_reason="tool_calls",
+            )
+        )
+        log.append(
+            ToolResultEvent(
+                agent_id="root",
+                name="read_file",
+                result=ToolResultBlock(
+                    tool_call_id="c1",
+                    content="再读一遍",
+                    metadata={"path": Path("/tmp/a.py")},
+                ),
+            )
+        )
+
+        assert len(detect_livelock(log.events_for("root"))) == 1, (
+            "模型自管清扫后重读同一路径必须命中活锁"
+        )
+
     def test_rule_marks_do_not_drive_model_self(self) -> None:
         """``model_self`` 只认模型的请求——规则标记不参与，否则就退化成框架替模型管。"""
         log, dead = _log_with_result()

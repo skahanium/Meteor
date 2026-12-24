@@ -28,7 +28,6 @@ from meteor.session import (
     new_session,
 )
 from meteor.tools.base import ToolRegistry
-from meteor.tools.truncate import DEFAULT_MAX_OUTPUT_CHARS
 from meteor.types import AgentSpec, Boundary, Budget
 
 __all__ = [
@@ -107,7 +106,7 @@ def start_new_session(
     agent_id: str = "root",
     state_dir: Path | None = None,
     session_id: str | None = None,
-    max_output_chars: int = DEFAULT_MAX_OUTPUT_CHARS,
+    max_output_chars: int | None = None,
 ) -> SessionStartup:
     """新建会话并返回可对话的句柄（后续事件落盘）。
 
@@ -129,6 +128,7 @@ def start_new_session(
         tools=tools,
         log=log,
         max_output_chars=max_output_chars,
+        full_output_dir=info.temp_dir,
     )
     return SessionStartup(agent=handle, info=info, kind="new", log_owner=log)
 
@@ -144,7 +144,7 @@ def resume_session(
     model_override: str | None = None,
     workspace_override: Path | None = None,
     max_steps: int | None = None,
-    max_output_chars: int = DEFAULT_MAX_OUTPUT_CHARS,
+    max_output_chars: int | None = None,
     strict: bool = True,
     allow_truncated_tail: bool = True,
 ) -> SessionStartup:
@@ -183,7 +183,7 @@ def resume_latest_session(
     model_override: str | None = None,
     workspace_override: Path | None = None,
     max_steps: int | None = None,
-    max_output_chars: int = DEFAULT_MAX_OUTPUT_CHARS,
+    max_output_chars: int | None = None,
     strict: bool = True,
     allow_truncated_tail: bool = True,
 ) -> SessionStartup:
@@ -222,7 +222,7 @@ def _restore(
     tools: ToolRegistry,
     spec: AgentSpec,
     agent_id: str,
-    max_output_chars: int,
+    max_output_chars: int | None,
     strict: bool,
     allow_truncated_tail: bool,
 ) -> SessionStartup:
@@ -260,7 +260,7 @@ def fork_session(
     model_override: str | None = None,
     workspace_override: Path | None = None,
     max_steps: int | None = None,
-    max_output_chars: int = DEFAULT_MAX_OUTPUT_CHARS,
+    max_output_chars: int | None = None,
 ) -> SessionStartup:
     """从 ``base`` 分叉出一条新会话（``--fork-at <N>``）。"""
     resolved = _resolve_spec(

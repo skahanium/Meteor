@@ -23,13 +23,16 @@ from pathlib import Path
 
 from meteor.agent.events import EventStream
 from meteor.agent.handle import AgentHandle
-from meteor.context.assembler import ContextAssembler, DefaultContextAssembler
+from meteor.context.assembler import (
+    CompactingAssembler,
+    ContextAssembler,
+    DefaultContextAssembler,
+)
 from meteor.context.log import FileSessionLog
 from meteor.context.recovery import validate_log
 from meteor.model.base import ModelProvider
-from meteor.session import SessionInfo
+from meteor.session import SessionInfo, session_temp_dir
 from meteor.tools.base import ToolRegistry
-from meteor.tools.truncate import DEFAULT_MAX_OUTPUT_CHARS
 from meteor.types import AgentSpec, AssistantMessageEvent, Boundary
 
 __all__ = ["RecoveryError", "RestoredAgent", "restore_agent"]
@@ -93,7 +96,8 @@ def restore_agent(
     agent_id: str = "root",
     events: EventStream | None = None,
     assembler: ContextAssembler | None = None,
-    max_output_chars: int = DEFAULT_MAX_OUTPUT_CHARS,
+    max_output_chars: int | None = None,
+    full_output_dir: Path | None = None,
     strict: bool = True,
     allow_truncated_tail: bool = True,
 ) -> RestoredAgent:
@@ -110,9 +114,13 @@ def restore_agent(
             保证恢复后的配置与建会话时一致。
         agent_id: 要恢复哪个智能体的对话（多智能体日志里按 id 取子树）。
         events: 事件流；缺省新建一个空流（前端随后订阅它）。
-        assembler: 上下文投影器；缺省用 ``DefaultContextAssembler``——
-            **必须与原进程用同一个配置**，否则恢复后的投影会漂移。
-        max_output_chars: 工具输出截断上限。
+        assembler: 上下文投影器；缺省用**带压缩的** ``CompactingAssembler``
+            （与 ``AgentHandle`` 默认一致）——必须与原进程用同一个配置，
+            否则恢复后的压缩行为会漂移。要"只投影不压缩"显式传
+            ``DefaultContextAssembler()``。
+        max_output_chars: 工具输出总上限；``None`` 按类型自动分档（M4-6）。
+        full_output_dir: 完整输出落盘目录；缺省用会话私有临时目录
+            ``<session>/tmp``。
         strict: 为真时校验发现问题就拒绝恢复并抛 ``RecoveryError``；
             为假时照常恢复，把问题留给调用方自己看。
         allow_truncated_tail: 为真（默认）时接受"尾部半行被丢弃"——
@@ -172,8 +180,13 @@ def restore_agent(
         tools=tools,
         log=log,
         events=events if events is not None else EventStream(),
-        assembler=assembler if assembler is not None else DefaultContextAssembler(),
+        assembler=(
+            assembler
+            if assembler is not None
+            else CompactingAssembler(inner=DefaultContextAssembler())
+        ),
         max_output_chars=max_output_chars,
+        full_output_dir=full_output_dir if full_output_dir is not None else session_temp_dir(info),
     )
     # 恢复累计步数：让 snapshot().step 与兜底 tool_call_id 接续历史，而不是归零。
     handle.step = sum(

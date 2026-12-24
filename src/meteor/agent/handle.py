@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, TypeVar
 
 from meteor.agent.events import EventStream, build_snapshot
@@ -20,7 +21,6 @@ from meteor.context.assembler import (
 from meteor.context.log import EventLog, InMemoryLog
 from meteor.model.base import ModelProvider
 from meteor.tools.base import ToolRegistry
-from meteor.tools.truncate import DEFAULT_MAX_OUTPUT_CHARS
 from meteor.types import (
     AgentSnapshot,
     AgentSpec,
@@ -74,7 +74,12 @@ class AgentHandle:
     assembler: ContextAssembler = field(default_factory=_default_assembler)
     events: EventStream = field(default_factory=EventStream)
     cancel: CancelToken = field(default_factory=CancelToken)
-    max_output_chars: int = DEFAULT_MAX_OUTPUT_CHARS
+    #: 工具输出总上限。``None``（默认）= 按输出类型自动分档（M4-6）；
+    #: 显式正整数会覆盖分档，统一所有输出的上限。
+    max_output_chars: int | None = None
+    #: 截断时完整输出的落盘目录（会话私有临时目录）；``None`` = 不落盘，
+    #: 截断提示里不给"完整内容在哪"。文件会话由 session_wiring 接到 ``<session>/tmp``。
+    full_output_dir: Path | None = None
     #: 权限判定器（M3）。``None`` 表示判定未接线——管道会跳过判定。
     #: 由装配处（CLI / session_wiring）构造，循环只负责传下去。
     engine: Any | None = None
