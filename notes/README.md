@@ -19,20 +19,16 @@
 
 ## 当前内容
 
-（空——M4 已结项，其施工计划、调研笔记与实验记录的结论已全部回写进 `docs/`：
+M5 施工计划（进行中）：
 
-- M4 的压缩机制与实测 → [原理 02](../docs/10-concepts/02-context-assembly.md)、
-  [原理 03](../docs/10-concepts/03-tools.md)、
-  [ADR-0014](../docs/20-design/decisions/0014-context-edit-scheduling.md)（**已定稿**）、
-  [事件类型字典](../docs/40-reference/events.md)、
-  [调试指南](../docs/30-guide/debugging.md)、
-  [术语表](../docs/00-why/glossary.md)、
-  [路线图](../docs/90-roadmap.md)；
-- 2×2 实验的脚本留在代码里（`src/meteor/testing/compaction_experiment.py`，
-  可复跑：`pdm run python -m meteor.testing.compaction_experiment --all`）——
-  结论已写进 ADR-0014，脚本留着是因为"推翻条件"里第一条就是"拿到真实后端要重跑"；
-- M2 / M3 的结论回写位置见 git 历史。）
+- [`m5-plan.md`](m5-plan.md) —— M5 总计划：目标、验收标准、开工前现状、明确不做、待拍板决定、分步表、已知的坑；
+- [`m5/`](m5/) —— M5-1 ~ M5-11 十一份分步施工单。
+  生命周期：M5 阶段结束时删除，结论回写 `docs/`（**ADR-0019 / 0020 定稿**、ADR-0018 修订、原理 06、
+  调试指南、事件字典与路线图）。
 
 ## 已结项
 
-M2、M3、M4 的短期文档均已删除，结论见上。
+M2、M3、M4 的短期文档均已删除，结论见 `docs/` 与 git 历史：
+M4 → [原理 02](../docs/10-concepts/02-context-assembly.md)、
+[ADR-0014](../docs/20-design/decisions/0014-context-edit-scheduling.md)、
+[路线图](../docs/90-roadmap.md)。
