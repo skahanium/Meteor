@@ -452,9 +452,10 @@ class TestRegistryAndEndToEnd:
             assert tool.access.path_args == ("path",)
 
     def test_builtin_registry_contains_all_four(self) -> None:
-        assert create_builtin_registry().names() == (
-            "read_file", "write_file", "edit_file", "bash"
-        )
+        """四个核心原语必须在（顺序稳定）；M4-4 的上下文原语默认追加在后。"""
+        names = create_builtin_registry().names()
+        assert names[:4] == ("read_file", "write_file", "edit_file", "bash")
+        assert set(names[4:]) == {"mark_context", "sweep_context"}
 
     async def test_end_to_end_write_then_read(self, tmp_path: Path) -> None:
         """真实管道：写进去，再读出来，内容一致。"""

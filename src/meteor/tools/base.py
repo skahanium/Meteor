@@ -75,6 +75,12 @@ class ToolContext:
     #: 声明成 ``Callable[[Any], Any]``：``record`` 是泛型方法，直接写死
     #: ``BaseEvent`` 会与 ``AgentHandle.record`` 的签名不兼容。
     record: Callable[[Any], Any] | None = None
+    #: **只读**解析器：``tool_call_id`` → 那条工具结果的日志序号（找不到返回 ``None``）。
+    #: 上下文控制原语用它把模型点名的调用翻译成日志序号——**模型只知道自己的
+    #: ``tool_call_id``，不知道日志 ``seq``**（M4-3 实验实测：按 ``seq`` 寻址时
+    #: 模型自管两格永远空转，因为模型根本无从得知序号）。
+    #: 由循环注入，工具层因此不必导入 ``context/``（架构守卫守着这条）。
+    resolve_result_seq: Callable[[str], int | None] | None = None
 
 
 @dataclass(frozen=True)

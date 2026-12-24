@@ -91,9 +91,20 @@ class TestShellProviders:
         assert isinstance(default_shell_provider("win32"), WindowsPowerShellProvider)
 
     def test_builtin_registry_order_and_specs(self) -> None:
-        """注册顺序固定：说明书前缀抖动会打掉前缀缓存（ADR-0016 的原语表顺序）。"""
+        """注册顺序固定：说明书前缀抖动会打掉前缀缓存（ADR-0016 的原语表顺序）。
+
+        默认含 M4-4 的两个上下文控制原语（ADR-0014 定稿"交给模型"）；
+        四个核心原语的相对顺序不变。
+        """
         registry = create_builtin_registry()
-        expected = ("read_file", "write_file", "edit_file", "bash")
+        expected = (
+            "read_file",
+            "write_file",
+            "edit_file",
+            "bash",
+            "mark_context",
+            "sweep_context",
+        )
         assert registry.names() == expected
         assert [spec.name for spec in registry.specs()] == list(expected)
 

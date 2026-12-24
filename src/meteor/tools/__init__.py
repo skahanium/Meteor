@@ -12,6 +12,12 @@ from meteor.tools.base import (
     ToolRegistry,
     ToolResult,
 )
+from meteor.tools.context_control import (
+    MARK_CONTEXT_SCHEMA,
+    SWEEP_CONTEXT_SCHEMA,
+    make_mark_context_tool,
+    make_sweep_context_tool,
+)
 from meteor.tools.bash import (
     BASH_SCHEMA,
     DEFAULT_BASH_TIMEOUT,
@@ -46,20 +52,36 @@ from meteor.tools.write_file import (
 from meteor.tools.validate import validate_args
 
 
-def create_builtin_registry(shell: ShellProvider | None = None) -> ToolRegistry:
+def create_builtin_registry(
+    shell: ShellProvider | None = None, *, context_control: bool = True
+) -> ToolRegistry:
     """创建内置原语注册表（顺序稳定——说明书前缀抖动会打掉前缀缓存）。
 
     顺序：``read_file`` → ``write_file`` → ``edit_file`` → ``bash``。
     读写原语在前、逃生舱在后，与 ADR-0016 的原语表一致。
+
+    Args:
+        context_control: 是否注册上下文控制原语（``mark_context`` /
+            ``sweep_context``，M4-4 的"模型自管"）。**默认开启**——
+            [ADR-0014](../20-design/decisions/0014-context-edit-scheduling.md) 定稿
+            "由谁做"= **交给模型**：不注册它们，模型手里就没有清理的能力，
+            "交给模型"就成了空话（实测踩过：只改默认触发方式、不注册工具，
+            等于永不压缩）。
+
+            **代价要说清**：原理 02 实测四个原语的说明书已占首轮输入 90%，
+            多两个工具就多两份每一轮都要重付的固定成本（实测约 +15%）。
+            这是为"模型能自己管"付的固定成本，不是免费的。
+            传 ``context_control=False`` 可关掉——那等于明确选择"不让模型管"。
     """
-    return ToolRegistry(
-        (
-            make_read_file_tool(),
-            make_write_file_tool(),
-            make_edit_file_tool(),
-            make_bash_tool(shell=shell),
-        )
+    tools: tuple[Tool, ...] = (
+        make_read_file_tool(),
+        make_write_file_tool(),
+        make_edit_file_tool(),
+        make_bash_tool(shell=shell),
     )
+    if context_control:
+        tools = tools + (make_mark_context_tool(), make_sweep_context_tool())
+    return ToolRegistry(tools)
 
 
 __all__ = [
@@ -94,4 +116,8 @@ __all__ = [
     "BASH_SCHEMA",
     "make_bash_tool",
     "create_builtin_registry",
+    "MARK_CONTEXT_SCHEMA",
+    "SWEEP_CONTEXT_SCHEMA",
+    "make_mark_context_tool",
+    "make_sweep_context_tool",
 ]

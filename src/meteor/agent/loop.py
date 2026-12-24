@@ -201,6 +201,7 @@ async def _execute_tool_batch(
             agent_id=agent.id, workspace=agent.spec.boundary.workspace, cancel=batch_cancel,
             boundary=agent.spec.boundary, engine=agent.engine, record=agent.record,
             approver=agent.approver, approval_lock=approval_lock,
+            resolve_result_seq=agent.resolve_result_seq,
         )
         result = await execute_tool_call(call, registry, ctx, max_output_chars=agent.max_output_chars)
         return result, int((time.perf_counter() - started) * 1000)

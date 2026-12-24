@@ -12,7 +12,11 @@ from typing import Any, TypeVar
 
 from meteor.agent.events import EventStream, build_snapshot
 from meteor.cancel import CancelToken
-from meteor.context.assembler import ContextAssembler, DefaultContextAssembler
+from meteor.context.assembler import (
+    CompactingAssembler,
+    ContextAssembler,
+    DefaultContextAssembler,
+)
 from meteor.context.log import EventLog, InMemoryLog
 from meteor.model.base import ModelProvider
 from meteor.tools.base import ToolRegistry
@@ -23,6 +27,7 @@ from meteor.types import (
     AgentStatus,
     LogEvent,
     Message,
+    ToolResultEvent,
     Usage,
     UserMessageEvent,
 )
@@ -30,6 +35,15 @@ from meteor.types import (
 __all__ = ["AgentHandle", "RunResult"]
 
 _E = TypeVar("_E", bound=LogEvent)
+
+
+def _default_assembler() -> ContextAssembler:
+    """默认投影器：带压缩（标记 → 活锁检测 → 清扫）。
+
+    包一层函数而不是直接 ``default_factory=CompactingAssembler``：
+    ``CompactingAssembler`` 有必填字段 ``inner``，不能当无参工厂用。
+    """
+    return CompactingAssembler(inner=DefaultContextAssembler())
 
 
 @dataclass(frozen=True)
@@ -54,7 +68,10 @@ class AgentHandle:
     tools: ToolRegistry
     parent_id: str | None = None
     log: EventLog = field(default_factory=InMemoryLog)
-    assembler: ContextAssembler = field(default_factory=DefaultContextAssembler)
+    #: 上下文投影器。**默认带压缩**（``CompactingAssembler``，M4-4/M4-5）：
+    #: 标记、活锁检测与清扫都在 ``assemble()`` 里触发，循环不感知（原则 1）。
+    #: 要"只投影不压缩"就显式传 ``DefaultContextAssembler()``。
+    assembler: ContextAssembler = field(default_factory=_default_assembler)
     events: EventStream = field(default_factory=EventStream)
     cancel: CancelToken = field(default_factory=CancelToken)
     max_output_chars: int = DEFAULT_MAX_OUTPUT_CHARS
@@ -73,6 +90,17 @@ class AgentHandle:
         stamped = self.log.append(event)
         self.events.emit(stamped)
         return stamped
+
+    def resolve_result_seq(self, tool_call_id: str) -> int | None:
+        """只读：某个 ``tool_call_id`` 的工具结果在日志里的序号（找不到返回 ``None``）。
+
+        模型只知道自己的 ``tool_call_id``；上下文控制原语靠这个方法把它翻译成
+        日志序号。**只读、纯查表**——不改日志、不缓存，每次扫一遍本智能体的事件。
+        """
+        for event in self.log.events_for(self.id):
+            if isinstance(event, ToolResultEvent) and event.result.tool_call_id == tool_call_id:
+                return event.seq
+        return None
 
     def add_user_message(self, text: str) -> UserMessageEvent:
         """向会话日志写入一条用户输入事件并广播给前端。"""

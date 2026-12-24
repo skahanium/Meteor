@@ -35,12 +35,19 @@ from typing import Any
 from meteor.agent import AgentHandle, run_agent
 from meteor.app.permissions import wire_permissions
 from meteor.context import InMemoryLog
-from meteor.context.marks import mark_context
+from meteor.context.assembler import CompactingAssembler, DefaultContextAssembler
+from meteor.context.livelock import detect_livelock
+from meteor.context.sweep import SweepTrigger, pending_model_requests
 from meteor.model import ChatCompletionsProvider
 from meteor.testing.fake_model import FakeModel
 from meteor.testing.script import parse_replies
 from meteor.tools import create_builtin_registry
-from meteor.types import AgentSpec, Boundary, Budget
+from meteor.types import (
+    AgentSpec,
+    Boundary,
+    Budget,
+    CompactionSummaryEvent,
+)
 
 __all__ = ["ExperimentResult", "CELLS", "run_cell", "main"]
 
@@ -88,47 +95,110 @@ class ExperimentResult:
         )
 
 
+def swept_now(events: tuple[Any, ...]) -> bool:
+    """这份日志里是否已经发生过清扫。"""
+    return any(isinstance(e, CompactionSummaryEvent) for e in events)
+
+
+def _self_manage_step(call_id: str, tool: str, **arguments: Any) -> dict[str, Any]:
+    """一步"模型自管"：模型主动调上下文控制原语。
+
+    **为什么需要它**：B/C/D 三格的自变量是"模型自己管不管"。剧本里不写这一步，
+    模型就永远不会调 ``mark_context`` / ``sweep_context``，那三格就成了空转
+    ——M4-3 曾因此空转过一次（清扫没实现），这里同理：变量必须真的存在。
+    """
+    return {"tool_calls": [{"id": call_id, "name": tool, "arguments": arguments}]}
+
+
 def _task_script(task: str) -> list[dict[str, Any]]:
-    """三个任务各一份剧本——都足够长，能触发标记。
+    """三个任务各一份剧本——都足够长，能触发标记与**清扫**。
 
     **注意**：剧本是"模型怎么回"，任务本身的意义在于制造真实的上下文增长。
+
+    三个任务都遵守同一条**量级**要求：先读几块大内容，再跑十几步小增量。
+    这是实测出来的前提——若每条内容一样大、对话匀速增长，
+    租金/买断比值恒定在 1:10 附近，**永远**达不到买断价，清扫不发生，
+    四格的 token 数就会完全相同，实验成了空转（M4-3 曾因此空转过一次）。
     """
-    if task == "T1":  # 多文件阅读后修改：制造重复读
-        return [
-            {"tool_calls": [{"id": "c1", "name": "read_file",
-                             "arguments": {"path": "a.py"}}]},
-            {"tool_calls": [{"id": "c2", "name": "read_file",
-                             "arguments": {"path": "b.py"}}]},
-            {"tool_calls": [{"id": "c3", "name": "read_file",
-                             "arguments": {"path": "a.py"}}]},
-            {"tool_calls": [{"id": "c4", "name": "write_file",
+    if task == "T1":  # 多文件阅读后修改：制造重复读（superseded）
+        replies: list[dict[str, Any]] = [
+            {"tool_calls": [{"id": "c1", "name": "read_file", "arguments": {"path": "a.py"}}]},
+            {"tool_calls": [{"id": "c2", "name": "read_file", "arguments": {"path": "a.py"}}]},
+            # 模型自己判断：第一次读 a.py 已被第二次取代，不再需要。
+            _self_manage_step("m1", "mark_context", tool_call_id="c1",
+                              reason="a.py 已重新读过，第一版内容用不上了"),
+            {"tool_calls": [{"id": "c3", "name": "read_file", "arguments": {"path": "b.py"}}]},
+        ]
+        replies += [
+            {"tool_calls": [{"id": f"n{i}", "name": "read_file",
+                             "arguments": {"path": "small.py"}}]}
+            for i in range(12)
+        ]
+        replies += [
+            _self_manage_step("s1", "sweep_context", tool_call_ids=["c1"],
+                              reason="a.py 的旧内容确认不再需要"),
+            {"tool_calls": [{"id": "w1", "name": "write_file",
                              "arguments": {"path": "b.py", "content": "x = 1\n"}}]},
             {"text": "已修改 b.py。"},
         ]
+        return replies
     if task == "T2":  # 跑测试并修 bug：制造重复命令输出
-        return [
+        replies = [
             {"tool_calls": [{"id": "c1", "name": "bash",
-                             "arguments": {"command": "pytest -q"}}]},
+                             "arguments": {"command": "seq 1 400"}}]},
             {"tool_calls": [{"id": "c2", "name": "bash",
-                             "arguments": {"command": "pytest -q"}}]},
-            {"tool_calls": [{"id": "c3", "name": "bash",
-                             "arguments": {"command": "pytest -q"}}]},
+                             "arguments": {"command": "seq 1 400"}}]},
+            _self_manage_step("m1", "mark_context", tool_call_id="c1",
+                              reason="同一条命令已重跑，旧输出不再需要"),
+        ]
+        replies += [
+            {"tool_calls": [{"id": f"n{i}", "name": "bash",
+                             "arguments": {"command": f"echo step-{i}"}}]}
+            for i in range(12)
+        ]
+        replies += [
+            _self_manage_step("s1", "sweep_context", tool_call_ids=["c1"],
+                              reason="旧输出确认不再需要"),
             {"text": "测试已通过。"},
         ]
-    # T3：跨多轮重构：长对话
-    return [
+        return replies
+    # T3：跨多轮重构：长对话 + 活锁风险（清扫后再重读）
+    replies = [
         {"tool_calls": [{"id": f"c{i}", "name": "read_file",
-                         "arguments": {"path": f"m{i % 3}.py"}}]}
-        for i in range(1, 7)
-    ] + [{"text": "重构完成。"}]
+                         "arguments": {"path": f"m{i % 2}.py"}}]}
+        for i in range(2)
+    ]
+    replies += [
+        _self_manage_step("m1", "mark_context", tool_call_id="c0",
+                          reason="m0.py 已重新读过，第一版用不上了"),
+    ]
+    replies += [
+        {"tool_calls": [{"id": f"n{i}", "name": "read_file",
+                         "arguments": {"path": "small.py"}}]}
+        for i in range(12)
+    ]
+    replies += [
+        _self_manage_step("s1", "sweep_context", tool_call_ids=["c0"],
+                          reason="m0.py 的旧内容确认不再需要"),
+    ]
+    replies += [
+        {"tool_calls": [{"id": f"r{i}", "name": "read_file",
+                         "arguments": {"path": "m0.py"}}]}
+        for i in range(3)
+    ]
+    replies += [{"text": "重构完成。"}]
+    return replies
 
 
 def _prepare_workspace(task: str, root: Path) -> Path:
     """造一个工作区，让任务的工具调用真的有东西可读可写。"""
     workspace = root / task
     workspace.mkdir(parents=True, exist_ok=True)
+    # 大文件：早期读入、之后被取代的死内容（估算每块近千 token）。
     for name in ("a.py", "b.py", "m0.py", "m1.py", "m2.py"):
-        (workspace / name).write_text(f"# {name}\nvalue = 1\n" * 40, encoding="utf-8")
+        (workspace / name).write_text(f"# {name}\nvalue = 1\n" * 3000, encoding="utf-8")
+    # 小文件：之后的十几步小增量——买断价靠它们控制在一个可回本的范围。
+    (workspace / "small.py").write_text("x = 1\n", encoding="utf-8")
     return workspace
 
 
@@ -152,6 +222,13 @@ async def run_cell(
         cell=cell, sweep=sweep, mark_source=mark_source, task=task, completed=False
     )
 
+    # 上下文工具（mark_context / sweep_context）什么时候必须给模型：
+    # * 标记来源是"模型显式"——没有工具它就标不了；
+    # * 清扫决策是"模型自管"——没有工具它就永远不扫，那一格等于空转。
+    # 剧本里的模型不主动调它时，脚本会如实记一条"本格不能用于对比"。
+    use_context_tools = mark_source == "model" or sweep == "model_self"
+    trigger: SweepTrigger = "lazy_sweep" if sweep == "lazy_sweep" else "model_self"
+
     with FakeModel(script) as fake:
         async with ChatCompletionsProvider(base_url=fake.base_url) as provider:
             agent = AgentHandle(
@@ -159,26 +236,36 @@ async def run_cell(
                 spec=AgentSpec(
                     name="root", model="m",
                     boundary=Boundary(workspace=workspace),
-                    budget=Budget(max_steps=20),
+                    budget=Budget(max_steps=40),
                 ),
                 model=provider,
-                tools=create_builtin_registry(),
+                tools=create_builtin_registry(context_control=use_context_tools),
                 log=InMemoryLog(),
+                assembler=CompactingAssembler(
+                    inner=DefaultContextAssembler(),
+                    trigger=trigger,
+                    rule_marks=(mark_source == "rule"),
+                ),
             )
             wire_permissions(agent)
             agent.add_user_message(f"任务 {task}")
             run_result = await run_agent(agent)
 
-            # 规则标记：跑确定性标记器（零模型调用）。
-            # 模型显式标记：这一格需要模型主动调标记工具——M4 的机制里
-            # 它还没有实现，实验里按"无标记"记录并如实注明。
-            if mark_source == "rule":
-                appended = mark_context(agent.log, "root")
-                result.marks = len(appended)
-            else:
+            events = agent.log.events_for("root")
+            result.marks = len(
+                [e for e in events if type(e).__name__ == "ContextMarkedEvent"]
+            )
+            if mark_source == "model" and result.marks == 0:
                 result.notes.append(
-                    "模型显式标记需要标记工具（M4 未实现），本格按无标记运行"
+                    "模型这一格没有主动标记——本格结果不能用于对比"
+                    + "（标记来源是 2×2 的第二个变量，缺了就是空转）"
                 )
+            if sweep == "model_self" and not swept_now(events):
+                result.notes.append(
+                    "模型自管这一格没有主动请求清扫——本格结果不能用于对比"
+                    + "（清扫决策是 2×2 的第一个变量，缺了就是空转）"
+                )
+            result.livelock_hits = len(detect_livelock(events))
 
             for capture in fake.captures:
                 usage = capture.usage
@@ -193,16 +280,29 @@ async def run_cell(
             result.steps = run_result.steps
             result.completed = bool(run_result.text)
 
-            swept = [
-                e for e in agent.log.all_events()
-                if type(e).__name__ == "CompactionSummaryEvent"
-            ]
+            swept = [e for e in events if isinstance(e, CompactionSummaryEvent)]
             if require_sweep and not swept:
-                result.notes.append(
-                    "⚠ 清扫没有发生——本格结果不能用于对比。"
-                    + "四格的 token 数会完全相同（标记不影响投影）。"
-                    + "先实现 M4-4 的清扫，再跑实验。"
-                )
+                # 区分两种"没扫"，它们的含义完全不同：
+                # ① 模型自管格：模型压根没请求清扫 → 自变量缺失，本格作废；
+                # ② LazySweep 格：账没算过来（租金 < 买断价）→ 这是机制的**正确行为**，
+                #    不是失效。但它确实意味着"这一格没体现清扫"，要在结论里如实说明。
+                requested = bool(pending_model_requests(events))
+                if sweep == "model_self":
+                    result.notes.append(
+                        "⚠ 模型自管格没有请求清扫——本格不能用于对比"
+                        + "（清扫决策是自变量，缺了就是空转）。"
+                    )
+                elif requested:
+                    result.notes.append(
+                        "模型标记/请求了，但框架按账判定租金未达买断价，本任务内未清扫"
+                        + "——这是 LazySweep 的正确行为，不是失效；"
+                        + "但这一格没有体现清扫带来的成本差异。"
+                    )
+                else:
+                    result.notes.append(
+                        "⚠ 没有标记达到买断价，本任务内未发生清扫"
+                        + "——这一格不能用于对比（清扫没发生，token 差异不来自压缩）。"
+                    )
 
     return result
 
