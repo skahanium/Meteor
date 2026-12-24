@@ -53,6 +53,91 @@ pdm run python -m meteor.testing.capture /tmp/captures.jsonl
 2. **`[messages]` 列表**：除末尾本轮追加的条目外，前面的条目应当全标 `旧（前缀）`；若中段变 `新`，说明某处违背了"只追加，不改写"；
 3. **`[token]` 账本与末尾汇总**：观察 `prompt_tokens` 增长速度与缓存命中率变化。
 
+## 二·五、查压缩与活锁问题
+
+压缩的所有线索都在日志里——**先看事件，再猜原因**。
+
+### 1. "为什么这条历史没进请求？"
+
+```python
+from meteor.context import read_events_readonly, swept_seqs_from
+
+events, _ = read_events_readonly("~/.local/state/meteor/sessions/<id>/events.jsonl")
+swept = swept_seqs_from(events)
+```
+
+三类事件分工明确，按序号对齐着看：
+
+| 事件 | 回答什么 |
+|---|---|
+| `context_marked` | **谁被标记了、为什么**（`kind` 是四类死内容里的哪一类、`source` 是规则还是模型） |
+| `compaction_summary` | **清掉了什么、为什么现在扫、涉及哪些路径、保留了哪些**（`reason` 里带租金与买断的具体数字） |
+| `compaction_paused` | **清扫被暂停了**（活锁命中；`until_turn` 说明暂停到第几轮） |
+
+被扫的内容**仍在日志里**——压缩只是"投影时跳过"，所以永远可以回溯。
+
+### 2. "为什么该扫的没扫？"
+
+看 `compaction_summary` 有没有出现。没有就是账没算过来：买断费按
+"被扫内容**之后**所有内容"算，中段的小条目几乎扫不动（实测：反复读同一个大文件
+12 次，标记 12 条、清扫 0 次）。想确认账本：
+
+```python
+from meteor.context import project_rent
+print(project_rent(log, "root").describe())
+# seq=5 租金=10368 买断=10000 该扫；seq=8 租金=1200 买断=30000 不扫
+```
+
+### 3. "清扫为什么停了？"
+
+看有没有 `compaction_paused`：活锁命中后清扫会暂停**到本轮结束**，
+下一条用户消息到来即自动失效。如果暂停一直不解除，看 `until_turn`
+是不是大于当前用户轮次数。
+
+### 4. "模型为什么在反复读同一个文件？"
+
+这是活锁的典型症状。`compaction_paused` 的 `reason` 里写着是哪个路径、
+在哪次清扫之后多少轮被重读；给模型的那条提示是 `harness_message` 事件，
+它**追加在历史末尾**（原则 4），所以不会打掉前缀缓存。
+
+### 5. "模型为什么不清？"（模型自管）
+
+上下文控制原语**默认注册**（ADR-0014 定稿：默认给能力、不给义务）。
+如果传了 `create_builtin_registry(context_control=False)`，模型手里就没有
+`mark_context` / `sweep_context`，它想清也清不了——**那是明确选择"不让模型管"**，
+此时默认触发方式（`model_self`）等于永不压缩，要压就得改用 `lazy_sweep`。
+
+模型调了但没生效时看三处：
+
+| 现象 | 看哪里 |
+|---|---|
+| 工具返回"找不到 tool_call_id" | 模型填错了 id。它只知道自己发起调用时的 `tool_call_id`，**不知道日志 `seq`** |
+| 有 `sweep_requested` 但没 `compaction_summary` | 清扫请求没兑现：暂停期间不扫，或模型点名的 id 一个都认不出 |
+| 有 `context_marked`（`source="model"`）但没清扫 | `lazy_sweep` 只按账判定，模型标记不直接触发清扫；`model_self` 才会兑现模型标记 |
+
+### 6. "缓存断点填在哪？"
+
+```python
+request = assembler.assemble(log, "root", spec, tools)
+print(request.cache_breakpoints)   # 下标，指向 messages；空元组 = 没有稳定前缀
+```
+
+断点**数在投影结果上**（`messages` 的下标），不是事件 `seq`——
+投影会跳事件、也会为摘要事件额外产出提示消息，按事件数会算错。
+稳定 = 早于最近一条用户输入 **且** 没被清扫过。
+
+**当前适配器不支持显式断点**（Chat Completions 协议没有这个字段，DeepSeek 只做隐式前缀缓存），
+所以填了也不会改变请求体——用 X 光片确认 `[tools]` 与 `[messages]` 前缀有没有变即可。
+
+### 7. 用 X 光片对比"压缩前后"
+
+```python
+DefaultContextAssembler(apply_compaction=False)   # 压缩前的请求
+DefaultContextAssembler()                          # 压缩后的请求
+```
+
+两条投影的差就是这次清扫到底省了什么。
+
 ## 三、查会话恢复与分叉的问题
 
 会话状态全部来自落盘日志，所以"恢复后行为不对"几乎总能归结为**日志里的某一拍**

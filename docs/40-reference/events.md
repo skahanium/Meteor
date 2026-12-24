@@ -33,8 +33,10 @@
 | `ErrorEvent` | `error` | `code`、`message` | 循环 / 事件流 | 否 |
 | `PermissionDecisionEvent` | `permission_decision` | 见下 | 管道（M3） | 否 |
 | `SideEffectEvent` | `side_effect` | 见下 | 管道（M3） | 否 |
-| `ContextMarkedEvent` | `context_marked` | 见下 | 标记器（M4） | **否**（内部信号） |
+| `ContextMarkedEvent` | `context_marked` | 见下 | 标记器 / 模型（M4） | **否**（内部信号） |
 | `CompactionSummaryEvent` | `compaction_summary` | 见下 | 清扫（M4） | **是**（ADR-0014 要求"让模型知道"） |
+| `CompactionPausedEvent` | `compaction_paused` | 见下 | 活锁检测（M4-5） | **否**（内部信号） |
+| `SweepRequestedEvent` | `sweep_requested` | 见下 | 模型（M4-4） | **否**（内部信号） |
 
 ### `PermissionDecisionEvent`（M3）
 
@@ -79,7 +81,7 @@
 | 字段 | 类型 | 含义 |
 |---|---|---|
 | `target_seq` | `int` | 被标记的**已存在**事件的序号 |
-| `kind` | `superseded` \| `stale` \| `duplicate` \| `similar` | 标记种类（ADR-0014 的四类死内容） |
+| `kind` | `superseded` \| `stale` \| `duplicate` \| `similar` \| `explicit` | 标记种类。前四类是确定性规则识别的死内容；`explicit` 是模型自己点名的（`mark_context` 工具） |
 | `reason` | `str` | 人可读的理由 |
 | `paths` | `tuple[Path, ...]` | 涉及的路径，供活锁检测。**是 `Path` 不是 `str`**——跨平台比较时大小写语义不同 |
 | `source` | `rule` \| `model` | 标记来源。**2×2 实验的第二个变量靠它区分** |
@@ -103,6 +105,39 @@
 
 **原始事件一条都没丢**：清扫只是"投影时跳过"，日志里它们永远还在。
 
+### `CompactionPausedEvent`（M4-5）
+
+活锁命中后写入的"暂停清扫"标记。**暂停必须落日志**：放内存会在恢复会话后丢失，
+而"恢复后接着烧同一个活锁"正是要防的事（2612.29384 实测有一次发了 1.32 亿输入 token
+却没有结果）。
+
+**不进模型上下文**：给模型看的是那条 `HarnessMessageEvent` 提示，暂停标记本身是
+给清扫器看的内部信号。
+
+| 字段 | 类型 | 含义 |
+|---|---|---|
+| `summary_seq` | `int` | 诱发这次重读的那次清扫（`CompactionSummaryEvent` 的序号），用来去重 |
+| `paths` | `tuple[Path, ...]` | 被重读的路径 |
+| `reason` | `str` | 人可读的理由 |
+| `until_turn` | `int` | 暂停到第几个**用户轮次**结束。下一条用户消息到来即自动失效——不会永久卡死 |
+
+### `SweepRequestedEvent`（M4-4）
+
+模型**请求**清扫某些条目（`sweep_context` 工具写入）。**它只是请求，不是结果**：
+真正扫哪几条由装配器判定——不存在的序号、暂停期间的清扫都不兑现。
+工具不能绕过判定直接清，否则活锁防护形同虚设。
+
+**不要求先标记**：模型自己点名就是它的判断。`model_self` 的定义是"模型自己管"，
+框架再要求"必须先 `mark_context`"就等于替模型管了一半。
+
+**不进模型上下文**：模型的意图已经在它的工具调用里，真正要告诉模型的是之后那条
+`CompactionSummaryEvent`。
+
+| 字段 | 类型 | 含义 |
+|---|---|---|
+| `requested_seqs` | `tuple[int, ...]` | 模型点名要清扫的序号 |
+| `reason` | `str` | 模型自己写的理由（会带进清扫摘要） |
+
 ## 流式事件（不进日志）
 
 | 事件 | `type` | 用途 |
@@ -119,7 +154,7 @@
 
 | 视图 | 函数 | 给谁看 | 包含哪些事件 |
 |---|---|---|---|
-| 上下文 | `DefaultContextAssembler.assemble()` | 模型 | 上表标"**是**"的四类 |
+| 上下文 | `DefaultContextAssembler.assemble()` | 模型 | 上表标"**是**"的事件 |
 | 审计 | `project_audit()` | 人 | 全部（算出判定次数、结论、会话完成、副作用） |
 
 审计事件**不进模型上下文**——它们是给人查的，不是给模型看的。

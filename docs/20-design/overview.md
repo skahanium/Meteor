@@ -34,7 +34,10 @@
 | `config.py` | 配置加载：CLI > 环境变量 > TOML > 默认值 | M1 |
 | `session.py` | 会话身份与目录约定（`SessionInfo`、`session.json`，工作区之外硬约束） | M2 |
 | `context/log.py` | 只追加的事件日志接缝（`EventLog`）；M1 内存实现，M2 落盘与恢复/分叉 | M1 起（M2 落盘） |
-| `context/assembler.py` | 日志 → 模型消息的确定性投影；系统提示分段；压缩边界 | M1 起（M4 压缩） |
+| `context/assembler.py` | 日志 → 模型消息的确定性投影；系统提示分段；**成对跳过**被扫内容；`CompactingAssembler` 在此触发标记/活锁检测/清扫（循环不感知）；填 `cache_breakpoints` | M1 起（M4 压缩） |
+| `context/marks.py` | 确定性标记器：四类死内容（已被取代 / 已过期 / 重复 / 相似），零模型调用、零 I/O；畸形 `metadata` 跳过并记警告 | M4 |
+| `context/sweep.py` | 租金账本与买断判定（从日志重算，不放内存）；两种触发方式 `lazy_sweep` / `model_self`；只扫真实存在的工具结果 | M4 |
+| `context/livelock.py` | 活锁检测（清扫后 2 轮内同路径重读）、提示与暂停；纯函数，暂停状态落日志 | M4 |
 | `context/recovery.py` | 恢复时的日志不变量校验（`validate_log`）：`seq` 连续、`tool_call_id` 配对、turn 成对、血缘自洽；只报告不抛异常 | M2 |
 | `context/fork.py` | 分叉点解析（`ForkPoint`）与只读视图（`ForkView`）；`append()` 抛错——写视图等于改写历史 | M2 |
 | `model/` | `ModelProvider` 接口 + Chat Completions（DeepSeek）适配器；重试/降级包装 | M1（M5 加固） |
@@ -206,6 +209,7 @@ src/meteor/
   config.py         配置加载
   session.py        会话身份、元信息与目录约定（工作区之外硬约束）
   context/          事件日志接缝 + 上下文投影 + 审计投影
+                    + 标记（marks）+ 清扫（sweep）+ 活锁检测（livelock）
     log.py          EventLog 协议、InMemoryLog、FileSessionLog 与只读解析
     assembler.py    日志 → ModelRequest 的确定性投影
     recovery.py     恢复时的日志不变量校验（validate_log）
