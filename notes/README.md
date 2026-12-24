@@ -19,24 +19,20 @@
 
 ## 当前内容
 
-（空——M2 已结项，其施工计划与调研笔记的结论已全部回写进 `docs/`：
+（空——M4 已结项，其施工计划、调研笔记与实验记录的结论已全部回写进 `docs/`：
 
-- M2 施工计划的结论 → [原理 04](../docs/10-concepts/04-session-log.md)、
-  [ADR-0008](../docs/20-design/decisions/0008-log-is-source-of-truth.md)、
-  [ADR-0017](../docs/20-design/decisions/0017-session-storage-and-fork.md)、
-  [调试指南](../docs/30-guide/debugging.md)；
-- 调研笔记的结论 → ADR-0004 / 0006 / 0014 与 [能力边界](../docs/20-design/boundary.md)。）
-
-## M4 施工计划（进行中）
-
-- [`m4-plan.md`](m4-plan.md) —— M4 总计划：目标、明确不做、待拍板决定、分步表、已知的坑；
-- [`m4/`](m4/) —— M4-1 ~ M4-8 八份分步施工单。
-  生命周期：M4 阶段结束时删除，结论回写 `docs/`（**ADR-0014 定稿**、原理 02、调试指南）。
+- M4 的压缩机制与实测 → [原理 02](../docs/10-concepts/02-context-assembly.md)、
+  [原理 03](../docs/10-concepts/03-tools.md)、
+  [ADR-0014](../docs/20-design/decisions/0014-context-edit-scheduling.md)（**已定稿**）、
+  [事件类型字典](../docs/40-reference/events.md)、
+  [调试指南](../docs/30-guide/debugging.md)、
+  [术语表](../docs/00-why/glossary.md)、
+  [路线图](../docs/90-roadmap.md)；
+- 2×2 实验的脚本留在代码里（`src/meteor/testing/compaction_experiment.py`，
+  可复跑：`pdm run python -m meteor.testing.compaction_experiment --all`）——
+  结论已写进 ADR-0014，脚本留着是因为"推翻条件"里第一条就是"拿到真实后端要重跑"；
+- M2 / M3 的结论回写位置见 git 历史。）
 
 ## 已结项
 
-M3 的结论已全部回写进 `docs/`（[原理 05](../docs/10-concepts/05-permissions.md)、
-[ADR-0018](../docs/20-design/decisions/0018-permission-and-approval.md)、
-[能力边界](../docs/20-design/boundary.md)、
-[事件类型字典](../docs/40-reference/events.md)、
-[调试指南](../docs/30-guide/debugging.md) 的"查权限问题"一节），短期文档已删除。
+M2、M3、M4 的短期文档均已删除，结论见上。
