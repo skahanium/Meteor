@@ -3,6 +3,11 @@
 > 生命周期：M5 阶段结束时删除。结论回写 `docs/40-reference/events.md` 与
 > `docs/20-design/decisions/0008-log-is-source-of-truth.md`（如涉及）。
 
+> **状态：已完成**（2026-12-24）。落地：`types.py` 五个新持久化事件（`ModelAttemptEvent` /
+> `ModelDegradedEvent` / `BudgetExhaustedEvent` / `SnapshotEvent` / `UndoEvent`）+
+> `SideEffectEvent.snapshot_ref` + 三个解码辅助（`_require_path` / `_require_bool` / `_optional_str`）；
+> 事件字典回写。新增 27 个测试（`tests/test_m5_events.py`），共 1133 passed / 2 skipped。
+
 ## 一、目标
 
 给 M5 的五个动作各一个**可落盘、可重放**的事件位置：重试尝试、降级、预算耗尽、

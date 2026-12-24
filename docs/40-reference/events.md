@@ -1,6 +1,6 @@
 # 事件类型字典
 
-> 状态：已定稿（M4 结束时补齐；M3/M2 欠账一并还上）
+> 状态：已定稿（M4 结束时补齐 M3/M2 欠账；M5 增补五类记账事件与 `SideEffectEvent.snapshot_ref`）
 
 这一页是**查的东西**：每个事件的字段、谁产生它、它进不进模型上下文。
 事件是 Meteor 的唯一事实来源（[ADR-0008](../20-design/decisions/0008-log-is-source-of-truth.md)），
@@ -37,6 +37,11 @@
 | `CompactionSummaryEvent` | `compaction_summary` | 见下 | 清扫（M4） | **是**（ADR-0014 要求"让模型知道"） |
 | `CompactionPausedEvent` | `compaction_paused` | 见下 | 活锁检测（M4-5） | **否**（内部信号） |
 | `SweepRequestedEvent` | `sweep_requested` | 见下 | 模型（M4-4） | **否**（内部信号） |
+| `ModelAttemptEvent` | `model_attempt` | 见下 | 重试包装（M5-3） | **否** |
+| `ModelDegradedEvent` | `model_degraded` | 见下 | 降级包装（M5-4） | **否** |
+| `BudgetExhaustedEvent` | `budget_exhausted` | 见下 | 预算判定（M5-6） | **否** |
+| `SnapshotEvent` | `snapshot` | 见下 | 写原语 / 快照存储（M5-9） | **否** |
+| `UndoEvent` | `undo` | 见下 | undo（M5-10） | **否** |
 
 ### `PermissionDecisionEvent`（M3）
 
@@ -66,7 +71,8 @@
 | `tool_name` | `str` | 工具名 |
 | `kind` | `file_write` \| `file_edit` \| `process_spawn` | 副作用类型 |
 | `target` | `str` | 目标（规范化路径或命令行摘要） |
-| `reversible` | `bool` | 是否可逆。**M3 一律为 `false`**——还没有快照/undo（M5 才有），不提前假装可逆 |
+| `reversible` | `bool` | 是否可逆。**只有确实存了写前快照（`snapshot_ref` 非空）的写才为 `true`**；`bash` 的 `process_spawn` 没有路径、无法做单文件快照，仍如实记 `false` |
+| `snapshot_ref` | `str \| None` | 写前快照的引用（M5-9 起）；无快照为 `null`。旧日志（无此字段）解码为 `null` |
 
 只在操作**真的成功**时记：被拒绝、失败、取消的操作没有副作用。
 
@@ -137,6 +143,65 @@
 |---|---|---|
 | `requested_seqs` | `tuple[int, ...]` | 模型点名要清扫的序号 |
 | `reason` | `str` | 模型自己写的理由（会带进清扫摘要） |
+
+### `ModelAttemptEvent`（M5-3）
+
+一次模型调用尝试的记账（**每次尝试都记，包括第一次**）——"重试了几次、为什么慢"
+必须能从事后日志数出来。
+
+| 字段 | 类型 | 含义 |
+|---|---|---|
+| `attempt` | `int` | 第几次尝试（从 1 起） |
+| `max_attempts` | `int` | 重试策略的上限 |
+| `delay_ms` | `int` | 本次尝试**之前**等待的退避（第一次为 0） |
+| `error_kind` | `str` | 本次尝试失败的异常类名；成功为空串 |
+| `status_code` | `int \| None` | HTTP 失败时的状态码（如 429） |
+
+### `ModelDegradedEvent`（M5-4）
+
+重试耗尽后切换到**显式配置**的备用模型/端点。降级必须留痕——否则用户只看到
+"回复风格变了"却不知道发生了什么。
+
+| 字段 | 类型 | 含义 |
+|---|---|---|
+| `from_model` | `str` | 原模型 |
+| `to_model` | `str` | 降级到的模型/端点 |
+| `reason` | `str` | 为什么降级 |
+| `attempts` | `int` | 主模型耗尽前的尝试次数 |
+
+### `BudgetExhaustedEvent`（M5-6）
+
+预算触顶导致本轮停止。**"因为预算停下来了"与"模型自己说完了"必须在日志里分得清**。
+
+| 字段 | 类型 | 含义 |
+|---|---|---|
+| `limit` | `max_steps` \| `max_tokens` \| `max_cost` \| `consecutive_truncations` | 哪个维度触顶 |
+| `used` | `int` | 已用量（成本维度按"分"取整） |
+| `limit_value` | `int` | 上限值（同口径） |
+
+### `SnapshotEvent`（M5-9）
+
+一次写前快照的记账。只有真的存下了前像，`SideEffectEvent` 才允许记 `reversible=true`。
+
+| 字段 | 类型 | 含义 |
+|---|---|---|
+| `tool_call_id` | `str` | 对应哪次工具调用 |
+| `path` | `Path` | 被快照的目标文件（**是 `Path` 不是 `str`**） |
+| `ref` | `str` | 快照引用（`SnapshotStore` 的文件名/标识） |
+| `existed` | `bool` | 目标原先是否存在；`false` 表示无需前像，撤销即删除 |
+| `bytes_before` | `int` | 写前字节数（新建时为 0） |
+
+### `UndoEvent`（M5-10）
+
+一次撤销操作的记账。**只追加、不改写历史**（原则 4 / ADR-0008）：
+它记录还原了什么、跳过了什么，原日志前缀逐字不变。
+
+| 字段 | 类型 | 含义 |
+|---|---|---|
+| `restored` | `tuple[int, ...]` | 被还原的 `side_effect` 事件序号 |
+| `skipped` | `tuple[int, ...]` | 跳过（不可逆 / 快照缺失）的序号 |
+| `paths` | `tuple[Path, ...]` | 涉及的目标路径 |
+| `reason` | `str` | 为什么撤销 |
 
 ## 流式事件（不进日志）
 

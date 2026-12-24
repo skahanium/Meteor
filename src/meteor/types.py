@@ -30,6 +30,7 @@ __all__ = [
     "AccessAction",
     "PermissionVerdict",
     "SideEffectKind",
+    "BudgetLimit",
     "MarkKind",
     "MarkSource",
     "SandboxMode",
@@ -71,6 +72,11 @@ __all__ = [
     "CompactionSummaryEvent",
     "CompactionPausedEvent",
     "SweepRequestedEvent",
+    "ModelAttemptEvent",
+    "ModelDegradedEvent",
+    "BudgetExhaustedEvent",
+    "SnapshotEvent",
+    "UndoEvent",
     "TextDeltaEvent",
     "ReasoningDeltaEvent",
     "LogEvent",
@@ -91,6 +97,8 @@ AccessAction = Literal["read", "write", "exec", "network", "unknown"]
 PermissionVerdict = Literal["allow", "deny", "ask", "error"]
 #: 副作用种类。``reversible`` 留给 M5 的快照 / undo。
 SideEffectKind = Literal["file_write", "file_edit", "process_spawn"]
+#: 预算耗尽的原因分类（与 ``Budget`` 的字段 + 连续截断熔断对应）。
+BudgetLimit = Literal["max_steps", "max_tokens", "max_cost", "consecutive_truncations"]
 #: 标记种类（ADR-0014 决定 1 的四类死内容）。
 MarkKind = Literal["superseded", "stale", "duplicate", "similar", "explicit"]
 #: 标记来源——**2×2 实验的第二个变量就靠它区分**（规则标记 vs 模型显式标记）。
@@ -514,6 +522,8 @@ class SideEffectEvent(BaseEvent):
 
     ``reversible`` 留给 M5 的写前快照 / undo：M3 的写原语一律记 ``False``，
     因为此时还没有任何恢复机制——**如实记，不要提前假装可逆**。
+    M5 起，只有确实存了写前快照（``snapshot_ref`` 非空）的写才记 ``reversible=True``；
+    ``bash`` 的 ``process_spawn`` 没有路径、无法做单文件快照，仍然如实记 ``False``。
 
     本事件**不投影进模型上下文**——审计数据不是上下文。
     """
@@ -525,6 +535,7 @@ class SideEffectEvent(BaseEvent):
     kind: SideEffectKind
     target: str
     reversible: bool = False
+    snapshot_ref: str | None = None
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -639,6 +650,104 @@ class SweepRequestedEvent(BaseEvent):
 
 
 @dataclass(frozen=True, kw_only=True)
+class ModelAttemptEvent(BaseEvent):
+    """一次模型调用尝试的记账事件（M5-3 重试与退避）。
+
+    每次尝试（包括第一次）都记一条——**尝试次数必须能从事后日志里数出来**，
+    否则"重试了几次、为什么慢"只能靠猜。不改写旧事件，只追加。
+
+    ``delay_ms`` 是这次尝试**之前**等待的退避时长（第一次为 0），
+    ``error_kind`` / ``status_code`` 描述**这次尝试的失败**（成功时为空/None）。
+
+    本事件**不投影进模型上下文**——审计/信号数据不是上下文。
+    """
+
+    event_type: ClassVar[str] = "model_attempt"
+
+    attempt: int
+    max_attempts: int
+    delay_ms: int = 0
+    error_kind: str = ""
+    status_code: int | None = None
+
+
+@dataclass(frozen=True, kw_only=True)
+class ModelDegradedEvent(BaseEvent):
+    """重试耗尽后切换到显式配置的备用模型/端点（M5-4）。
+
+    **降级必须留痕**：主模型失败后换了谁、为什么、试了几次——
+    少了这条，用户只会看到"回复风格变了"却不知道发生了什么。
+
+    本事件**不投影进模型上下文**。
+    """
+
+    event_type: ClassVar[str] = "model_degraded"
+
+    from_model: str
+    to_model: str
+    reason: str
+    attempts: int
+
+
+@dataclass(frozen=True, kw_only=True)
+class BudgetExhaustedEvent(BaseEvent):
+    """预算触顶导致本轮停止（M5-6）。
+
+    **"因为预算停下来了"与"模型自己说完了"必须在日志里分得清**——
+    所以记一条独立事件，而不是只改 ``TurnFinishedEvent.finish_reason``。
+    ``limit`` 是哪个维度（``max_steps`` / ``max_tokens`` / ``max_cost`` /
+    ``consecutive_truncations``），``used`` 与 ``limit_value`` 说明用来对照的数字。
+    成本维度按"分"记整数（``max_cost`` 是小数元，乘以 100 取整）以免浮点日志难看。
+
+    本事件**不投影进模型上下文**。
+    """
+
+    event_type: ClassVar[str] = "budget_exhausted"
+
+    limit: BudgetLimit
+    used: int
+    limit_value: int
+
+
+@dataclass(frozen=True, kw_only=True)
+class SnapshotEvent(BaseEvent):
+    """一次写前快照的记账事件（M5-9 / ADR-0020）。
+
+    **快照是写操作可逆的前提**：只有真的存下了前像，``SideEffectEvent`` 才允许记
+    ``reversible=True``。``existed=False`` 表示目标原先不存在（无需前像，撤销即删除）。
+
+    本事件**不投影进模型上下文**——快照目录在宪法层，模型不可读写。
+    """
+
+    event_type: ClassVar[str] = "snapshot"
+
+    tool_call_id: str
+    path: Path
+    ref: str
+    existed: bool
+    bytes_before: int
+
+
+@dataclass(frozen=True, kw_only=True)
+class UndoEvent(BaseEvent):
+    """一次撤销操作的记账事件（M5-10 / ADR-0020）。
+
+    **撤销只追加、不改写历史**（原则 4 / ADR-0008）：它记录"还原了哪些副作用、
+    跳过了哪些、涉及哪些路径、为什么"，原日志前缀逐字不变。
+    ``restored`` / ``skipped`` 是 ``SideEffectEvent`` 的序号。
+
+    本事件**不投影进模型上下文**。
+    """
+
+    event_type: ClassVar[str] = "undo"
+
+    restored: tuple[int, ...] = ()
+    skipped: tuple[int, ...] = ()
+    paths: tuple[Path, ...] = ()
+    reason: str = ""
+
+
+@dataclass(frozen=True, kw_only=True)
 class TextDeltaEvent(BaseEvent):
     """前端实时渲染用的文本增量事件（不落持久化日志）。"""
 
@@ -671,6 +780,11 @@ LogEvent = (
     | CompactionSummaryEvent
     | CompactionPausedEvent
     | SweepRequestedEvent
+    | ModelAttemptEvent
+    | ModelDegradedEvent
+    | BudgetExhaustedEvent
+    | SnapshotEvent
+    | UndoEvent
 )
 
 #: 核心发往前端的全部事件联合类型（持久化事件 + 流式增量事件）。
@@ -841,6 +955,11 @@ EVENT_REGISTRY: dict[str, type[LogEvent]] = {
         CompactionSummaryEvent,
         CompactionPausedEvent,
         SweepRequestedEvent,
+        ModelAttemptEvent,
+        ModelDegradedEvent,
+        BudgetExhaustedEvent,
+        SnapshotEvent,
+        UndoEvent,
     )
 }
 
@@ -935,6 +1054,13 @@ def event_from_dict(row: Any) -> LogEvent:
                 f"事件 {raw_type!r} 的字段 'reversible' 必须是布尔值，实际为 {type(reversible).__name__}"
             )
         kwargs["reversible"] = reversible
+        snapshot_ref = row.get("snapshot_ref")
+        if snapshot_ref is not None and not isinstance(snapshot_ref, str):
+            raise ValueError(
+                f"事件 {raw_type!r} 的字段 'snapshot_ref' 必须是字符串或 null，"
+                + f"实际为 {type(snapshot_ref).__name__}"
+            )
+        kwargs["snapshot_ref"] = snapshot_ref
     elif cls is ContextMarkedEvent:
         kwargs["target_seq"] = _require_int(row, "target_seq", raw_type)
         kwargs["kind"] = _require_choice(
@@ -970,6 +1096,45 @@ def event_from_dict(row: Any) -> LogEvent:
                 f"事件 {raw_type!r} 的字段 'reason' 必须是字符串，实际为 {type(reason).__name__}"
             )
         kwargs["reason"] = reason
+    elif cls is ModelAttemptEvent:
+        kwargs["attempt"] = _require_int(row, "attempt", raw_type)
+        kwargs["max_attempts"] = _require_int(row, "max_attempts", raw_type)
+        kwargs["delay_ms"] = _optional_int(row, "delay_ms", raw_type, 0)
+        kwargs["error_kind"] = _optional_str(row, "error_kind", raw_type, "")
+        status_code = row.get("status_code")
+        if status_code is not None and (
+            not isinstance(status_code, int) or isinstance(status_code, bool)
+        ):
+            raise ValueError(
+                f"事件 {raw_type!r} 的字段 'status_code' 必须是整数或 null，"
+                + f"实际为 {status_code!r}"
+            )
+        kwargs["status_code"] = status_code
+    elif cls is ModelDegradedEvent:
+        kwargs["from_model"] = _require_str(row, "from_model", raw_type)
+        kwargs["to_model"] = _require_str(row, "to_model", raw_type)
+        kwargs["reason"] = _require_str(row, "reason", raw_type)
+        kwargs["attempts"] = _require_int(row, "attempts", raw_type)
+    elif cls is BudgetExhaustedEvent:
+        kwargs["limit"] = _require_choice(
+            row,
+            "limit",
+            raw_type,
+            ("max_steps", "max_tokens", "max_cost", "consecutive_truncations"),
+        )
+        kwargs["used"] = _require_int(row, "used", raw_type)
+        kwargs["limit_value"] = _require_int(row, "limit_value", raw_type)
+    elif cls is SnapshotEvent:
+        kwargs["tool_call_id"] = _require_str(row, "tool_call_id", raw_type)
+        kwargs["path"] = _require_path(row, "path", raw_type)
+        kwargs["ref"] = _require_str(row, "ref", raw_type)
+        kwargs["existed"] = _require_bool(row, "existed", raw_type)
+        kwargs["bytes_before"] = _require_int(row, "bytes_before", raw_type)
+    elif cls is UndoEvent:
+        kwargs["restored"] = _require_int_tuple(row, "restored", raw_type, allow_missing=True)
+        kwargs["skipped"] = _require_int_tuple(row, "skipped", raw_type, allow_missing=True)
+        kwargs["paths"] = _require_path_tuple(row, "paths", raw_type, allow_missing=True)
+        kwargs["reason"] = _optional_str(row, "reason", raw_type, "")
 
     # 未知的多余字段直接报错：日志格式是严格契约，悄悄丢弃等于伪造历史。
     known_fields = {item.name for item in fields(cls)}
@@ -1058,6 +1223,22 @@ def _require_str_tuple(row: dict[str, Any], name: str, raw_type: str) -> tuple[s
     return tuple(items)
 
 
+def _require_path(row: dict[str, Any], name: str, raw_type: str) -> Path:
+    """取出必填路径字段，还原成 ``Path``（顶层字段没有 ``__type__`` 标签）。"""
+    value = _require_str(row, name, raw_type)
+    return Path(value)
+
+
+def _require_bool(row: dict[str, Any], name: str, raw_type: str) -> bool:
+    """取出必填布尔字段；非布尔值报错，不猜。"""
+    value = _require(row, name, raw_type)
+    if not isinstance(value, bool):
+        raise ValueError(
+            f"事件 {raw_type!r} 的字段 {name!r} 必须是布尔值，实际为 {type(value).__name__}"
+        )
+    return value
+
+
 def _require_path_tuple(
     row: dict[str, Any], name: str, raw_type: str, *, allow_missing: bool = False
 ) -> tuple[Path, ...]:
@@ -1119,6 +1300,16 @@ def _require_int_tuple(
             )
         items.append(item)
     return tuple(items)
+
+
+def _optional_str(row: dict[str, Any], name: str, raw_type: str, default: str) -> str:
+    """取出可选字符串字段（缺省时用 ``default``）。"""
+    value = row.get(name, default)
+    if not isinstance(value, str):
+        raise ValueError(
+            f"事件 {raw_type!r} 的字段 {name!r} 必须是字符串，实际为 {type(value).__name__}"
+        )
+    return value
 
 
 def _optional_int(row: dict[str, Any], name: str, raw_type: str, default: int) -> int:

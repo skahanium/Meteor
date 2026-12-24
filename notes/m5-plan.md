@@ -88,7 +88,7 @@ M5 每一步的验收标准必须包含**真实 `run_agent` 的端到端用例**
 |---|---|---|---|---|
 | M5-0 | 开工准备：总计划 + 11 份施工单 + 原理 06 + 两份 ADR 草稿 | 本文件 | — | 文档 |
 | M5-1 | 可靠性测试基座：假模型新故障 + 错误契约（headers / 流中断） | [step-01-test-harness.md](m5/step-01-test-harness.md) | M5-0 | 400–600 行（**已完成**） |
-| M5-2 | 记账事件：重试/降级/预算/快照/撤销五类事件 + `SideEffectEvent` 字段 | [step-02-events.md](m5/step-02-events.md) | M5-0（与 M5-1 并行） | 500–700 行 |
+| M5-2 | 记账事件：重试/降级/预算/快照/撤销五类事件 + `SideEffectEvent` 字段 | [step-02-events.md](m5/step-02-events.md) | M5-0（与 M5-1 并行） | 500–700 行（**已完成**） |
 | M5-3 | 重试与退避：`model/retry.py` 装饰器 | [step-03-retry.md](m5/step-03-retry.md) | M5-1、M5-2 | 500–700 行 |
 | M5-4 | 降级：备用模型/端点 + 配置接线 | [step-04-fallback.md](m5/step-04-fallback.md) | M5-3 | 300–450 行 |
 | M5-5 | 预算账本与价目表：`agent/budget.py` 纯函数 + `Budget` 扩展 + usage 口径 | [step-05-budget-ledger.md](m5/step-05-budget-ledger.md) | M5-2 | 500–700 行 |

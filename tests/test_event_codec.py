@@ -23,7 +23,12 @@ from meteor.types import (
     AgentEvent,
     AssistantMessageEvent,
     BaseEvent,
+    BudgetExhaustedEvent,
     ErrorEvent,
+    ModelAttemptEvent,
+    ModelDegradedEvent,
+    SnapshotEvent,
+    UndoEvent,
     HarnessMessageEvent,
     LogEvent,
     Message,
@@ -170,6 +175,30 @@ def sample_events() -> list[BaseEvent]:
             agent_id="root", parent_id=None, seq=15, ts="2026-12-21T10:00:14+00:00",
             requested_seqs=(3, 5),
             reason="这两条输出已经用不上了",
+        ),
+        ModelAttemptEvent(
+            agent_id="root", parent_id=None, seq=16, ts="2026-12-21T10:00:15+00:00",
+            attempt=2, max_attempts=3, delay_ms=500,
+            error_kind="ModelHTTPError", status_code=429,
+        ),
+        ModelDegradedEvent(
+            agent_id="root", parent_id=None, seq=17, ts="2026-12-21T10:00:16+00:00",
+            from_model="deepseek-chat", to_model="deepseek-reasoner",
+            reason="主模型重试耗尽", attempts=3,
+        ),
+        BudgetExhaustedEvent(
+            agent_id="root", parent_id=None, seq=18, ts="2026-12-21T10:00:17+00:00",
+            limit="max_cost", used=125, limit_value=100,
+        ),
+        SnapshotEvent(
+            agent_id="root", parent_id=None, seq=19, ts="2026-12-21T10:00:18+00:00",
+            tool_call_id="c1", path=Path("/tmp/workspace/a.py"),
+            ref="snap-a1b2", existed=True, bytes_before=128,
+        ),
+        UndoEvent(
+            agent_id="root", parent_id=None, seq=20, ts="2026-12-21T10:00:19+00:00",
+            restored=(11, 12), skipped=(13,),
+            paths=(Path("/tmp/workspace/a.py"),), reason="用户撤销",
         ),
     ]
 
