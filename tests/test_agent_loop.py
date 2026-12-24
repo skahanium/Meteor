@@ -24,6 +24,7 @@ from meteor.types import (
     AssistantMessageEvent,
     Boundary,
     Budget,
+    BudgetExhaustedEvent,
     ErrorEvent,
     ReasoningDeltaEvent,
     TextDeltaEvent,
@@ -462,6 +463,11 @@ class TestCancellationInvariants:
 
 
     async def test_budget_max_tokens_stops_loop(self, tmp_path: Path) -> None:
+        """M5-6：``max_tokens`` 语义从「每轮」改为「会话累计」（从日志投影）。
+
+        单步就把会话累计推过上限时**立即停止**（不再等下一轮才发现），
+        并记一条 ``BudgetExhaustedEvent``；未执行的工具按配对补齐错误结果。
+        """
         script = parse_replies(
             [
                 {
@@ -480,6 +486,15 @@ class TestCancellationInvariants:
         assert result.steps == 1
         assert result.finish_reason == "max_tokens"
         assert result.usage.total_tokens == 110
+        exhausted = [
+            e for e in agent.log.events_for("root") if isinstance(e, BudgetExhaustedEvent)
+        ]
+        assert len(exhausted) == 1
+        assert (exhausted[0].limit, exhausted[0].used, exhausted[0].limit_value) == (
+            "max_tokens",
+            110,
+            100,
+        )
 
     async def test_external_task_cancel_mid_tool_still_pairs_tool_call_ids(
         self, tmp_path: Path

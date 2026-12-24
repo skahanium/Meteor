@@ -3,6 +3,20 @@
 > 生命周期：M5 阶段结束时删除。结论回写 `docs/10-concepts/06-reliability.md` 与
 > `docs/40-reference/events.md`。
 
+> **状态：已完成**（2026-12-25）。落地：`config.py` 增 `max_tokens` / `max_cost` /
+> `pricing`（`[pricing]` 的 `input`/`cached`/`cache_creation`/`output`，单位每百万 token；
+> 缺档时 `cost_of` 返回 `None`、`max_cost` 不生效；CLI `--max-tokens` / `--max-cost`，环境变量
+> `METEOR_MAX_TOKENS` / `METEOR_MAX_COST`）；`app/session_wiring.py` 把三维度预算 +
+> 价目表透传到新建/恢复/分叉（`resume_session` / `resume_latest_session` / `fork_session` /
+> `start_new_session` 与 `restore_agent` / `fork_agent` 显式传 `prices`）；`agent/budget.py`
+> 增 `check_stop_detail` / `check_stop` / `finish_budget_stop`；`loop.py` 删掉
+> `_check_budget`，轮首与每步落账后各判定一次（单步超限不再滞后到下一轮），超限时
+> 配对未执行工具的错误结果、写 `BudgetExhaustedEvent`、保留 `RunResult.text`；
+> 连续截断阈值 3（**拍的，待实测调整**）由 `count_consecutive_truncations` 从日志纯函数算
+> （按本轮计、新轮清零）。`loop.py` 291 → **288 行**。专项测试 29 个
+> （`tests/test_budget_wiring.py`，真实 `run_agent` 端到端 + CLI 配置优先级 + 恢复/分叉
+> 保留预算/价目表回归）；全套 1295 passed / 2 skipped。
+
 ## 一、目标
 
 把 M5-5 的账本**接进产品路径**：config/CLI/会话全链路接线；`max_tokens` / `max_cost`

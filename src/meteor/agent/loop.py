@@ -17,6 +17,7 @@ import asyncio
 import time
 import uuid
 
+from meteor.agent.budget import check_stop_detail, finish_budget_stop
 from meteor.agent.handle import AgentHandle, RunResult
 from meteor.cancel import CancelError
 from meteor.model.base import ModelError
@@ -57,9 +58,9 @@ async def run_agent(agent: AgentHandle, *, turn_id: str | None = None) -> RunRes
                     cancelled_reason=agent.cancel.reason or "cancelled",
                 )
 
-            budget_stop = _check_budget(agent, turn_steps, turn_usage)
-            if budget_stop is not None:
-                return _finish(agent, tid, "", budget_stop, turn_steps, turn_usage)
+            stop = check_stop_detail(agent, turn_steps, turn_usage, agent.log.events_for(agent.id), agent.prices)
+            if stop is not None:
+                return _finish(agent, tid, finish_budget_stop(agent, stop), stop.limit, turn_steps, turn_usage)
 
             turn_steps += 1
             agent.step += 1
@@ -81,6 +82,11 @@ async def run_agent(agent: AgentHandle, *, turn_id: str | None = None) -> RunRes
             turn_usage = turn_usage + step_usage
 
             tool_calls = reply_msg.tool_calls
+            stop = check_stop_detail(agent, turn_steps, turn_usage, agent.log.events_for(agent.id), agent.prices)
+            if stop is not None:
+                finish_budget_stop(agent, stop, tool_calls=tool_calls)
+                return _finish(agent, tid, reply_msg.text, stop.limit, turn_steps, turn_usage)
+
             if finish_reason == "length" and tool_calls:
                 for call in tool_calls:
                     agent.record(
@@ -116,15 +122,6 @@ async def run_agent(agent: AgentHandle, *, turn_id: str | None = None) -> RunRes
     except asyncio.CancelledError:
         _finish(agent, tid, "", "cancelled", turn_steps, turn_usage, cancelled_reason="task_cancelled")
         raise
-
-
-def _check_budget(agent: AgentHandle, turn_steps: int, turn_usage: Usage) -> str | None:
-    if turn_steps >= agent.spec.budget.max_steps:
-        return "max_steps"
-    max_tokens = agent.spec.budget.max_tokens
-    if max_tokens is not None and turn_usage.total_tokens >= max_tokens:
-        return "max_tokens"
-    return None
 
 
 async def _stream_reply(agent: AgentHandle, request: ModelRequest) -> tuple[Message, str, Usage]:

@@ -154,6 +154,20 @@ DefaultContextAssembler()                          # 压缩后的请求
 
 两条投影的差就是这次清扫到底省了什么。
 
+## 二·六、查预算超限与连续截断问题
+
+预算触顶在日志里是一条 `budget_exhausted` 事件 + `turn_finished.finish_reason`；
+
+| 现象 | 看哪里 / 配置 |
+|---|---|
+| 突然停下且 `finish_reason` 是 `max_steps` / `max_tokens` / `max_cost` / `consecutive_truncations` | `budget_exhausted` 的 `limit` / `used` / `limit_value`：哪个维度、用了多少、上限多少 |
+| 成本上限不生效 | 是否配了完整 `[pricing]`（`input` / `cached` / `cache_creation` / `output`，单位每百万 token）；缺任一档 `cost_of` 返回 `None`，`max_cost` 不触发（不报错） |
+| 预算停止后 `RunResult.text` 不是空串 | 预期行为：保留本轮最后一条助手回复的正文（M5-6）；文本也仍在 `assistant_message` 事件里 |
+| 超限那一步的工具没执行，但日志里每个 `tool_call_id` 都有结果 | 预期行为：按原序配对的错误 `tool_result`（"预算耗尽"），保持零悬空；不会真的调用工具 |
+| `max_tokens` 为什么首轮没到上限、续写却停了 | `max_tokens` 是**会话累计**（从日志 `Usage` 重算）；`max_steps` 仍是**每轮** |
+| 连续截断为什么熔断 | 连续 3 次 `finish_reason="length"`（**拍的，待实测调整**）；中间任意一次成功会清零；新的一轮重新计数 |
+| 想调大/关闭预算 | `--max-steps` / `--max-tokens` / `--max-cost` 或 `config.toml` 对应项；`max_tokens`/`max_cost` 缺省不启用 |
+
 ## 三、查会话恢复与分叉的问题
 
 会话状态全部来自落盘日志，所以"恢复后行为不对"几乎总能归结为**日志里的某一拍**

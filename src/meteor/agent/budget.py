@@ -1,0 +1,414 @@
+"""预算账本与价目表：轮数、token、成本三维度，**状态从日志重算**（M5-5 / ADR-0019）。
+
+循环里不再放预算判定——``check_stop()`` 统一从日志投影账本再对照 ``Budget``：
+
+* ``max_steps``：**每轮**步数上限（既有契约，由调用方传入本轮 ``turn_steps``）；
+* ``max_tokens`` / ``max_cost``：**会话累计**（从本智能体的 ``AssistantMessageEvent`` 重算）；
+* ``consecutive_truncations``：连续 ``finish_reason == "length"`` 达到阈值即熔断
+  （阈值 3 **是拍的，待实测调整**）。
+
+三条纪律：
+
+1. **纯函数、不看时间/随机数**：同一份日志重放出的账本逐项相同（与 M4 租金同源）；
+2. **不放内存**：恢复会话、分叉之后账本依然算得出来；
+3. **无价目表不硬算钱**：``PriceTable`` 缺任一项时 ``cost_of`` 返回 ``None``，
+   ``max_cost`` 自然不触发——单价由用户配置（每百万 token），不是内置价目表。
+
+成本四档互不重叠（**口径核实，见 ``cost_of``**）：
+普通未缓存输入 / 缓存读取 / 缓存创建 / 输出。
+``Usage.uncached_tokens`` 是 ``prompt_tokens - cached_tokens``，**包含**
+``cache_creation_tokens``；计价时把缓存创建从它里面扣出来，否则同一批 token 会被算两遍。
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterable
+from dataclasses import dataclass, field, replace
+from typing import Protocol, cast
+
+from meteor.types import (
+    AgentSpec,
+    AssistantMessageEvent,
+    Budget,
+    BudgetExhaustedEvent,
+    BudgetLimit,
+    LogEvent,
+    PriceTable,
+    ToolCallBlock,
+    ToolResultBlock,
+    ToolResultEvent,
+    TurnStartedEvent,
+    Usage,
+)
+
+__all__ = [
+    "DEFAULT_TRUNCATION_THRESHOLD",
+    "BUDGET_STOP_TOOL_MESSAGE",
+    "PriceTable",
+    "BudgetLedger",
+    "BudgetStop",
+    "cost_of",
+    "project_budget",
+    "count_consecutive_truncations",
+    "last_assistant_text",
+    "stop_reason",
+    "check_stop",
+    "check_stop_detail",
+    "finish_budget_stop",
+    "record_budget_exhausted",
+]
+
+#: 连续截断熔断阈值（**拍的，待实测调整**）。
+DEFAULT_TRUNCATION_THRESHOLD = 3
+
+_MILLION = 1_000_000.0
+
+
+class _BudgetLog(Protocol):
+    """``project_budget`` 只需要日志的读接口（不导入 ``context/``，保持只依赖 ``types.py``）。"""
+
+    def events_for(self, agent_id: str) -> tuple[LogEvent, ...]: ...
+
+
+def _agent_events(
+    agent: _BudgetAgent, events: Iterable[LogEvent] | _BudgetLog
+) -> tuple[LogEvent, ...]:
+    """取该智能体的事件；``events`` 既可以是事件序列，也可以是整个日志对象。"""
+    events_for = getattr(events, "events_for", None)
+    if callable(events_for):
+        raw = cast("_BudgetLog", events).events_for(agent.id)
+        return tuple(event for event in raw if event.agent_id == agent.id)
+    sequence = cast("Iterable[LogEvent]", events)
+    return tuple(event for event in sequence if event.agent_id == agent.id)
+
+
+class _BudgetAgent(Protocol):
+    """``check_stop`` 只读智能体的身份、规格、日志与记账能力，避免循环层循环依赖。"""
+
+    id: str
+    parent_id: str | None
+    spec: AgentSpec
+
+    @property
+    def log(self) -> _BudgetLog: ...
+
+    def record(self, event: LogEvent) -> object: ...
+
+
+def cost_of(usage: Usage, prices: PriceTable | None) -> float | None:
+    """按缓存拆分分别计价（元）。
+
+    **口径**：``Usage.uncached_tokens`` = ``prompt_tokens - cached_tokens``，
+    其中**包含** ``cache_creation_tokens``（新写入缓存的 token 同样未命中）。
+    四档分别计价时把缓存创建扣出来，避免同一批 token 同时按普通输入与缓存写入计费：
+
+    * 普通未缓存输入 = ``max(0, uncached_tokens - cache_creation_tokens)``
+    * 缓存读取 = ``cached_tokens``
+    * 缓存创建 = ``cache_creation_tokens``
+    * 输出 = ``completion_tokens``
+
+    无价目表或缺任一价项返回 ``None``（不硬算钱）。
+    """
+    if prices is None:
+        return None
+    p_input = prices.input_per_million
+    p_cached = prices.cached_per_million
+    p_creation = prices.cache_creation_per_million
+    p_output = prices.output_per_million
+    if p_input is None or p_cached is None or p_creation is None or p_output is None:
+        return None
+
+    creation = max(0, usage.cache_creation_tokens)
+    cached = max(0, usage.cached_tokens)
+    plain_uncached = max(0, usage.uncached_tokens - creation)
+    output = max(0, usage.completion_tokens)
+    total = (
+        plain_uncached * p_input
+        + cached * p_cached
+        + creation * p_creation
+        + output * p_output
+    ) / _MILLION
+    return float(total)
+
+
+@dataclass(frozen=True)
+class BudgetLedger:
+    """从日志重算出的预算账本（纯数据，不放内存）。"""
+
+    steps: int = 0
+    usage: Usage = field(default_factory=Usage)
+    cost: float | None = None
+
+    @property
+    def tokens(self) -> int:
+        """累计 token 总数（``usage.total_tokens`` 的简写）。"""
+        return self.usage.total_tokens
+
+
+def _project_from_events(
+    events: Iterable[LogEvent], *, prices: PriceTable | None
+) -> BudgetLedger:
+    steps = 0
+    usage = Usage()
+    for event in events:
+        if isinstance(event, AssistantMessageEvent):
+            steps += 1
+            usage = usage + event.usage
+    return BudgetLedger(steps=steps, usage=usage, cost=cost_of(usage, prices))
+
+
+def project_budget(
+    log: _BudgetLog,
+    agent_id: str,
+    *,
+    prices: PriceTable | None = None,
+) -> BudgetLedger:
+    """从日志重算已用账本：步数（``AssistantMessageEvent`` 计数）、token、成本。
+
+    纯函数：只依赖该智能体的日志事件，不看时间、不看随机数。
+    """
+    return _project_from_events(log.events_for(agent_id), prices=prices)
+
+
+def count_consecutive_truncations(events: Iterable[LogEvent]) -> int:
+    """从事件序列算**本轮末尾连续** ``finish_reason == "length"`` 的助手回复数。
+
+    计数只从**最后一条 ``TurnStartedEvent`` 之后**算起（新的一轮重新计数，
+    否则上一轮熔断后新轮永远起不来）；中间任意一次非 ``length`` 的助手回复都会把
+    计数清零（``ToolResultEvent`` 等非助手事件不打断连续）。
+    """
+    count = 0
+    for event in _turn_events(events):
+        if isinstance(event, AssistantMessageEvent):
+            count = count + 1 if event.finish_reason == "length" else 0
+    return count
+
+
+@dataclass(frozen=True)
+class BudgetStop:
+    """一次预算触顶的判定结果（供写 ``BudgetExhaustedEvent`` 与收尾）。"""
+
+    limit: BudgetLimit
+    used: int
+    #: 成本维度按「分」（元 × 100 取整）记整数，其余维度为实际计数。
+    limit_value: int
+
+
+def _cost_fen(cost: float) -> int:
+    """元 → 分（整数），避免浮点日志难看。"""
+    return int(round(max(0.0, cost) * 100))
+
+
+def _stop_detail(
+    ledger: BudgetLedger,
+    budget: Budget,
+    *,
+    turn_steps: int | None = None,
+    consecutive_truncations: int = 0,
+    truncation_threshold: int = DEFAULT_TRUNCATION_THRESHOLD,
+    allow_max_steps: bool = True,
+) -> BudgetStop | None:
+    if truncation_threshold < 1:
+        raise ValueError(f"truncation_threshold 必须 >= 1，实际为 {truncation_threshold}")
+
+    steps = ledger.steps if turn_steps is None else turn_steps
+    if allow_max_steps and steps >= budget.max_steps:
+        return BudgetStop(limit="max_steps", used=steps, limit_value=budget.max_steps)
+
+    max_tokens = budget.max_tokens
+    if max_tokens is not None and ledger.usage.total_tokens >= max_tokens:
+        return BudgetStop(
+            limit="max_tokens",
+            used=ledger.usage.total_tokens,
+            limit_value=max_tokens,
+        )
+
+    max_cost = budget.max_cost
+    if max_cost is not None and ledger.cost is not None and ledger.cost >= max_cost:
+        return BudgetStop(
+            limit="max_cost",
+            used=_cost_fen(ledger.cost),
+            limit_value=_cost_fen(max_cost),
+        )
+
+    if consecutive_truncations >= truncation_threshold:
+        return BudgetStop(
+            limit="consecutive_truncations",
+            used=consecutive_truncations,
+            limit_value=truncation_threshold,
+        )
+    return None
+
+
+def stop_reason(
+    ledger: BudgetLedger,
+    budget: Budget,
+    *,
+    turn_steps: int | None = None,
+    consecutive_truncations: int = 0,
+    truncation_threshold: int = DEFAULT_TRUNCATION_THRESHOLD,
+) -> BudgetLimit | None:
+    """判定是否触顶：返回 ``max_steps`` / ``max_tokens`` / ``max_cost`` /
+    ``consecutive_truncations`` 或 ``None``（纯函数、确定性）。
+
+    ``turn_steps`` 缺省用 ``ledger.steps``；``max_steps`` 是**每轮**上限，
+    循环里应传入本轮已走步数，而 ``max_tokens`` / ``max_cost`` 始终看会话累计账本。
+    """
+    stop = _stop_detail(
+        ledger,
+        budget,
+        turn_steps=turn_steps,
+        consecutive_truncations=consecutive_truncations,
+        truncation_threshold=truncation_threshold,
+    )
+    return None if stop is None else stop.limit
+
+
+def _last_assistant(events: tuple[LogEvent, ...]) -> AssistantMessageEvent | None:
+    for event in reversed(events):
+        if isinstance(event, AssistantMessageEvent):
+            return event
+    return None
+
+
+def _turn_events(events: Iterable[LogEvent]) -> list[LogEvent]:
+    """只保留**最后一条 ``TurnStartedEvent`` 之后**的事件（本轮）。"""
+    ordered = list(events)
+    start = 0
+    for index, event in enumerate(ordered):
+        if isinstance(event, TurnStartedEvent):
+            start = index + 1
+    return ordered[start:]
+
+
+def last_assistant_text(events: Iterable[LogEvent]) -> str:
+    """**本轮**最后一条助手回复的正文（预算触顶时用来保留已产出文本）。
+
+    纯函数：预算停止时 ``RunResult.text`` 不再一律为空串，而是模型本轮最后说出的内容；
+    本轮还没产出助手回复时返回空串（不把上一轮的文本张冠李戴）。
+    """
+    for event in reversed(_turn_events(events)):
+        if isinstance(event, AssistantMessageEvent):
+            return event.message.text
+    return ""
+
+
+def _has_pending_tool_calls(
+    events: tuple[LogEvent, ...], assistant: AssistantMessageEvent | None
+) -> bool:
+    """最后一条助手回复里的工具调用是否还有未配对的 ``ToolResultEvent``。"""
+    if assistant is None or not assistant.message.tool_calls:
+        return False
+    resolved = {
+        event.result.tool_call_id
+        for event in events
+        if isinstance(event, ToolResultEvent) and event.seq > assistant.seq
+    }
+    return any(call.id not in resolved for call in assistant.message.tool_calls)
+
+
+def check_stop_detail(
+    agent: _BudgetAgent,
+    turn_steps: int,
+    turn_usage: Usage,
+    events: Iterable[LogEvent] | _BudgetLog,
+    prices: PriceTable | None,
+) -> BudgetStop | None:
+    """循环用的统一预算判定（含用于写事件的 ``used`` / ``limit_value``）。
+
+    * ``max_steps``：每轮（``turn_steps``）——只在**还需要继续下一步**时触发
+      （最后一条助手回复带工具调用或被截断）；模型恰好用满最后一步并正常答完，
+      不算 ``max_steps``；
+    * ``max_tokens`` / ``max_cost``：会话累计（本智能体的 ``events`` 投影）；
+    * ``consecutive_truncations``：连续截断计数（纯函数从日志算，不存循环状态）。
+
+    ``events`` 可传整个日志或该智能体的事件（内部按 ``agent.id`` 过滤）；
+    ``turn_usage`` 用于在调用方传入的事件快照还没包含当前步时兜底。
+    """
+    agent_events = _agent_events(agent, events)
+    ledger = _project_from_events(agent_events, prices=prices)
+    if turn_usage.total_tokens > ledger.usage.total_tokens:
+        # 调用方传入的事件快照还没包含当前步时兜底；正常循环里当前助手事件已先记账，
+        # 会话累计 ≥ 本轮累计，不会触发替换。
+        ledger = replace(ledger, usage=turn_usage, cost=cost_of(turn_usage, prices))
+
+    last_assistant = _last_assistant(agent_events)
+    needs_next_step = last_assistant is None or (
+        bool(last_assistant.message.tool_calls)
+        or last_assistant.finish_reason == "length"
+    )
+    pending_tools = _has_pending_tool_calls(agent_events, last_assistant)
+    # max_steps 保持既有契约：最后一步的工具先执行完，回到循环开头再停；
+    # 模型恰好用满最后一步并正常答完时不算触顶（needs_next_step 为假）。
+    return _stop_detail(
+        ledger,
+        agent.spec.budget,
+        turn_steps=turn_steps,
+        consecutive_truncations=count_consecutive_truncations(agent_events),
+        allow_max_steps=needs_next_step and not pending_tools,
+    )
+
+
+def check_stop(
+    agent: _BudgetAgent,
+    turn_steps: int,
+    turn_usage: Usage,
+    events: Iterable[LogEvent] | _BudgetLog,
+    prices: PriceTable | None,
+) -> BudgetLimit | None:
+    """统一预算判定，只返回停止原因（``max_steps`` / ``max_tokens`` / ``max_cost`` /
+    ``consecutive_truncations`` / ``None``）；需要 ``used`` / ``limit_value`` 用
+    ``check_stop_detail``。"""
+    stop = check_stop_detail(agent, turn_steps, turn_usage, events, prices)
+    return None if stop is None else stop.limit
+
+
+#: 预算耗尽时尚未执行的一批工具的结果文本（零悬空 ``tool_call_id``）。
+BUDGET_STOP_TOOL_MESSAGE = "错误：预算耗尽（{limit}），本批所有工具均未执行。"
+
+
+def record_budget_exhausted(
+    agent: _BudgetAgent,
+    stop: BudgetStop,
+    *,
+    tool_calls: tuple[ToolCallBlock, ...] = (),
+) -> None:
+    """把一次预算触顶写成 ``BudgetExhaustedEvent``（只追加，不改写历史）。
+
+    若超限发生在模型给出工具调用的那一步，这批工具不会执行；这里先按原序为
+    每个 ``tool_call_id`` 补一条错误 ``ToolResultEvent``，保持"零悬空配对"不变量。
+    """
+    for call in tool_calls:
+        agent.record(
+            ToolResultEvent(
+                agent_id=agent.id,
+                parent_id=agent.parent_id,
+                name=call.name,
+                result=ToolResultBlock(
+                    tool_call_id=call.id,
+                    content=BUDGET_STOP_TOOL_MESSAGE.format(limit=stop.limit),
+                    is_error=True,
+                ),
+            )
+        )
+    agent.record(
+        BudgetExhaustedEvent(
+            agent_id=agent.id,
+            parent_id=agent.parent_id,
+            limit=stop.limit,
+            used=stop.used,
+            limit_value=stop.limit_value,
+        )
+    )
+
+
+def finish_budget_stop(
+    agent: _BudgetAgent,
+    stop: BudgetStop,
+    *,
+    tool_calls: tuple[ToolCallBlock, ...] = (),
+) -> str:
+    """收尾一次预算触顶：配对未执行工具的结果、写 ``BudgetExhaustedEvent``，
+    并返回日志里最后一条助手回复的正文（保留已产出文本）。"""
+    record_budget_exhausted(agent, stop, tool_calls=tool_calls)
+    return last_assistant_text(agent.log.events_for(agent.id))

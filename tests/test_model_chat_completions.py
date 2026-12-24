@@ -152,13 +152,17 @@ class TestPureHelpers:
                 "prompt_cache_miss_tokens": 60,
             }
         )
+        # M5-5 口径核实：DeepSeek 的 prompt_cache_miss_tokens 是「未命中缓存」，
+        # 不是「缓存创建」——它已包含在 uncached_tokens（prompt - cached）里，
+        # 不能映射到 cache_creation_tokens（否则成本会重复计算、按错单价计费）。
         assert deepseek_usage == Usage(
             prompt_tokens=300,
             completion_tokens=40,
             total_tokens=340,
             cached_tokens=240,
-            cache_creation_tokens=60,
+            cache_creation_tokens=0,
         )
+        assert deepseek_usage.uncached_tokens == 60
         assert deepseek_usage.cache_hit_rate == pytest.approx(0.8)
 
         assert parse_usage(None) == Usage()
@@ -335,7 +339,8 @@ class TestStreamingSuccess:
         _, _, _, done = assemble_events(events)
         assert done.usage.prompt_tokens == 400
         assert done.usage.cached_tokens == 320
-        assert done.usage.cache_creation_tokens == 80
+        assert done.usage.cache_creation_tokens == 0, "miss 是未命中，不是缓存创建（M5-5）"
+        assert done.usage.uncached_tokens == 80
         assert done.usage.cache_hit_rate == pytest.approx(0.8)
 
 

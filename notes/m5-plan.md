@@ -43,7 +43,7 @@
 | `app/permissions.py` | `constitutional_extra` **未接线** | 会话日志目录 + 快照目录进宪法层 |
 | `cancel.py` | `on_cancel` 生产零使用；无 SIGTERM/二次 Ctrl-C | 资源登记簿 + `app/turn.py` 信号升级 |
 | `testing/script.py` / `fake_model.py` | 五种故障；缺流中断/空流/断连/429+`Retry-After`/连续 N 次 | 新故障 + `times` + `headers`；`malformed_stream` 遵守 `stream` |
-| 测试基线 | 1082 passed / 2 skipped（M5 开工时）；M5-1/2 后 1141；M5-3/4 后 **1230 passed / 2 skipped** | 每步零回归，收尾按 M4 校准 |
+| 测试基线 | 1082 passed / 2 skipped（M5 开工时）；M5-1/2 后 1141；M5-3/4 后 1230；M5-5/6 后 **1295 passed / 2 skipped** | 每步零回归，收尾按 M4 校准 |
 
 **M4 的教训（必须遵守）**：实现前把相关 ADR 的约束列成检查项——M4 审查发现
 "分档截断没接进真实循环"，就是**产品路径缺失**：单测全绿、默认路径却没走通。
@@ -91,8 +91,8 @@ M5 每一步的验收标准必须包含**真实 `run_agent` 的端到端用例**
 | M5-2 | 记账事件：重试/降级/预算/快照/撤销五类事件 + `SideEffectEvent` 字段 | [step-02-events.md](m5/step-02-events.md) | M5-0（与 M5-1 并行） | 500–700 行（**已完成**） |
 | M5-3 | 重试与退避：`model/retry.py` 装饰器 | [step-03-retry.md](m5/step-03-retry.md) | M5-1、M5-2 | 500–700 行（**已完成**） |
 | M5-4 | 降级：备用模型/端点 + 配置接线 | [step-04-fallback.md](m5/step-04-fallback.md) | M5-3 | 300–450 行（**已完成**） |
-| M5-5 | 预算账本与价目表：`agent/budget.py` 纯函数 + `Budget` 扩展 + usage 口径 | [step-05-budget-ledger.md](m5/step-05-budget-ledger.md) | M5-2 | 500–700 行 |
-| M5-6 | 预算接线与超限收尾：config/CLI/会话 + 循环外提 + 连续截断熔断 | [step-06-budget-wiring.md](m5/step-06-budget-wiring.md) | **M5-5** | 400–600 行 |
+| M5-5 | 预算账本与价目表：`agent/budget.py` 纯函数 + `Budget` 扩展 + usage 口径 | [step-05-budget-ledger.md](m5/step-05-budget-ledger.md) | M5-2 | 500–700 行（**已完成**） |
+| M5-6 | 预算接线与超限收尾：config/CLI/会话 + 循环外提 + 连续截断熔断 | [step-06-budget-wiring.md](m5/step-06-budget-wiring.md) | **M5-5** | 400–600 行（**已完成**） |
 | M5-7 | 中断清理：循环 `finally` + 资源登记簿 + spill 清理 + SIGTERM/二次 Ctrl-C | [step-07-interrupt-cleanup.md](m5/step-07-interrupt-cleanup.md) | M5-6 | 400–600 行 |
 | M5-8 | 目录与宪法层修正：spill 迁到 ADR-0018 位置 + snapshots 目录 + `constitutional_extra` | [step-08-dirs-and-constitution.md](m5/step-08-dirs-and-constitution.md) | M5-2（可与重试线并行） | 300–450 行 |
 | M5-9 | 写前快照：`tools/snapshot.py` + `write_file`/`edit_file` 接入 | [step-09-snapshot.md](m5/step-09-snapshot.md) | M5-2、M5-8 | 500–700 行 |
@@ -114,15 +114,17 @@ M5 每步控制在一个模块 + 它的测试 + 必要的接线内。
    只在**零事件**时重试；有一个"已产出 delta 后失败不重试"的反向用例。
 2. **取消不能被重试**：`CancelError` 不在 `ModelError` 下，包装器仍要显式排除
    `asyncio.CancelledError`——否则 Ctrl-C 会被当成一次可重试失败。
-3. **`loop.py` 300 行红线（现 291）**：预算、熔断、清理一律外提；守卫测试会抓。
+3. **`loop.py` 300 行红线（M5-6 外提后 288）**：预算、熔断、清理一律外提；守卫测试会抓。
 4. **日志只追加 + `LOG_FORMAT_VERSION` 保持 1**：新事件/新字段必须有默认值 +
    严格 `event_from_dict` 分支；undo 绝不改写/删除事件。
 5. **原日志一字不动**：undo/快照读源日志只能走 `read_events_readonly`
    （`FileSessionLog` 打开会 `_repair_tail` 改文件）。
 6. **目录漂移与宪法层缺口**：`tmp/` 在会话日志目录内、`constitutional_extra` 未接线——
    放快照**之前**先修（M5-8），否则 undo 可被模型篡改。
-7. **成本口径**：`parse_usage` 把 DeepSeek 的 `prompt_cache_miss_tokens` 当
-   `cache_creation_tokens`（miss 是未命中不是缓存写入）——算钱前先核实并标注。
+7. **成本口径（已核实并修正）**：`parse_usage` 曾把 DeepSeek 的
+   `prompt_cache_miss_tokens` 当 `cache_creation_tokens`——miss 是未命中不是缓存写入，
+   现已不映射（未命中已含在 `uncached_tokens`）；`cost_of` 四档计价把
+   `cache_creation_tokens` 从 `uncached_tokens` 中扣出，避免重复计费。
 8. **投影确定性**：预算/熔断/undo 判定只依赖日志内容，不看时间与随机数（与 M4 租金同源）。
 9. **恢复/分叉必须带上 M5 新配置**：价目表、预算、快照目录；M4 教训是恢复/分叉
    曾丢压缩——两处都要有回归用例。

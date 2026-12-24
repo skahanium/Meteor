@@ -3,22 +3,28 @@
 优先级从高到低：
 1. CLI 参数覆盖（``overrides``）
 2. 环境变量（``METEOR_API_KEY`` / ``DEEPSEEK_API_KEY``、``METEOR_BASE_URL``、
-   ``METEOR_MODEL``、``METEOR_MAX_STEPS``、``METEOR_TIMEOUT``、``METEOR_HARNESS_ROLE``、
+   ``METEOR_MODEL``、``METEOR_MAX_STEPS``、``METEOR_MAX_TOKENS``、``METEOR_MAX_COST``、
+   ``METEOR_TIMEOUT``、``METEOR_HARNESS_ROLE``、
    ``METEOR_RETRY_MAX_ATTEMPTS``、``METEOR_RETRY_BASE_DELAY``、``METEOR_FALLBACK_MODELS``）
 3. 配置文件（默认 ``~/.config/meteor/config.toml``，不存在时静默跳过）
 4. 默认值（DeepSeek Chat Completions 端点 ``https://api.deepseek.com/v1``、``deepseek-chat``）
+
+价目表在 ``config.toml`` 的 ``[pricing]`` 表（``input`` / ``cached`` /
+``cache_creation`` / ``output``，**单位是每百万 token**）；缺省全空 = 不算成本。
 """
 
 from __future__ import annotations
 
+import math
 import os
 import tomllib
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from meteor.model.chat_completions import HarnessRoleMode
+from meteor.types import PriceTable
 
 __all__ = [
     "DEFAULT_BASE_URL",
@@ -57,6 +63,12 @@ class Config:
     retry_base_delay: float = 0.5
     #: 显式配置的备用模型名（按顺序降级；空元组 = 不降级，M5-4）。
     fallback_models: tuple[str, ...] = ()
+    #: 单会话累计 token 上限（M5-6；``None`` = 不启用）。
+    max_tokens: int | None = None
+    #: 单会话累计成本上限（元，M5-6；``None`` = 不启用，需完整价目表才生效）。
+    max_cost: float | None = None
+    #: 估算价目表（每百万 token；缺省全空 = 只记 token 不算钱，M5-5/M5-6）。
+    pricing: PriceTable = field(default_factory=PriceTable)
 
 
 def _load_toml(path: Path, *, required: bool) -> dict[str, Any]:
@@ -202,6 +214,48 @@ def load_config(
         file_cfg.get("fallback_models"),
     )
 
+    raw_max_tokens = _first(
+        cli.get("max_tokens"),
+        environ.get("METEOR_MAX_TOKENS"),
+        file_cfg.get("max_tokens"),
+        default=None,
+    )
+    max_tokens: int | None
+    if raw_max_tokens is None:
+        max_tokens = None
+    else:
+        if isinstance(raw_max_tokens, bool):
+            raise ValueError(f"max_tokens 必须是正整数，实际为 {raw_max_tokens!r}")
+        try:
+            max_tokens = int(raw_max_tokens)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"max_tokens 必须是正整数，实际为 {raw_max_tokens!r}") from exc
+        if max_tokens <= 0:
+            raise ValueError(f"max_tokens 必须大于 0，实际为 {max_tokens}")
+
+    raw_max_cost = _first(
+        cli.get("max_cost"),
+        environ.get("METEOR_MAX_COST"),
+        file_cfg.get("max_cost"),
+        default=None,
+    )
+    max_cost: float | None
+    if raw_max_cost is None:
+        max_cost = None
+    else:
+        if isinstance(raw_max_cost, bool):
+            raise ValueError(f"max_cost 必须是正数（元），实际为 {raw_max_cost!r}")
+        try:
+            max_cost = float(raw_max_cost)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"max_cost 必须是正数（元），实际为 {raw_max_cost!r}") from exc
+        if not math.isfinite(max_cost) or max_cost <= 0:
+            raise ValueError(f"max_cost 必须大于 0（元），实际为 {max_cost}")
+
+    # 无价目表（或缺价项）时 ``cost_of`` 返回 None，``max_cost`` 自然不生效——
+    # 不在这里报错：缺省不启用成本上限是文档约定（M5-5/M5-6）。
+    pricing = _parse_pricing(_first(cli.get("pricing"), file_cfg.get("pricing"), default=None))
+
     return Config(
         api_key=api_key,
         base_url=base_url,
@@ -214,6 +268,9 @@ def load_config(
         retry_max_attempts=retry_max_attempts,
         retry_base_delay=retry_base_delay,
         fallback_models=fallback_models,
+        max_tokens=max_tokens,
+        max_cost=max_cost,
+        pricing=pricing,
     )
 
 
@@ -248,3 +305,45 @@ def _parse_fallback_models(*candidates: Any) -> tuple[str, ...]:
             raise ValueError("fallback_models 不能包含空字符串")
         models.append(name)
     return tuple(models)
+
+
+def _parse_pricing(raw: Any) -> PriceTable:
+    """解析 ``config.toml`` 的 ``[pricing]`` 表（单位：**每百万 token**）。"""
+    if raw is None:
+        return PriceTable()
+    if isinstance(raw, PriceTable):
+        return raw
+    if not isinstance(raw, Mapping):
+        raise ValueError(
+            "pricing 必须是表（config.toml 的 [pricing]，字段 input/cached/cache_creation/output，"
+            + f"单位每百万 token），实际为 {type(raw).__name__}"
+        )
+    allowed = ("input", "cached", "cache_creation", "output")
+    unknown = sorted(str(key) for key in raw if key not in allowed)
+    if unknown:
+        raise ValueError(
+            f"pricing 含未知字段：{', '.join(unknown)}（可用：input、cached、cache_creation、output；"
+            + "单位每百万 token）"
+        )
+
+    def pick(key: str) -> float | None:
+        value = raw.get(key)
+        if value is None:
+            return None
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(
+                f"pricing.{key} 必须是数字（单位：每百万 token），实际为 {value!r}"
+            )
+        numeric = float(value)
+        if not math.isfinite(numeric) or numeric < 0:
+            raise ValueError(
+                f"pricing.{key} 必须是 >=0 的有限数字（单位：每百万 token），实际为 {value!r}"
+            )
+        return numeric
+
+    return PriceTable(
+        input_per_million=pick("input"),
+        cached_per_million=pick("cached"),
+        cache_creation_per_million=pick("cache_creation"),
+        output_per_million=pick("output"),
+    )

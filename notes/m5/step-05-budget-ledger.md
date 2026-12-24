@@ -3,6 +3,15 @@
 > 生命周期：M5 阶段结束时删除。结论回写 `docs/20-design/decisions/0019-retry-fallback-budget.md` 与
 > `docs/10-concepts/06-reliability.md`。
 
+> **状态：已完成**（2026-12-25）。落地：`agent/budget.py`（`PriceTable` / `cost_of` /
+> `project_budget` / `BudgetLedger` / `stop_reason` / `count_consecutive_truncations`）；
+> `PriceTable` 放在 `types.py` 共享词汇表（`config.py` 与 `agent/handle.py` 都要用，
+> 分层只向下）；`Budget.max_cost` 已加；`parse_usage` 修正：DeepSeek
+> `prompt_cache_miss_tokens` 不再映射成 `cache_creation_tokens`（unmissed 已在
+> `uncached_tokens` 里，避免重复计费）；`capture.py` 同口径修正。成本四档把
+> `cache_creation_tokens` 从 `uncached_tokens` 中扣出后分别计价（反例测试钉死）。
+> 专项测试 36 个（`tests/test_budget_ledger.py`）；全套 1295 passed / 2 skipped。
+
 ## 一、目标
 
 把预算从"循环里两个 if"升级为**可重算、可解释**的账本：轮数、token、成本三维度；

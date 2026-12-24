@@ -90,11 +90,14 @@ def parse_usage(raw: dict[str, Any] | None) -> Usage:
     elif raw.get("prompt_cache_hit_tokens") is not None:
         cached_tokens = int(raw["prompt_cache_hit_tokens"] or 0)
 
+    # 口径核实（M5-5）：``cache_creation_input_tokens`` 才是"写入缓存"的 token
+    # （Anthropic / 通用格式）。DeepSeek 的 ``prompt_cache_miss_tokens`` 是
+    # **未命中缓存**的输入 token，不是"缓存创建"——它已经包含在
+    # ``uncached_tokens = prompt_tokens - cached_tokens`` 里，绝不能映射到
+    # ``cache_creation_tokens``（否则计价会重复计算，还把 miss 按 cache_creation 单价算）。
     cache_creation_tokens = 0
     if raw.get("cache_creation_input_tokens") is not None:
         cache_creation_tokens = int(raw["cache_creation_input_tokens"] or 0)
-    elif raw.get("prompt_cache_miss_tokens") is not None:
-        cache_creation_tokens = int(raw["prompt_cache_miss_tokens"] or 0)
 
     return Usage(
         prompt_tokens=prompt_tokens,

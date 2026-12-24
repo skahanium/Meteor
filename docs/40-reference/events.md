@@ -178,8 +178,12 @@
 | 字段 | 类型 | 含义 |
 |---|---|---|
 | `limit` | `max_steps` \| `max_tokens` \| `max_cost` \| `consecutive_truncations` | 哪个维度触顶 |
-| `used` | `int` | 已用量（成本维度按"分"取整） |
+| `used` | `int` | 已用量（`max_cost` 按"分"取整：元 × 100；其余维度为步/ token 计数） |
 | `limit_value` | `int` | 上限值（同口径） |
+
+预算判定每步开始时与每步落账后各查一次；超限时若该步带工具调用，那些工具不执行，
+并按原序为每个 `tool_call_id` 写一条 `is_error=true` 的 `tool_result`（零悬空配对），
+随后写本事件与 `turn_finished(finish_reason=<limit>)`。
 
 ### `SnapshotEvent`（M5-9）
 

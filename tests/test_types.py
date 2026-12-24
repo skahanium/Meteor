@@ -167,7 +167,7 @@ class TestImmutabilityAndRequest:
         spec = AgentSpec(name="root", model="deepseek-chat", boundary=Boundary(workspace=Path(".")))
         assert spec.boundary.mode == "workspace-write"
         assert spec.boundary.write_isolation == "private-dir"
-        assert spec.budget == Budget(max_steps=30, max_tokens=None)
+        assert spec.budget == Budget(max_steps=30, max_tokens=None, max_cost=None)
         assert spec.max_depth == 3
 
         # 流式事件类型可正常构造

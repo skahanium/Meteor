@@ -33,7 +33,7 @@ from meteor.context.recovery import validate_log
 from meteor.model.base import ModelProvider
 from meteor.session import SessionInfo, session_temp_dir
 from meteor.tools.base import ToolRegistry
-from meteor.types import AgentSpec, AssistantMessageEvent, Boundary
+from meteor.types import AgentSpec, AssistantMessageEvent, Boundary, PriceTable
 
 __all__ = ["RecoveryError", "RestoredAgent", "restore_agent"]
 
@@ -98,6 +98,7 @@ def restore_agent(
     assembler: ContextAssembler | None = None,
     max_output_chars: int | None = None,
     full_output_dir: Path | None = None,
+    prices: PriceTable | None = None,
     strict: bool = True,
     allow_truncated_tail: bool = True,
 ) -> RestoredAgent:
@@ -121,6 +122,7 @@ def restore_agent(
         max_output_chars: 工具输出总上限；``None`` 按类型自动分档（M4-6）。
         full_output_dir: 完整输出落盘目录；缺省用会话私有临时目录
             ``<session>/tmp``。
+        prices: 估算价目表（M5-6）；恢复会话时显式传入，否则 ``max_cost`` 不生效。
         strict: 为真时校验发现问题就拒绝恢复并抛 ``RecoveryError``；
             为假时照常恢复，把问题留给调用方自己看。
         allow_truncated_tail: 为真（默认）时接受"尾部半行被丢弃"——
@@ -187,6 +189,7 @@ def restore_agent(
         ),
         max_output_chars=max_output_chars,
         full_output_dir=full_output_dir if full_output_dir is not None else session_temp_dir(info),
+        prices=prices,
     )
     # 恢复累计步数：让 snapshot().step 与兜底 tool_call_id 接续历史，而不是归零。
     handle.step = sum(

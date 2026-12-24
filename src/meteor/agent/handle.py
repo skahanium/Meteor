@@ -27,6 +27,7 @@ from meteor.types import (
     AgentStatus,
     LogEvent,
     Message,
+    PriceTable,
     ToolResultEvent,
     Usage,
     UserMessageEvent,
@@ -85,6 +86,8 @@ class AgentHandle:
     engine: Any | None = None
     #: 审批回答者（M3-4）。``None`` 等价于没有回答者：``ask`` 一律拒绝。
     approver: Any | None = None
+    #: 价目表（M5-5/M5-6）：提供时 ``max_cost`` 才生效；``None`` = 只记 token 不算钱。
+    prices: PriceTable | None = None
 
     status: AgentStatus = field(default="idle", init=False)
     step: int = field(default=0, init=False)

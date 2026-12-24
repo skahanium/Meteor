@@ -44,7 +44,7 @@
 | `tools/` | 工具定义 + 执行管道：校验 → 权限 → 执行 → 截断 → 记录；内置最小原语 | M1 起 |
 | `permission/` | 进程内判定器 + 规则集（allow / deny）+ 审批协议，失效即拒绝（**已落地**） | M3 |
 | `sandbox/` | 边界定义 + 沙箱提供者（三阶段）；M3 只做第 1 级收窄，第 2 级在 M6 | M3 起 |
-| `agent/` | 智能体句柄、事件流、状态快照、核心循环、恢复（`restore_agent`）、分叉（`fork_agent`）；M7 补齐树、委派、消息、预算 | M1 起（M2 恢复/分叉，M7 完整） |
+| `agent/` | 智能体句柄、事件流、状态快照、核心循环、恢复（`restore_agent`）、分叉（`fork_agent`）、预算账本（`budget.py`）；M7 补齐树、委派、消息 | M1 起（M2 恢复/分叉，M5 预算，M7 完整） |
 | `app/` | CLI 入口、会话接线 `session_wiring.py`、JSON 模式、终端 REPL、共享取消辅助 `turn.py` | M1 起（M2 接线） |
 | `testing/` | 假模型服务器 + 抓包 + 重放；M4 的 2×2 压缩实验脚本（`compaction_experiment.py`，可复跑） | M0（M4 实验） |
 
@@ -251,6 +251,7 @@ src/meteor/
     handle.py       AgentHandle / RunResult
     events.py       事件流与状态快照
     loop.py         核心循环 run_agent
+    budget.py       预算账本、价目表、成本计价与停止判定（从日志重算）
     recovery.py     从落盘日志重建句柄（restore_agent / RestoredAgent）
     fork.py         复制前缀建新分支（fork_agent / ForkedAgent）
   app/              前端

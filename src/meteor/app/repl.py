@@ -278,6 +278,7 @@ def _handle_fork(
             spec=agent.spec,
             state_dir=state_dir,
             max_output_chars=agent.max_output_chars,
+            pricing=agent.prices,
         )
     except (ForkError, SessionWiringError, SessionError, SessionLogError, ValueError) as exc:
         out.print(f"[red]分叉失败：{escape_markup(str(exc))}[/red]")

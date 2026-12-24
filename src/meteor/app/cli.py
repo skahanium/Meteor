@@ -71,6 +71,18 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--api-key", help="API Key（推荐通过环境变量 DEEPSEEK_API_KEY 设置）")
     parser.add_argument("--workspace", help="工作区目录（默认当前目录）")
     parser.add_argument("--max-steps", type=int, help="单轮最大步数上限（默认 30）")
+    parser.add_argument(
+        "--max-tokens",
+        type=int,
+        dest="max_tokens",
+        help="会话累计 token 上限（默认不启用）",
+    )
+    parser.add_argument(
+        "--max-cost",
+        type=float,
+        dest="max_cost",
+        help="会话累计成本上限（元，默认不启用；需在 config.toml 配 [pricing] 每百万 token）",
+    )
     parser.add_argument("--timeout", type=float, help="单次模型请求超时秒数（默认 60）")
     parser.add_argument(
         "--retry-max-attempts",
@@ -139,18 +151,13 @@ def create_agent(config: Config, provider: ModelProvider) -> AgentHandle:
     M1 的内存日志版本：测试与一次性任务仍可用它，不落盘。
     真实会话走 ``session_wiring``（从第一轮就落盘）。
     """
-    spec = AgentSpec(
-        name="root",
-        model=config.model,
-        boundary=Boundary(workspace=config.workspace),
-        budget=Budget(max_steps=config.max_steps),
-    )
     agent = AgentHandle(
         id="root",
-        spec=spec,
+        spec=_spec_for(config),
         model=provider,
         tools=create_builtin_registry(),
         max_output_chars=config.max_output_chars,
+        prices=config.pricing,
     )
     # M3-4：内存入口也要装判定器，否则单次任务与 REPL 行为不一致。
     wire_permissions(agent, workspace=config.workspace)
@@ -166,7 +173,11 @@ def _spec_for(config: Config) -> AgentSpec:
         name="root",
         model=config.model,
         boundary=Boundary(workspace=config.workspace),
-        budget=Budget(max_steps=config.max_steps),
+        budget=Budget(
+            max_steps=config.max_steps,
+            max_tokens=config.max_tokens,
+            max_cost=config.max_cost,
+        ),
     )
 
 
@@ -220,6 +231,9 @@ def _startup_for(
             model_override=model_override,
             workspace_override=workspace_override,
             max_steps=config.max_steps,
+            max_tokens=config.max_tokens,
+            max_cost=config.max_cost,
+            pricing=config.pricing,
             max_output_chars=config.max_output_chars,
         )
     if args.session:
@@ -231,6 +245,9 @@ def _startup_for(
             model_override=model_override,
             workspace_override=workspace_override,
             max_steps=config.max_steps,
+            max_tokens=config.max_tokens,
+            max_cost=config.max_cost,
+            pricing=config.pricing,
             max_output_chars=config.max_output_chars,
         )
     if args.resume:
@@ -242,6 +259,9 @@ def _startup_for(
             model_override=model_override,
             workspace_override=workspace_override,
             max_steps=config.max_steps,
+            max_tokens=config.max_tokens,
+            max_cost=config.max_cost,
+            pricing=config.pricing,
             max_output_chars=config.max_output_chars,
         )
     return start_new_session(
@@ -252,6 +272,9 @@ def _startup_for(
         spec=_spec_for(config),
         state_dir=state_dir,
         max_output_chars=config.max_output_chars,
+        max_tokens=config.max_tokens,
+        max_cost=config.max_cost,
+        pricing=config.pricing,
     )
 
 
@@ -290,6 +313,8 @@ async def async_main(
         "api_key": args.api_key,
         "workspace": args.workspace,
         "max_steps": args.max_steps,
+        "max_tokens": args.max_tokens,
+        "max_cost": args.max_cost,
         "timeout": args.timeout,
         "retry_max_attempts": args.retry_max_attempts,
         "retry_base_delay": args.retry_base_delay,

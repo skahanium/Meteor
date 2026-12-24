@@ -227,11 +227,13 @@ def _extract_cached_tokens(usage: dict[str, Any]) -> int:
 
 
 def _extract_cache_creation_tokens(usage: dict[str, Any]) -> int:
-    """兼容 Anthropic/通用（cache_creation_input_tokens）与 DeepSeek（prompt_cache_miss_tokens）。"""
+    """只认真正的"写入缓存"字段（``cache_creation_input_tokens``）。
+
+    DeepSeek 的 ``prompt_cache_miss_tokens`` 是未命中缓存（已计入 ``uncached_tokens``），
+    不是缓存创建——映射成 cache_creation 会让 X 光片重复展示同一批 token（M5-5 口径核实）。
+    """
     if usage.get("cache_creation_input_tokens") is not None:
         return int(usage["cache_creation_input_tokens"] or 0)
-    if usage.get("prompt_cache_miss_tokens") is not None:
-        return int(usage["prompt_cache_miss_tokens"] or 0)
     return 0
 
 

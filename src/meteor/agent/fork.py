@@ -39,7 +39,7 @@ from meteor.context.recovery import validate_log
 from meteor.model.base import ModelProvider
 from meteor.session import SessionInfo, new_session, session_temp_dir
 from meteor.tools.base import ToolRegistry
-from meteor.types import AgentSpec, AssistantMessageEvent, Boundary, LogEvent
+from meteor.types import AgentSpec, AssistantMessageEvent, Boundary, LogEvent, PriceTable
 
 __all__ = ["ForkedAgent", "fork_agent"]
 
@@ -96,6 +96,7 @@ def fork_agent(
     events: EventStream | None = None,
     assembler: ContextAssembler | None = None,
     max_output_chars: int | None = None,
+    prices: PriceTable | None = None,
     new_session: bool = True,
     state_dir: Path | None = None,
     session_id: str | None = None,
@@ -113,6 +114,7 @@ def fork_agent(
         assembler: 上下文投影器；缺省**带压缩的** ``CompactingAssembler``
             （与 ``AgentHandle`` 默认一致；只读分叉视图上它自动跳过记账）。
         max_output_chars: 工具输出总上限；``None`` 按类型自动分档（M4-6）。
+        prices: 估算价目表（M5-6）；分叉时显式传入，否则 ``max_cost`` 不生效。
         new_session: 为真时把前缀复制进一个新会话目录（后续写入新日志）；
             为假时只返回一个只读视图上的句柄，不落盘。
         state_dir: 新会话的状态目录；缺省沿用源会话所在的状态目录。
@@ -155,6 +157,7 @@ def fork_agent(
             events=stream,
             assembler=ctx,
             max_output_chars=max_output_chars,
+            prices=prices,
         )
         handle.step = sum(
             1 for event in view.events_for(agent_id) if isinstance(event, AssistantMessageEvent)
@@ -188,6 +191,7 @@ def fork_agent(
         assembler=ctx,
         max_output_chars=max_output_chars,
         full_output_dir=session_temp_dir(info),
+        prices=prices,
     )
     handle.step = sum(
         1 for event in log.events_for(agent_id) if isinstance(event, AssistantMessageEvent)

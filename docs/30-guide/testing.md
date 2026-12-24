@@ -181,6 +181,8 @@ pdm run python -m meteor.testing.compaction_experiment --cell C --task T3 --json
 | `tests/test_m4_fault_injection.py` | M4 压缩链路六格故障注入（畸形 metadata、账本重放、悬空 id、空 paths、空日志、确定性守卫） |
 | `tests/test_sweep_rent.py` / `test_livelock_*.py` / `test_context_control_tools.py` | M4 清扫、活锁、模型自管与默认接线的回归 |
 | `tests/test_truncation_policy.py` | M4-6 三档截断、完整输出落盘，以及真实循环接入分档的回归 |
+| `tests/test_budget_ledger.py` | M5-5 账本纯函数：按缓存拆分计价（反例钉死不重复计费）、从日志重算、重放确定性、无价目表不算钱 |
+| `tests/test_budget_wiring.py` | M5-6 预算接线：三种上限 + 连续截断熔断真实循环端到端、配置优先级、恢复/分叉保留预算与价目表 |
 
 ## 前端监听器崩溃不会影响核心
 

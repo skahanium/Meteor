@@ -28,7 +28,7 @@ from meteor.session import (
     new_session,
 )
 from meteor.tools.base import ToolRegistry
-from meteor.types import AgentSpec, Boundary, Budget
+from meteor.types import AgentSpec, Boundary, Budget, PriceTable
 
 __all__ = [
     "SessionStartup",
@@ -89,17 +89,34 @@ def _resolve_spec(
     model_override: str | None = None,
     workspace_override: Path | None = None,
     max_steps: int | None = None,
+    max_tokens: int | None = None,
+    max_cost: float | None = None,
 ) -> AgentSpec:
-    """合并会话元信息与显式覆盖：CLI 参数 > ``session.json`` > 默认值。"""
+    """合并会话元信息与显式覆盖：CLI 参数 > ``session.json`` > 默认值。
+
+    预算三维度随显式参数透传（每次启动/恢复/分叉都从当前配置重建，M5-6）——
+    漏传任一维度会让恢复后的会话静默失去预算上限（M4 的 ``max_output_chars`` 教训）。
+    """
     if spec is not None:
         return spec
+    budget = Budget()
+    if (
+        max_steps is not None
+        or max_tokens is not None
+        or max_cost is not None
+    ):
+        budget = Budget(
+            max_steps=budget.max_steps if max_steps is None else max_steps,
+            max_tokens=max_tokens,
+            max_cost=max_cost,
+        )
     return AgentSpec(
         name=agent_id,
         model=model_override if model_override is not None else info.model,
         boundary=Boundary(
             workspace=workspace_override if workspace_override is not None else info.workspace
         ),
-        budget=Budget(max_steps=max_steps) if max_steps is not None else Budget(),
+        budget=budget,
     )
 
 
@@ -114,6 +131,10 @@ def start_new_session(
     state_dir: Path | None = None,
     session_id: str | None = None,
     max_output_chars: int | None = None,
+    max_steps: int | None = None,
+    max_tokens: int | None = None,
+    max_cost: float | None = None,
+    pricing: PriceTable | None = None,
 ) -> SessionStartup:
     """新建会话并返回可对话的句柄（后续事件落盘）。
 
@@ -126,7 +147,14 @@ def start_new_session(
         state_dir=state_dir,
         session_id=session_id,
     )
-    resolved = _resolve_spec(info, spec, agent_id)
+    resolved = _resolve_spec(
+        info,
+        spec,
+        agent_id,
+        max_steps=max_steps,
+        max_tokens=max_tokens,
+        max_cost=max_cost,
+    )
     log = FileSessionLog(info.events_path)
     handle = AgentHandle(
         id=agent_id,
@@ -136,6 +164,7 @@ def start_new_session(
         log=log,
         max_output_chars=max_output_chars,
         full_output_dir=info.temp_dir,
+        prices=pricing,
     )
     _bind_provider(provider, handle)
     return SessionStartup(agent=handle, info=info, kind="new", log_owner=log)
@@ -153,6 +182,9 @@ def resume_session(
     workspace_override: Path | None = None,
     max_steps: int | None = None,
     max_output_chars: int | None = None,
+    max_tokens: int | None = None,
+    max_cost: float | None = None,
+    pricing: PriceTable | None = None,
     strict: bool = True,
     allow_truncated_tail: bool = True,
 ) -> SessionStartup:
@@ -172,9 +204,12 @@ def resume_session(
             model_override=model_override,
             workspace_override=workspace_override,
             max_steps=max_steps,
+            max_tokens=max_tokens,
+            max_cost=max_cost,
         ),
         agent_id=agent_id,
         max_output_chars=max_output_chars,
+        pricing=pricing,
         strict=strict,
         allow_truncated_tail=allow_truncated_tail,
     )
@@ -192,6 +227,9 @@ def resume_latest_session(
     workspace_override: Path | None = None,
     max_steps: int | None = None,
     max_output_chars: int | None = None,
+    max_tokens: int | None = None,
+    max_cost: float | None = None,
+    pricing: PriceTable | None = None,
     strict: bool = True,
     allow_truncated_tail: bool = True,
 ) -> SessionStartup:
@@ -215,9 +253,12 @@ def resume_latest_session(
             model_override=model_override,
             workspace_override=workspace_override,
             max_steps=max_steps,
+            max_tokens=max_tokens,
+            max_cost=max_cost,
         ),
         agent_id=agent_id,
         max_output_chars=max_output_chars,
+        pricing=pricing,
         strict=strict,
         allow_truncated_tail=allow_truncated_tail,
     )
@@ -233,6 +274,7 @@ def _restore(
     max_output_chars: int | None,
     strict: bool,
     allow_truncated_tail: bool,
+    pricing: PriceTable | None = None,
 ) -> SessionStartup:
     restored: RestoredAgent = restore_agent(
         info,
@@ -241,6 +283,7 @@ def _restore(
         spec=spec,
         agent_id=agent_id,
         max_output_chars=max_output_chars,
+        prices=pricing,
         strict=strict,
         allow_truncated_tail=allow_truncated_tail,
     )
@@ -270,6 +313,9 @@ def fork_session(
     workspace_override: Path | None = None,
     max_steps: int | None = None,
     max_output_chars: int | None = None,
+    max_tokens: int | None = None,
+    max_cost: float | None = None,
+    pricing: PriceTable | None = None,
 ) -> SessionStartup:
     """从 ``base`` 分叉出一条新会话（``--fork-at <N>``）。"""
     resolved = _resolve_spec(
@@ -279,6 +325,8 @@ def fork_session(
         model_override=model_override,
         workspace_override=workspace_override,
         max_steps=max_steps,
+        max_tokens=max_tokens,
+        max_cost=max_cost,
     )
     forked: ForkedAgent = fork_agent(
         base,
@@ -288,6 +336,7 @@ def fork_session(
         spec=resolved,
         agent_id=agent_id,
         max_output_chars=max_output_chars,
+        prices=pricing,
         state_dir=state_dir,
         session_id=session_id,
     )

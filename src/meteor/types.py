@@ -20,6 +20,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field, fields
 from datetime import datetime, timezone
 from pathlib import Path
@@ -46,6 +47,7 @@ __all__ = [
     "SystemSection",
     "ToolSpec",
     "Usage",
+    "PriceTable",
     "ModelRequest",
     "TextDelta",
     "ReasoningDelta",
@@ -298,6 +300,46 @@ class Usage:
 
 
 @dataclass(frozen=True)
+class PriceTable:
+    """每百万 token 的四档估算单价（**配置项、缺省不启用；单价由用户提供，非内置价目表**）。"""
+
+    input_per_million: float | None = None
+    cached_per_million: float | None = None
+    cache_creation_per_million: float | None = None
+    output_per_million: float | None = None
+
+    def __post_init__(self) -> None:
+        for name in (
+            "input_per_million",
+            "cached_per_million",
+            "cache_creation_per_million",
+            "output_per_million",
+        ):
+            value = getattr(self, name)
+            if value is None:
+                continue
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise ValueError(
+                    f"{name} 必须是数字或 None（单位：每百万 token），实际为 {value!r}"
+                )
+            numeric = float(value)
+            if not math.isfinite(numeric) or numeric < 0:
+                raise ValueError(
+                    f"{name} 必须是 >=0 的有限数字（单位：每百万 token），实际为 {value!r}"
+                )
+
+    @property
+    def is_complete(self) -> bool:
+        """四档价格是否齐全；缺任一项都无法可靠计价。"""
+        return (
+            self.input_per_million is not None
+            and self.cached_per_million is not None
+            and self.cache_creation_per_million is not None
+            and self.output_per_million is not None
+        )
+
+
+@dataclass(frozen=True)
 class ModelRequest:
     """上下文装配产出的标准模型请求（厂商无关）。"""
 
@@ -362,10 +404,15 @@ class Boundary:
 
 @dataclass(frozen=True)
 class Budget:
-    """一个智能体的执行预算上限。"""
+    """一个智能体的执行预算上限。
+
+    ``max_steps`` 是**每轮**上限；``max_tokens`` / ``max_cost`` 是**会话累计**
+    （从日志投影，M5-6）。``max_cost`` 以元为单位，需配置完整价目表才生效。
+    """
 
     max_steps: int = 30
     max_tokens: int | None = None
+    max_cost: float | None = None
 
 
 @dataclass(frozen=True)

@@ -278,7 +278,8 @@ class TestToolsAndModelInvalidation:
         }
         ledger = token_ledger(c)
         assert ledger["cached_tokens"] == 150
-        assert ledger["cache_creation_tokens"] == 50
+        # DeepSeek 的 miss 是未命中，不是缓存创建（M5-5 口径核实）
+        assert ledger["cache_creation_tokens"] == 0
         assert ledger["uncached_tokens"] == 50
         assert ledger["cache_hit_rate"] == 0.75
         rendered = render([c])
