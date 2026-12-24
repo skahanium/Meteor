@@ -74,6 +74,13 @@ class SessionStartup:
             close()
 
 
+def _bind_provider(provider: ModelProvider, agent: AgentHandle) -> None:
+    """若 provider 是可重绑定的模型栈（M5-3/M5-4），把事件回调绑到新句柄上。"""
+    bind = getattr(provider, "bind_agent", None)
+    if callable(bind):
+        bind(agent)
+
+
 def _resolve_spec(
     info: SessionInfo,
     spec: AgentSpec | None,
@@ -130,6 +137,7 @@ def start_new_session(
         max_output_chars=max_output_chars,
         full_output_dir=info.temp_dir,
     )
+    _bind_provider(provider, handle)
     return SessionStartup(agent=handle, info=info, kind="new", log_owner=log)
 
 
@@ -236,6 +244,7 @@ def _restore(
         strict=strict,
         allow_truncated_tail=allow_truncated_tail,
     )
+    _bind_provider(provider, restored.agent)
     return SessionStartup(
         agent=restored.agent,
         info=info,
@@ -283,6 +292,7 @@ def fork_session(
         session_id=session_id,
     )
     assert forked.session is not None  # new_session=True 时必然有
+    _bind_provider(provider, forked.agent)
     return SessionStartup(
         agent=forked.agent,
         info=forked.session,

@@ -2,6 +2,12 @@
 
 > 生命周期：M5 阶段结束时删除。结论回写 `docs/20-design/decisions/0019-retry-fallback-budget.md`。
 
+> **状态：已完成**（2026-12-24）。落地：`model/fallback.py`（`FallbackTarget` / `FallbackEndpoint` /
+> `FallbackProvider`）；`config.py` `fallback_models` + CLI `--fallback-model`（可重复）；
+> `app/model_wiring.py` 按顺序构造备用 `ChatCompletionsProvider` 并复用重试策略；
+> 降级回调写 `ModelDegradedEvent`，未配置时零降级。专项测试 16 个（`tests/test_m5_fallback.py`）
+> 与接线端到端 21 个（`tests/test_m5_model_wiring.py`）；全套 1230 passed / 2 skipped。
+
 ## 一、目标
 
 重试耗尽后不直接死：按**显式配置**的备用模型/端点再试一次，并在日志里记一条

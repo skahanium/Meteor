@@ -40,7 +40,7 @@
 | `context/livelock.py` | 活锁检测（清扫后 2 轮内同路径重读）、提示与暂停；纯函数，暂停状态落日志 | M4 |
 | `context/recovery.py` | 恢复时的日志不变量校验（`validate_log`）：`seq` 连续、`tool_call_id` 配对、turn 成对、血缘自洽；只报告不抛异常 | M2 |
 | `context/fork.py` | 分叉点解析（`ForkPoint`）与只读视图（`ForkView`）；`append()` 抛错——写视图等于改写历史 | M2 |
-| `model/` | `ModelProvider` 接口 + Chat Completions（DeepSeek）适配器；重试/降级包装 | M1（M5 加固） |
+| `model/` | `ModelProvider` 接口 + Chat Completions（DeepSeek）适配器；`retry.py` 重试/退避 + `fallback.py` 降级包装 | M1（M5 加固） |
 | `tools/` | 工具定义 + 执行管道：校验 → 权限 → 执行 → 截断 → 记录；内置最小原语 | M1 起 |
 | `permission/` | 进程内判定器 + 规则集（allow / deny）+ 审批协议，失效即拒绝（**已落地**） | M3 |
 | `sandbox/` | 边界定义 + 沙箱提供者（三阶段）；M3 只做第 1 级收窄，第 2 级在 M6 | M3 起 |
@@ -228,6 +228,8 @@ src/meteor/
   model/            模型提供者接口与适配器
     base.py         ModelProvider 协议与异常体系
     chat_completions.py   DeepSeek 流式适配器
+    retry.py        重试与退避包装（零事件才重试、Retry-After 优先）
+    fallback.py     重试耗尽后的显式备用模型/端点降级包装
   tools/            工具定义与执行管道
     base.py         Tool / ToolContext / ToolRegistry
     validate.py     手写 JSON Schema 校验器

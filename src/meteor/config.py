@@ -3,7 +3,8 @@
 优先级从高到低：
 1. CLI 参数覆盖（``overrides``）
 2. 环境变量（``METEOR_API_KEY`` / ``DEEPSEEK_API_KEY``、``METEOR_BASE_URL``、
-   ``METEOR_MODEL``、``METEOR_MAX_STEPS``、``METEOR_TIMEOUT``、``METEOR_HARNESS_ROLE``）
+   ``METEOR_MODEL``、``METEOR_MAX_STEPS``、``METEOR_TIMEOUT``、``METEOR_HARNESS_ROLE``、
+   ``METEOR_RETRY_MAX_ATTEMPTS``、``METEOR_RETRY_BASE_DELAY``、``METEOR_FALLBACK_MODELS``）
 3. 配置文件（默认 ``~/.config/meteor/config.toml``，不存在时静默跳过）
 4. 默认值（DeepSeek Chat Completions 端点 ``https://api.deepseek.com/v1``、``deepseek-chat``）
 """
@@ -50,6 +51,12 @@ class Config:
     #: 工具输出总上限（字符）。``None`` = 按输出类型自动分档（M4-6 默认）；
     #: 显式配置正整数则覆盖分档，保留给需要统一上限的场景。
     max_output_chars: int | None = None
+    #: 模型调用最大尝试次数（含第一次；``1`` 表示关闭重试，M5-3）。
+    retry_max_attempts: int = 3
+    #: 重试指数退避的基础秒数（M5-3，**拍的，待实测调整**）。
+    retry_base_delay: float = 0.5
+    #: 显式配置的备用模型名（按顺序降级；空元组 = 不降级，M5-4）。
+    fallback_models: tuple[str, ...] = ()
 
 
 def _load_toml(path: Path, *, required: bool) -> dict[str, Any]:
@@ -167,6 +174,34 @@ def load_config(
         if max_output_chars <= 0:
             raise ValueError(f"max_output_chars 必须大于 0，实际为 {max_output_chars}")
 
+    retry_max_attempts = int(
+        _first(
+            cli.get("retry_max_attempts"),
+            environ.get("METEOR_RETRY_MAX_ATTEMPTS"),
+            file_cfg.get("retry_max_attempts"),
+            default=3,
+        )
+    )
+    if retry_max_attempts < 1:
+        raise ValueError(f"retry_max_attempts 必须大于 0，实际为 {retry_max_attempts}")
+
+    retry_base_delay = float(
+        _first(
+            cli.get("retry_base_delay"),
+            environ.get("METEOR_RETRY_BASE_DELAY"),
+            file_cfg.get("retry_base_delay"),
+            default=0.5,
+        )
+    )
+    if retry_base_delay < 0:
+        raise ValueError(f"retry_base_delay 不能为负，实际为 {retry_base_delay}")
+
+    fallback_models = _parse_fallback_models(
+        cli.get("fallback_models"),
+        environ.get("METEOR_FALLBACK_MODELS"),
+        file_cfg.get("fallback_models"),
+    )
+
     return Config(
         api_key=api_key,
         base_url=base_url,
@@ -176,4 +211,40 @@ def load_config(
         timeout=timeout,
         harness_role=harness_role,
         max_output_chars=max_output_chars,
+        retry_max_attempts=retry_max_attempts,
+        retry_base_delay=retry_base_delay,
+        fallback_models=fallback_models,
     )
+
+
+def _parse_fallback_models(*candidates: Any) -> tuple[str, ...]:
+    """按优先级取第一个非空的备用模型配置，解析并校验成 ``tuple[str, ...]``。
+
+    CLI 给的是列表（``--fallback-model`` 可重复）；环境变量用逗号分隔；
+    TOML 用字符串数组。空 / 未配置返回空元组（不降级）。
+    """
+    chosen: Any = None
+    for candidate in candidates:
+        if candidate is None or candidate == "" or candidate == ():
+            continue
+        chosen = candidate
+        break
+    if chosen is None:
+        return ()
+
+    if isinstance(chosen, str):
+        raw_items: list[Any] = chosen.split(",")
+    elif isinstance(chosen, (list, tuple)):
+        raw_items = list(chosen)
+    else:
+        raise ValueError(f"fallback_models 必须是模型名数组，实际为 {chosen!r}")
+
+    models: list[str] = []
+    for item in raw_items:
+        if not isinstance(item, str):
+            raise ValueError(f"fallback_models 的每一项必须是字符串，实际为 {item!r}")
+        name = item.strip()
+        if not name:
+            raise ValueError("fallback_models 不能包含空字符串")
+        models.append(name)
+    return tuple(models)

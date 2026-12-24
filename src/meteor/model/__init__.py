@@ -18,6 +18,20 @@ from meteor.model.chat_completions import (
     is_loopback_url,
     parse_usage,
 )
+from meteor.model.fallback import (
+    FallbackEndpoint,
+    FallbackProvider,
+    FallbackTarget,
+)
+from meteor.model.retry import (
+    DEFAULT_RETRY_ON_STATUS,
+    RetryAttempt,
+    RetryingProvider,
+    RetryPolicy,
+    parse_retry_after,
+    retry_delay,
+    should_retry,
+)
 
 __all__ = [
     "ModelProvider",
@@ -31,4 +45,14 @@ __all__ = [
     "build_payload",
     "is_loopback_url",
     "parse_usage",
+    "DEFAULT_RETRY_ON_STATUS",
+    "RetryPolicy",
+    "RetryAttempt",
+    "RetryingProvider",
+    "should_retry",
+    "retry_delay",
+    "parse_retry_after",
+    "FallbackTarget",
+    "FallbackEndpoint",
+    "FallbackProvider",
 ]

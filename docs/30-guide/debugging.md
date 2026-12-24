@@ -53,6 +53,21 @@ pdm run python -m meteor.testing.capture /tmp/captures.jsonl
 2. **`[messages]` 列表**：除末尾本轮追加的条目外，前面的条目应当全标 `旧（前缀）`；若中段变 `新`，说明某处违背了"只追加，不改写"；
 3. **`[token]` 账本与末尾汇总**：观察 `prompt_tokens` 增长速度与缓存命中率变化。
 
+## 二·四、查重试与降级问题
+
+模型调用失败先看事件流里的两条记账事件：
+
+| 现象 | 看哪几类事件 / 配置 |
+|---|---|
+| 一次调用变慢、像是重试了 | `model_attempt` 的 `attempt` / `delay_ms` / `error_kind` / `status_code`：第几次尝试、退避等了多久、上次失败是什么 |
+| 换成了别的模型回答 | `model_degraded` 的 `from_model` / `to_model` / `reason` / `attempts`：降级目标、原因与主模型尝试次数 |
+| 401/403/404 立刻失败，没有重试 | 预期行为：不在 `retry_on_status` 的状态码不重试；检查 `Config.retry_max_attempts`（默认 3，1 即关闭） |
+| 429 没有按 `Retry-After` 等待 | 检查错误对象的 `header("Retry-After")`（大小写不敏感）；`respect_retry_after` 默认开启 |
+| 已流出一段文本后断流，没有重试 | 预期行为：**零事件才重试**——已产出 delta 后重试会让前端看到重复文本 |
+| 取消后没有重试/降级 | 预期行为：`CancelError` / `asyncio.CancelledError` 原样透传，不消耗尝试次数 |
+| 想关掉重试 | `--retry-max-attempts 1`（或 `retry_max_attempts = 1`） |
+| 想启用降级 | 显式配置 `--fallback-model <name>`（可重复，按顺序尝试）或 `fallback_models = ["..."]`；未配置时不降级 |
+
 ## 二·五、查压缩与活锁问题
 
 压缩的所有线索都在日志里——**先看事件，再猜原因**。

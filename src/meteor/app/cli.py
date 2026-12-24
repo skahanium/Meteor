@@ -38,8 +38,9 @@ from meteor.app.turn import run_turn_with_sigint
 from meteor.config import Config, load_config
 from meteor.context.fork import ForkError, ForkPoint
 from meteor.context.log import SessionLogError
-from meteor.model.base import ModelError
-from meteor.model.chat_completions import ChatCompletionsProvider, is_loopback_url
+from meteor.app.model_wiring import build_model_stack
+from meteor.model.base import ModelError, ModelProvider
+from meteor.model.chat_completions import is_loopback_url
 from meteor.session import (
     SessionError,
     SessionInfo,
@@ -71,6 +72,24 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--workspace", help="工作区目录（默认当前目录）")
     parser.add_argument("--max-steps", type=int, help="单轮最大步数上限（默认 30）")
     parser.add_argument("--timeout", type=float, help="单次模型请求超时秒数（默认 60）")
+    parser.add_argument(
+        "--retry-max-attempts",
+        type=int,
+        dest="retry_max_attempts",
+        help="模型调用最大尝试次数（含第一次；1 表示关闭重试，默认 3）",
+    )
+    parser.add_argument(
+        "--retry-base-delay",
+        type=float,
+        dest="retry_base_delay",
+        help="重试指数退避的基础秒数（默认 0.5）",
+    )
+    parser.add_argument(
+        "--fallback-model",
+        action="append",
+        dest="fallback_models",
+        help="备用模型名（可重复；按给定顺序在主模型重试耗尽后降级）",
+    )
     parser.add_argument("--config", type=Path, help="指定 TOML 配置文件路径")
     parser.add_argument(
         "--session",
@@ -114,7 +133,7 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def create_agent(config: Config, provider: ChatCompletionsProvider) -> AgentHandle:
+def create_agent(config: Config, provider: ModelProvider) -> AgentHandle:
     """按配置组装根智能体句柄（单智能体 = 树里只有一个节点）。
 
     M1 的内存日志版本：测试与一次性任务仍可用它，不落盘。
@@ -135,6 +154,10 @@ def create_agent(config: Config, provider: ChatCompletionsProvider) -> AgentHand
     )
     # M3-4：内存入口也要装判定器，否则单次任务与 REPL 行为不一致。
     wire_permissions(agent, workspace=config.workspace)
+    # M5-3/M5-4：若传进来的是可重绑定的模型栈，把尝试/降级事件记到这个句柄。
+    bind = getattr(provider, "bind_agent", None)
+    if callable(bind):
+        bind(agent)
     return agent
 
 
@@ -173,7 +196,7 @@ def _session_meta_line(startup: SessionStartup) -> dict[str, object]:
 
 
 def _startup_for(
-    args: argparse.Namespace, config: Config, provider: ChatCompletionsProvider
+    args: argparse.Namespace, config: Config, provider: ModelProvider
 ) -> SessionStartup:
     """按 CLI 参数决定新建 / 恢复 / 分叉。
 
@@ -268,6 +291,9 @@ async def async_main(
         "workspace": args.workspace,
         "max_steps": args.max_steps,
         "timeout": args.timeout,
+        "retry_max_attempts": args.retry_max_attempts,
+        "retry_base_delay": args.retry_base_delay,
+        "fallback_models": args.fallback_models,
     }
     try:
         config = load_config(overrides=overrides, config_path=args.config)
@@ -301,17 +327,12 @@ async def async_main(
         err_stream.write("错误：--session 与 --resume 只能二选一。\n")
         return 2
 
-    async with ChatCompletionsProvider(
-        base_url=config.base_url,
-        api_key=config.api_key,
-        default_model=config.model,
-        timeout=config.timeout,
-        harness_role=config.harness_role,
-    ) as provider:
+    stack = build_model_stack(config)
+    try:
         # 每次运行都落盘：M2 的验收场景是"建会话 → 中断 → 恢复"，
         # 不落盘的话 --resume / --fork-at 永远没有可用的源会话。
         try:
-            startup = _startup_for(args, config, provider)
+            startup = _startup_for(args, config, stack)
         except (
             SessionWiringError,
             SessionError,
@@ -326,6 +347,8 @@ async def async_main(
             return await _run_with_session(startup, args, prompt, out_stream)
         finally:
             startup.close()
+    finally:
+        await stack.aclose()
 
 
 async def _run_with_session(

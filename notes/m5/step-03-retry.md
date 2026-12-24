@@ -2,6 +2,12 @@
 
 > 生命周期：M5 阶段结束时删除。结论回写 `docs/20-design/decisions/0019-retry-fallback-budget.md`。
 
+> **状态：已完成**（2026-12-24）。落地：`model/retry.py`（`RetryPolicy` / `RetryingProvider` /
+> `should_retry` / `retry_delay` / `parse_retry_after` / `RetryAttempt`）；`config.py`
+> `retry_max_attempts`（默认 3）与 `retry_base_delay`（默认 0.5）；`app/model_wiring.py`
+> 负责构造模型栈并注入回调写 `ModelAttemptEvent`，恢复/分叉时重新绑定当前智能体。
+> 专项测试 52 个（`tests/test_m5_retry.py`）；全套 1230 passed / 2 skipped。
+
 ## 一、目标
 
 让模型调用的**可重试故障**在重试预算内自动恢复：429 / 408 / 5xx / 超时 / 连接失败 /
