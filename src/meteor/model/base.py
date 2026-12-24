@@ -29,7 +29,8 @@ class ModelError(Exception):
 class ModelHTTPError(ModelError):
     """模型端点返回了非 2xx HTTP 状态码（如 401 / 429 / 500）。
 
-    ``headers`` 保留响应头（大小写按服务端原样），供重试策略读取 ``Retry-After``。
+    ``headers`` 保留响应头（大小写按服务端原样）；读取响应头请用
+    ``header(name)``（大小写不敏感），它供重试策略读取 ``Retry-After``。
     默认空字典，旧调用方无需改动。
     """
 
@@ -45,6 +46,14 @@ class ModelHTTPError(ModelError):
         self.headers: dict[str, str] = dict(headers) if headers else {}
         detail = message or _extract_error_message(body) or f"HTTP {status_code}"
         super().__init__(f"模型请求失败（HTTP {status_code}）：{detail}")
+
+    def header(self, name: str, default: str | None = None) -> str | None:
+        """按 HTTP 头名称**大小写不敏感**取值（如 ``header("Retry-After")``）。"""
+        wanted = name.lower()
+        for key, value in self.headers.items():
+            if key.lower() == wanted:
+                return value
+        return default
 
 
 class ModelStreamError(ModelError):

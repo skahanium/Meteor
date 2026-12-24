@@ -75,6 +75,8 @@
 | `snapshot_ref` | `str \| None` | 写前快照的引用（M5-9 起）；无快照为 `null`。旧日志（无此字段）解码为 `null` |
 
 只在操作**真的成功**时记：被拒绝、失败、取消的操作没有副作用。
+`reversible=true` 必须带非空 `snapshot_ref`（构造期与解码期都会拒绝无快照却记可逆的日志）；
+`reversible=false` 时 `snapshot_ref` 可为 `null`。
 
 ### `ContextMarkedEvent`（M4）
 

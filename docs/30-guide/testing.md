@@ -80,8 +80,9 @@ with FakeModel(script) as fake:              # 端口由操作系统分配
 **故障也抓包**：抓包的 `reply` 记录 `{"fault": "...", ...}`，新故障的参数
 （`status` / `headers` / `tool_name` / `arguments_raw`）都会保留，供剧本导出往返。
 
-**响应头契约**：`ModelHTTPError.headers` 保留服务端响应头（`Retry-After` 可读），
-供 M5 重试策略决定退避延迟。
+**响应头契约**：`ModelHTTPError.headers` 保留服务端响应头原文（大小写按服务端）；
+读取用大小写不敏感的 `error.header("Retry-After")`，供 M5 重试策略决定退避延迟。
+错误响应体读一半断连时仍抛 `ModelHTTPError`（不会漏成底层 httpx 异常）。
 
 **剧本耗尽会返回 500**（`script_exhausted`），而不是悄悄给空回复——测试应该大声失败。
 

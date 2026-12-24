@@ -130,7 +130,7 @@ class TestLoadScript:
 
 
 class TestFaultStep:
-    def test_all_five_faults_parse(self) -> None:
+    def test_all_faults_parse(self) -> None:
         steps = parse_script([{"type": "fault", "fault": name} for name in FAULTS])
         assert [s.fault for s in steps if isinstance(s, FaultStep)] == list(FAULTS)
 

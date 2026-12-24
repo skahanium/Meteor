@@ -2,10 +2,12 @@
 
 > 生命周期：M5 阶段结束时删除。结论回写 `docs/30-guide/testing.md` 与 `docs/40-reference/events.md`。
 
-> **状态：已完成**（2026-12-24）。落地：`script.py` 九种故障 + `FaultStep.times/headers/tool_name/arguments_raw`
-> 与往返；`fake_model.py` 四种新故障（`stream_cut` / `empty_stream` / `connection_reset` / `retry_after`）、
-> `malformed_stream` 遵守 `stream`、`truncated` 可配；`ModelHTTPError.headers` 保留原始响应头。
-> 新增 19 个测试（`tests/test_m5_faults.py`），共 1101 passed / 2 skipped。
+> **状态：已完成**（2026-12-24，同日审查修复）。落地：`script.py` 九种故障 + `FaultStep.times/headers/tool_name/arguments_raw`
+> 与往返 + 构造期/解析期严格校验；`fake_model.py` 四种新故障（`stream_cut` / `empty_stream` / `connection_reset` / `retry_after`）、
+> `malformed_stream` 遵守 `stream`、`truncated` 可配；`ModelHTTPError.headers` 保留原始响应头并新增
+> 大小写不敏感的 `header()`；错误响应体读取失败仍归口 `ModelHTTPError`。
+> 审查修复：显式 `status` 不再被 `retry_after` 静默改写、`FaultStep` 校验故障名与 headers/status、
+> 解析错误带项号。`tests/test_m5_faults.py` 25 个用例，全套 1141 passed / 2 skipped。
 
 ## 一、目标
 

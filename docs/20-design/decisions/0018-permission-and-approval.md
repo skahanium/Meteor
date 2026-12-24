@@ -1,7 +1,7 @@
 # ADR-0018：权限判定、规则文件与审批接缝
 
 > 状态：已定稿
-> 日期：2026-12-22
+> 日期：2026-12-22（2026-12-24 修订：`SideEffectEvent` 增 `snapshot_ref` 字段，`reversible` 语义随 M5 快照/undo 更新）
 
 ## 背景
 
@@ -205,10 +205,11 @@ M7 多智能体需要按智能体配规则时，加 `agent` 维度。
 - `PermissionDecisionEvent`：`tool_call_id` / `tool_name` / `action` / `verdict`
   （`allow` | `deny` | `ask` | `error`）/ `reason` / `targets` / `approver` /
   `decide_ms` / `approve_ms`；
-- `SideEffectEvent`：`tool_call_id` / `tool_name` / `kind` / `target` / `reversible`。
+- `SideEffectEvent`：`tool_call_id` / `tool_name` / `kind` / `target` / `reversible` / `snapshot_ref`。
 
 `verdict="error"` 只由管道在判定失效时写入——判定器本身只返回三种结论。
-`reversible` 留给 M5 的快照 / undo。
+`reversible` 留给 M5 的快照 / undo：M5-2 起只有确实存了写前快照（`snapshot_ref` 非空）
+的写才记 `true`，无快照与 `bash` 的 `process_spawn` 仍如实记 `false`。
 
 **日志格式版本保持 1**：新事件是纯增量，没有改任何已有事件的字段。
 M3 日志向后兼容 M2（能读 M2 的日志），反向不兼容（M2 代码读不了含新事件的 M3 日志）。

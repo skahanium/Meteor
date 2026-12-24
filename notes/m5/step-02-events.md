@@ -3,10 +3,11 @@
 > 生命周期：M5 阶段结束时删除。结论回写 `docs/40-reference/events.md` 与
 > `docs/20-design/decisions/0008-log-is-source-of-truth.md`（如涉及）。
 
-> **状态：已完成**（2026-12-24）。落地：`types.py` 五个新持久化事件（`ModelAttemptEvent` /
+> **状态：已完成**（2026-12-24，同日审查修复）。落地：`types.py` 五个新持久化事件（`ModelAttemptEvent` /
 > `ModelDegradedEvent` / `BudgetExhaustedEvent` / `SnapshotEvent` / `UndoEvent`）+
 > `SideEffectEvent.snapshot_ref` + 三个解码辅助（`_require_path` / `_require_bool` / `_optional_str`）；
-> 事件字典回写。新增 27 个测试（`tests/test_m5_events.py`），共 1133 passed / 2 skipped。
+> 事件字典与 ADR-0018 修订回写。审查修复：`reversible=True` 必须带非空 `snapshot_ref`（构造与解码期都拦）、
+> `UndoEvent` 字段改为必填不静默填默认。`tests/test_m5_events.py` 29 个用例，全套 1141 passed / 2 skipped。
 
 ## 一、目标
 

@@ -537,6 +537,12 @@ class SideEffectEvent(BaseEvent):
     reversible: bool = False
     snapshot_ref: str | None = None
 
+    def __post_init__(self) -> None:
+        if self.reversible and not self.snapshot_ref:
+            raise ValueError(
+                "SideEffectEvent 的 reversible=True 必须带非空 snapshot_ref——没有快照不能记可逆"
+            )
+
 
 @dataclass(frozen=True, kw_only=True)
 class ContextMarkedEvent(BaseEvent):
@@ -741,10 +747,10 @@ class UndoEvent(BaseEvent):
 
     event_type: ClassVar[str] = "undo"
 
-    restored: tuple[int, ...] = ()
-    skipped: tuple[int, ...] = ()
-    paths: tuple[Path, ...] = ()
-    reason: str = ""
+    restored: tuple[int, ...]
+    skipped: tuple[int, ...]
+    paths: tuple[Path, ...]
+    reason: str
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -1131,10 +1137,10 @@ def event_from_dict(row: Any) -> LogEvent:
         kwargs["existed"] = _require_bool(row, "existed", raw_type)
         kwargs["bytes_before"] = _require_int(row, "bytes_before", raw_type)
     elif cls is UndoEvent:
-        kwargs["restored"] = _require_int_tuple(row, "restored", raw_type, allow_missing=True)
-        kwargs["skipped"] = _require_int_tuple(row, "skipped", raw_type, allow_missing=True)
-        kwargs["paths"] = _require_path_tuple(row, "paths", raw_type, allow_missing=True)
-        kwargs["reason"] = _optional_str(row, "reason", raw_type, "")
+        kwargs["restored"] = _require_int_tuple(row, "restored", raw_type)
+        kwargs["skipped"] = _require_int_tuple(row, "skipped", raw_type)
+        kwargs["paths"] = _require_path_tuple(row, "paths", raw_type)
+        kwargs["reason"] = _require_str(row, "reason", raw_type)
 
     # 未知的多余字段直接报错：日志格式是严格契约，悄悄丢弃等于伪造历史。
     known_fields = {item.name for item in fields(cls)}

@@ -148,12 +148,19 @@ class TestRoundTrip:
         assert restored.status_code is None
 
         restored_undo = event_from_dict(
-            {"type": "undo", "agent_id": "root", "seq": 2}
+            {
+                "type": "undo",
+                "agent_id": "root",
+                "seq": 2,
+                "restored": [],
+                "skipped": [],
+                "paths": [],
+                "reason": "没有可撤销项",
+            }
         )
         assert isinstance(restored_undo, UndoEvent)
         assert restored_undo.restored == ()
         assert restored_undo.paths == ()
-        assert restored_undo.reason == ""
 
     def test_format_version_stays_one(self) -> None:
         assert LOG_FORMAT_VERSION == 1
@@ -188,6 +195,26 @@ class TestSideEffectSnapshotRef:
         assert isinstance(restored, SideEffectEvent)
         assert restored.snapshot_ref is None
         assert restored.reversible is False
+
+    def test_reversible_without_snapshot_ref_is_rejected(self) -> None:
+        """没有快照不能记可逆——构造期与解码期都要拦住。"""
+        with pytest.raises(ValueError, match="snapshot_ref"):
+            SideEffectEvent(
+                agent_id="root", seq=1, tool_call_id="c1", tool_name="write_file",
+                kind="file_write", target="/tmp/ws/a.py", reversible=True,
+            )
+        row = {
+            "type": "side_effect",
+            "agent_id": "root",
+            "seq": 1,
+            "tool_call_id": "c1",
+            "tool_name": "write_file",
+            "kind": "file_write",
+            "target": "/tmp/ws/a.py",
+            "reversible": True,
+        }
+        with pytest.raises(ValueError, match="snapshot_ref"):
+            event_from_dict(row)
 
     def test_non_string_snapshot_ref_is_rejected(self) -> None:
         row = {
@@ -241,6 +268,13 @@ class TestStrictRejection:
         del row["reason"]
         with pytest.raises(ValueError, match="缺少必填字段"):
             event_from_dict(row)
+
+    def test_undo_missing_fields_reports_missing(self) -> None:
+        for field in ("restored", "skipped", "paths", "reason"):
+            row = undo().to_dict()
+            del row[field]
+            with pytest.raises(ValueError, match="缺少必填字段"):
+                event_from_dict(row)
 
     def test_degraded_attempts_is_required(self) -> None:
         row = degraded().to_dict()

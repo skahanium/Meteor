@@ -26,7 +26,7 @@ M5 要回答：**哪些失败该重试、重试到什么时候、重试完还不
   `ModelTimeoutError`、`ModelConnectionError`、零事件前的 `ModelStreamError`。
   不可重试：401 / 403 / 404 等其余 4xx；**取消（`CancelError` / `asyncio.CancelledError`）
   绝不重试**。
-- **退避**：指数退避 + 可配抖动；`Retry-After` 响应头优先（`ModelHTTPError.headers` 保留响应头）。
+- **退避**：指数退避 + 可配抖动；`Retry-After` 响应头优先（`ModelHTTPError.headers` 保留响应头，用大小写不敏感的 `header()` 读取）。
   默认 `max_attempts=3`、`base_delay=0.5s`、`max_delay=30s`、`jitter=0.2`
   （全部**拍的，待实测调整**）。
 - **降级**：重试耗尽后，按**显式配置**的备用模型/端点（`fallback_models`）再试；

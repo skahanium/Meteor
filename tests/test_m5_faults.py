@@ -26,7 +26,14 @@ from meteor.testing.script import (
     parse_script,
     roundtrip_check,
 )
-from meteor.types import Message, ModelRequest, ModelStreamEvent, TextDelta
+from meteor.types import (
+    Message,
+    MessageDone,
+    ModelRequest,
+    ModelStreamEvent,
+    TextDelta,
+    ToolCallDelta,
+)
 
 
 def make_request() -> ModelRequest:
@@ -103,7 +110,26 @@ class TestNewFaults:
             async with ChatCompletionsProvider(base_url=fake.base_url) as provider:
                 with pytest.raises(ModelHTTPError) as exc_info:
                     await collect_stream(provider, make_request())
-        assert exc_info.value.headers.get("Retry-After") == "1"
+        assert exc_info.value.header("Retry-After") == "1"
+
+    def test_retry_after_explicit_status_is_kept(self) -> None:
+        """显式写 ``status: 500`` 的 retry_after 不能被静默改回 429。"""
+        step = parse_script(
+            [{"type": "fault", "fault": "retry_after", "status": 500}]
+        )[0]
+        assert isinstance(step, FaultStep)
+        assert step.status == 500
+        with FakeModel([step]) as fake:
+            response = post(fake, stream=False)
+            assert response.status_code == 500
+            assert fake.captures[0].reply["status"] == 500
+
+    def test_fault_step_rejects_unknown_fault(self) -> None:
+        """直接构造 FaultStep 也要校验故障名——不能绕过 parse_script 造出假故障。"""
+        with pytest.raises(ValueError, match="不认识"):
+            FaultStep(fault="bogus")
+        with pytest.raises(ValueError, match="times"):
+            FaultStep(fault="timeout", times=0)
 
 
 class TestHTTPErrorHeaders:
@@ -141,8 +167,69 @@ class TestHTTPErrorHeaders:
         """带默认值的扩展不破坏既有三参数调用。"""
         old_style = ModelHTTPError(429, {"error": {"message": "slow down"}})
         assert old_style.headers == {}
+        assert old_style.header("Retry-After") is None
         with_headers = ModelHTTPError(429, {}, headers={"Retry-After": "2"})
         assert with_headers.headers == {"Retry-After": "2"}
+        assert with_headers.header("Retry-After") == "2"
+
+    def test_header_lookup_is_case_insensitive(self) -> None:
+        """HTTP 头名大小写不敏感：服务端发 ``retry-after`` 也要能读到。"""
+        error = ModelHTTPError(429, {}, headers={"retry-after": "3"})
+        assert error.header("Retry-After") == "3"
+        assert error.header("RETRY-AFTER") == "3"
+        assert error.header("X-Missing", "fallback") == "fallback"
+
+    async def test_retry_after_lowercase_header_is_readable(self) -> None:
+        script = parse_script(
+            [{"type": "fault", "fault": "retry_after", "headers": {"retry-after": "4"}}]
+        )
+        with FakeModel(script) as fake:
+            async with ChatCompletionsProvider(base_url=fake.base_url) as provider:
+                with pytest.raises(ModelHTTPError) as exc_info:
+                    await collect_stream(provider, make_request())
+        assert exc_info.value.header("Retry-After") == "4"
+
+    async def test_error_body_read_failure_is_still_model_http_error(self) -> None:
+        """错误响应体读一半断连时，必须仍是 ModelHTTPError（重试按状态码分类，不能漏成 httpx 异常）。"""
+        import http.server
+        import threading
+
+        class TruncatedErrorHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                pass
+
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length") or 0)
+                _ = self.rfile.read(length)
+                self.send_response(503)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Retry-After", "2")
+                self.send_header("Content-Length", "100")
+                self.end_headers()
+                self.wfile.write(b'{"error":')
+                self.wfile.flush()
+                self.close_connection = True
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), TruncatedErrorHandler)
+        thread = threading.Thread(
+            target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+        )
+        thread.start()
+        try:
+            host, port = server.server_address[:2]
+            async with ChatCompletionsProvider(
+                base_url=f"http://{host}:{port}/v1", timeout=3.0
+            ) as provider:
+                with pytest.raises(ModelHTTPError) as exc_info:
+                    await collect_stream(provider, make_request())
+            assert exc_info.value.status_code == 503
+            assert exc_info.value.header("Retry-After") == "2"
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
 
 
 class TestScriptRoundtripOfNewFields:
@@ -229,6 +316,24 @@ class TestScriptRoundtripOfNewFields:
             )
         with pytest.raises(ValueError, match="headers"):
             parse_script([{"type": "fault", "fault": "http_error", "headers": ["Retry-After"]}])
+        bad_headers: dict[str, object] = {"Retry-After": 1}
+        with pytest.raises(ValueError, match="headers"):
+            FaultStep(
+                fault="http_error",
+                headers=bad_headers,  # pyright: ignore[reportArgumentType]
+            )
+
+    def test_invalid_status_and_seconds_are_rejected_with_index(self) -> None:
+        with pytest.raises(ValueError, match="第 1 项的 status"):
+            parse_script([{"type": "fault", "fault": "http_error", "status": "abc"}])
+        with pytest.raises(ValueError, match="第 1 项的 seconds"):
+            parse_script([{"type": "fault", "fault": "timeout", "seconds": "long"}])
+        with pytest.raises(ValueError, match="status"):
+            FaultStep(fault="http_error", status=99)
+        with pytest.raises(ValueError, match="tool_name"):
+            parse_script([{"type": "fault", "fault": "truncated", "tool_name": 1}])
+        with pytest.raises(ValueError, match="arguments_raw"):
+            parse_script([{"type": "fault", "fault": "truncated", "arguments_raw": 1}])
 
     def test_truncated_defaults_unchanged_for_old_scripts(self) -> None:
         step = parse_script([{"type": "fault", "fault": "truncated"}])[0]
@@ -278,9 +383,8 @@ class TestTruncatedConfiguration:
             async with ChatCompletionsProvider(base_url=fake.base_url) as provider:
                 events = await collect_stream(provider, make_request())
         done = events[-1]
-        assert getattr(done, "finish_reason") == "length"
-        from meteor.types import ToolCallDelta
-
+        assert isinstance(done, MessageDone)
+        assert done.finish_reason == "length"
         calls = [e for e in events if isinstance(e, ToolCallDelta)]
         assert calls[0].name == "write_file"
         assert "".join(e.arguments_delta for e in calls) == '{"path": "a.txt", "content": "半'

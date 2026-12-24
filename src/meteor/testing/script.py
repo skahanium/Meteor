@@ -73,15 +73,17 @@ class FaultStep:
     Attributes:
         fault: 故障类型，取值见 FAULTS。
         status: 仅 http_error / retry_after 用——返回的 HTTP 状态码。
+            默认 0 表示按故障类型取默认（http_error 500、retry_after 429）；
+            显式给 500 / 503 等值会被原样保留。
         seconds: 仅 timeout 用——挂住多久（秒）。
-        body: 仅 http_error 用——响应体；为 None 时用默认错误体。
+        body: 仅 http_error / retry_after 用——响应体；为 None 时用默认错误体。
         headers: 仅 http_error / retry_after 用——响应头（如 ``Retry-After``）。
         times: 仅解析时用——展开成连续 N 条同样的故障（解析产物里恒为 1）。
         tool_name / arguments_raw: 仅 truncated 用——残缺工具调用的名称与参数。
     """
 
     fault: str
-    status: int = 500
+    status: int = 0
     seconds: float = 30.0
     body: dict[str, Any] | None = None
     headers: dict[str, str] | None = None
@@ -90,15 +92,26 @@ class FaultStep:
     arguments_raw: str = DEFAULT_TRUNCATED_ARGUMENTS
 
     def __post_init__(self) -> None:
+        if self.fault not in FAULTS:
+            raise ValueError(f"故障 {self.fault!r} 不认识；可用：{FAULTS}")
         if not isinstance(self.times, int) or isinstance(self.times, bool) or self.times < 1:
             raise ValueError(f"times 必须是正整数，实际为 {self.times!r}")
         if self.headers is not None:
+            if not (
+                isinstance(self.headers, dict)
+                and all(
+                    isinstance(k, str) and isinstance(v, str)
+                    for k, v in self.headers.items()
+                )
+            ):
+                raise ValueError("headers 必须是字符串到字符串的对象")
             object.__setattr__(self, "headers", dict(self.headers))
-        if self.fault == "retry_after":
-            if self.status == 500:
-                object.__setattr__(self, "status", 429)
-            if self.headers is None:
-                object.__setattr__(self, "headers", dict(DEFAULT_RETRY_AFTER_HEADERS))
+        if self.status == 0:
+            object.__setattr__(self, "status", 429 if self.fault == "retry_after" else 500)
+        elif not 100 <= self.status <= 599:
+            raise ValueError(f"status 必须在 100–599 之间，实际为 {self.status!r}")
+        if self.fault == "retry_after" and self.headers is None:
+            object.__setattr__(self, "headers", dict(DEFAULT_RETRY_AFTER_HEADERS))
 
 
 @dataclass(frozen=True)
@@ -181,14 +194,34 @@ def parse_script(raw: Any) -> list[ScriptStep | FaultStep]:
             times = item.get("times", 1)
             if not isinstance(times, int) or isinstance(times, bool) or times < 1:
                 raise ValueError(f"剧本第 {index + 1} 项的 times 必须是正整数")
+            raw_status = item.get("status")
+            try:
+                status = 0 if raw_status is None else int(raw_status)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    f"剧本第 {index + 1} 项的 status 必须是整数，实际为 {raw_status!r}"
+                ) from exc
+            raw_seconds = item.get("seconds", 30.0)
+            try:
+                seconds = float(raw_seconds)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    f"剧本第 {index + 1} 项的 seconds 必须是数字，实际为 {raw_seconds!r}"
+                ) from exc
+            tool_name = item.get("tool_name", "bash")
+            if not isinstance(tool_name, str):
+                raise ValueError(f"剧本第 {index + 1} 项的 tool_name 必须是字符串")
+            arguments_raw = item.get("arguments_raw", DEFAULT_TRUNCATED_ARGUMENTS)
+            if not isinstance(arguments_raw, str):
+                raise ValueError(f"剧本第 {index + 1} 项的 arguments_raw 必须是字符串")
             fault_step = FaultStep(
                 fault=name,
-                status=int(item.get("status", 429 if name == "retry_after" else 500)),
-                seconds=float(item.get("seconds", 30.0)),
+                status=status,
+                seconds=seconds,
                 body=body,
                 headers=dict(headers) if headers is not None else None,
-                tool_name=str(item.get("tool_name", "bash")),
-                arguments_raw=str(item.get("arguments_raw", DEFAULT_TRUNCATED_ARGUMENTS)),
+                tool_name=tool_name,
+                arguments_raw=arguments_raw,
             )
             steps.extend(fault_step for _ in range(times))
             continue
@@ -254,7 +287,7 @@ def export_script(captures: list[Any]) -> list[dict[str, Any]]:
             if "body" in reply and reply["body"] is not None:
                 fault_step["body"] = reply["body"]
             if "headers" in reply and reply["headers"] is not None:
-                fault_step["headers"] = reply["headers"]
+                fault_step["headers"] = dict(reply["headers"])
             if "tool_name" in reply and reply["tool_name"] is not None:
                 fault_step["tool_name"] = reply["tool_name"]
             if "arguments_raw" in reply and reply["arguments_raw"] is not None:

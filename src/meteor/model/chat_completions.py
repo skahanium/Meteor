@@ -360,11 +360,27 @@ class ChatCompletionsProvider:
         try:
             cancel.raise_if_cancelled()
             if response.status_code >= 400:
-                raw_body = await _await_or_cancel(response.aread(), cancel)
+                error_headers = _response_headers(response)
+                try:
+                    raw_body = await _await_or_cancel(response.aread(), cancel)
+                except httpx.TimeoutException as exc:
+                    raise ModelHTTPError(
+                        response.status_code,
+                        "",
+                        message=f"读取错误响应体超时：{exc}",
+                        headers=error_headers,
+                    ) from exc
+                except httpx.HTTPError as exc:
+                    raise ModelHTTPError(
+                        response.status_code,
+                        "",
+                        message=f"读取错误响应体失败：{exc}",
+                        headers=error_headers,
+                    ) from exc
                 raise ModelHTTPError(
                     response.status_code,
                     _decode_error_body(raw_body),
-                    headers=_response_headers(response),
+                    headers=error_headers,
                 )
 
             finish_reason: str | None = None
