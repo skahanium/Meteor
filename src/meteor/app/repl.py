@@ -21,6 +21,7 @@ from rich.console import Console
 from rich.markup import escape as escape_markup
 
 from meteor.agent.handle import AgentHandle
+from meteor.agent.undo import UndoError, describe_undo_outcome
 from meteor.app.approver import TerminalApprover
 from meteor.app.banner import permission_banner_lines
 from meteor.app.permissions import wire_permissions
@@ -181,7 +182,7 @@ async def run_repl(
         out.print(line, highlight=False)
     out.print(
         "[dim]命令：/snapshot 状态快照，/sessions 列会话，/fork <N> 分叉，"
-        + "/help 帮助，/exit 或 Ctrl-D 退出。[/dim]"
+        + "/undo [N] 撤销最近 N 条可逆副作用，/help 帮助，/exit 或 Ctrl-D 退出。[/dim]"
     )
 
     try:
@@ -206,6 +207,7 @@ async def run_repl(
                     "[dim]/snapshot  打印当前智能体状态快照\n"
                     + "/sessions  列出全部会话（按时间倒序）\n"
                     + "/fork <N>  从第 N 条用户消息之前分叉，原会话不动\n"
+                    + "/undo [N]  撤销最近 N 条可逆写副作用（默认 1；只追加 UndoEvent）\n"
                     + "/exit      退出 REPL（或 Ctrl-D）\n"
                     + "Ctrl-C     生成或执行工具期间按下可取消当前轮[/dim]"
                 )
@@ -232,6 +234,9 @@ async def run_repl(
             if text == "/snapshot":
                 out.print(format_snapshot(agent.snapshot()), markup=False, highlight=False)
                 continue
+            if text == "/undo" or text.startswith("/undo "):
+                _handle_undo(agent, text, out)
+                continue
 
             agent.replace_cancel(CancelToken())
             agent.add_user_message(text)
@@ -246,6 +251,23 @@ async def run_repl(
         unsubscribe()
         if owned_fork is not None:
             owned_fork.close()
+
+
+def _handle_undo(agent: AgentHandle, text: str, out: Console) -> None:
+    """处理 ``/undo [N]``：撤销最近 N 条可逆写副作用（默认 1），只追加 UndoEvent。"""
+    parts = text.split()
+    if len(parts) > 2 or (len(parts) == 2 and not parts[1].isdigit()) or (
+        len(parts) == 2 and int(parts[1]) < 1
+    ):
+        out.print("[yellow]用法：/undo [N]（N 从 1 起，表示最近 N 条可逆副作用）[/yellow]")
+        return
+    count = int(parts[1]) if len(parts) == 2 else 1
+    try:
+        outcome = agent.undo(last_n=count, reason=f"REPL /undo {count}")
+    except UndoError as exc:
+        out.print(f"[red]撤销失败：{escape_markup(str(exc))}[/red]")
+        return
+    out.print(describe_undo_outcome(outcome), markup=False, highlight=False)
 
 
 def _handle_fork(

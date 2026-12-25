@@ -185,6 +185,26 @@ DefaultContextAssembler()                          # 压缩后的请求
 | `SideEffectEvent.reversible` 为什么是 `false` | 只有带完整有效快照（`write_file` / `edit_file` 且注入了 `SnapshotStore`）才为 `true`；`bash` 的 `process_spawn` 与无快照写/旧日志为 `false` |
 | 失败/取消的写留下了快照？ | 预期不会：写入失败或取消会把刚拍的快照 `discard`（删文件与清单条目）；若见到残留，检查是否进程被 SIGKILL |
 
+## 二·八、查撤销（undo）问题
+
+撤销的所有线索也在日志里：`SideEffectEvent`（可逆性/`snapshot_ref`）、`SnapshotEvent`
+（前像映射）与 `UndoEvent`（还原/跳过/路径/原因）。常用入口：
+
+```bash
+pdm run meteor --undo-last 1 --session <id>     # 撤销该会话最近 1 条可逆副作用
+pdm run meteor --undo-to <seq> --session <id>   # 撤销 seq <= <seq> 的全部副作用
+pdm run meteor --undo-last 2 --json             # 只输出一行 UndoEvent（脚本用）
+```
+
+| 现象 | 看哪里 |
+|---|---|
+| 撤销后文件没变 / 进了 `skipped` | 看 `UndoEvent.skipped` 与对应 `SideEffectEvent`：`process_spawn`（bash）或无快照写本就不可逆；快照文件被清理/手工删也会跳过 |
+| 撤销报"快照元数据缺失/不一致" | 检查 `SideEffectEvent.snapshot_ref` 与 `SnapshotEvent.ref` 是否匹配；日志被手工改过时 `plan_undo` 会跳过而不是乱还原 |
+| 撤销报"日志尾部不完整"且源文件哈希不变 | 预期行为：离线撤销只走 `read_events_readonly`，不修尾部半行；先恢复会话或修复日志再撤销 |
+| 重复执行 `/undo` 或 `--undo-last` 没有效果 | 预期行为：已有 `UndoEvent` 记过的序号不再处理（幂等）；第二次只有一条"没有可撤销项"的 `UndoEvent` |
+| 撤销覆盖了这期间的新改动 | 已知局限：undo 是"按副作用逆序还原"，不是并发安全的事务回滚；提示里有目标路径 |
+| 想"回到第 N 步重新开始"对话 | 用 `--fork-at` / `ForkPoint.at_seq` + `fork_agent`（只读源日志前缀），不要改写历史 |
+
 ## 三、查会话恢复与分叉的问题
 
 会话状态全部来自落盘日志，所以"恢复后行为不对"几乎总能归结为**日志里的某一拍**

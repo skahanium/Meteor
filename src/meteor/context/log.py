@@ -34,6 +34,7 @@ from meteor.types import (
     LOG_FORMAT_VERSION,
     LogEvent,
     TurnFinishedEvent,
+    UndoEvent,
     event_from_dict,
     utc_now,
 )
@@ -295,7 +296,8 @@ class FileSessionLog:
             self._handle.write(line + "\n")
             # 每行都 flush：进程内异常不丢已写数据；fsync 很贵，只在 turn 边界做。
             self._handle.flush()
-            if isinstance(stamped, TurnFinishedEvent):
+            # TurnFinished / UndoEvent 是语义边界：落盘同步一次（撤销已改真实文件）。
+            if isinstance(stamped, (TurnFinishedEvent, UndoEvent)):
                 os.fsync(self._handle.fileno())
 
             self._events.append(stamped)

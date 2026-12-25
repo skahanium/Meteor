@@ -208,11 +208,14 @@
 
 一次撤销操作的记账。**只追加、不改写历史**（原则 4 / ADR-0008）：
 它记录还原了什么、跳过了什么，原日志前缀逐字不变。
+`restored` / `skipped` 中的序号对应 `SideEffectEvent.seq`；已被既有 `UndoEvent`
+记录过的序号不再参与后续规划（重复 undo 幂等）。CLI 离线撤销遇到脏日志
+（尾部半行/校验问题）时拒绝执行、不修改源文件。
 
 | 字段 | 类型 | 含义 |
 |---|---|---|
 | `restored` | `tuple[int, ...]` | 被还原的 `side_effect` 事件序号 |
-| `skipped` | `tuple[int, ...]` | 跳过（不可逆 / 快照缺失）的序号 |
+| `skipped` | `tuple[int, ...]` | 跳过（不可逆 / 快照缺失 / 还原失败）的序号 |
 | `paths` | `tuple[Path, ...]` | 涉及的目标路径 |
 | `reason` | `str` | 为什么撤销 |
 

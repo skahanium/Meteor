@@ -16,6 +16,7 @@ from rich.markup import escape as escape_markup
 import meteor
 from meteor.agent.handle import AgentHandle
 from meteor.agent.recovery import RecoveryError
+from meteor.agent.undo import describe_undo_outcome
 from meteor.app.approver import TerminalApprover
 from meteor.app.banner import permission_banner_lines
 from meteor.app.json_mode import run_json_mode
@@ -33,6 +34,7 @@ from meteor.app.session_wiring import (
     resume_latest_session,
     resume_session,
     start_new_session,
+    undo_session,
 )
 from meteor.app.turn import run_turn_with_sigint
 from meteor.config import Config, load_config
@@ -124,6 +126,20 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         dest="list_sessions",
         help="列出会话（按时间倒序）并退出",
+    )
+    parser.add_argument(
+        "--undo-last",
+        type=int,
+        dest="undo_last",
+        metavar="N",
+        help="撤销指定会话最近 N 条可逆写副作用（--session 指定会话，缺省取最近会话）",
+    )
+    parser.add_argument(
+        "--undo-to",
+        type=int,
+        dest="undo_to",
+        metavar="SEQ",
+        help="撤销指定会话中 seq <= SEQ 的全部副作用（不可逆项跳过并如实报告）",
     )
     parser.add_argument(
         "--state-dir",
@@ -278,6 +294,72 @@ def _startup_for(
     )
 
 
+def _run_undo_mode(
+    args: argparse.Namespace,
+    config: Config,
+    out_stream: TextIO,
+    err_stream: TextIO,
+) -> int:
+    """执行 ``--undo-last`` / ``--undo-to``（本地 harness 行为，不需要模型/API Key）。"""
+    if args.undo_last is not None and args.undo_to is not None:
+        err_stream.write("错误：--undo-last 与 --undo-to 只能二选一。\n")
+        return 2
+    if args.undo_last is not None and args.undo_last < 1:
+        err_stream.write("错误：--undo-last 必须是大于 0 的整数。\n")
+        return 2
+    if args.undo_to is not None and args.undo_to < 0:
+        err_stream.write("错误：--undo-to 必须是非负整数。\n")
+        return 2
+    if args.fork_at is not None:
+        err_stream.write("错误：撤销模式不能与 --fork-at 同时使用。\n")
+        return 2
+    if args.resume:
+        err_stream.write(
+            "错误：撤销模式不能与 --resume 同时使用（用 --session <id> 指定，缺省取最近会话）。\n"
+        )
+        return 2
+    if args.prompt is not None:
+        err_stream.write("错误：撤销模式不执行任务，不能与 -p/--prompt 同时使用。\n")
+        return 2
+
+    state_dir = args.state_dir
+    try:
+        if args.session:
+            info = load_session(args.session, state_dir=state_dir)
+        else:
+            sessions = list_sessions(state_dir=state_dir, workspace=config.workspace)
+            if not sessions:
+                raise SessionWiringError(
+                    "没有可撤销的会话"
+                    + (f"（工作区 {config.workspace}）" if args.workspace else "")
+                    + "。请先用 --session <id> 指定，或先跑一次会话。"
+                )
+            info = sessions[0]
+        outcome = undo_session(
+            info,
+            until_seq=args.undo_to,
+            last_n=args.undo_last,
+            reason=(
+                f"CLI --undo-last {args.undo_last}"
+                if args.undo_last is not None
+                else f"CLI --undo-to {args.undo_to}"
+            ),
+        )
+    except (SessionWiringError, SessionError, SessionLogError) as exc:
+        err_stream.write(f"撤销错误：{exc}\n")
+        return 2
+
+    if args.json_mode:
+        assert outcome.event is not None
+        out_stream.write(
+            json.dumps(outcome.event.to_dict(), ensure_ascii=False) + "\n"
+        )
+        out_stream.flush()
+    else:
+        out_stream.write(describe_undo_outcome(outcome) + "\n")
+    return 0
+
+
 def _resolve_base_session(
     args: argparse.Namespace, config: Config, state_dir: Path | None
 ) -> SessionInfo:
@@ -331,6 +413,9 @@ async def async_main(
             describe_sessions(state_dir=args.state_dir, workspace=config.workspace)
         )
         return 0
+
+    if args.undo_last is not None or args.undo_to is not None:
+        return _run_undo_mode(args, config, out_stream, err_stream)
 
     if not config.workspace.is_dir():
         err_stream.write(f"配置错误：工作区目录不存在或不是目录：{config.workspace}\n")

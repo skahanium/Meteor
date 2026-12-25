@@ -207,6 +207,13 @@ macOS 用 Seatbelt，Linux 用 Landlock / bubblewrap，Windows 用受限令牌 +
 **为什么它不是可选的**：判定与沙箱管得住越界，管不住边界内做错事。
 沙箱的保证是"越界做不到"，不是"界内不做错"。
 
+**M5 已落地（窄而诚实）**：只对结构化写原语 `write_file` / `edit_file` 做单文件
+写前快照（宪法层 `<state_dir>/snapshots/<session_id>/`，模型不可读写）；
+有快照的写才记 `SideEffectEvent.reversible=True`；
+`undo` 按副作用逆序用前像还原（新建的删除、改过的写回前像），`bash` 的 `process_spawn`
+与无快照写**跳过并如实报告**；撤销只追加 `UndoEvent`，不改写日志前缀。
+**局限**：`bash` 写文件不可撤销；undo 不是并发安全的事务回滚（会覆盖期间的新改动）。
+
 ### ④ 记账
 
 记录四类内容：会话日志、审批记录、判定调用记录（调用次数、结论）、

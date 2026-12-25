@@ -1,0 +1,421 @@
+"""撤销：按写前快照逆序还原，只追加 ``UndoEvent``（M5-10 / ADR-0020）。
+
+三条纪律：
+
+* **规划纯函数、确定性**：``plan_undo(events, ...)`` 只看日志内容（不看时间、
+  随机数），从 ``SideEffectEvent`` 与 ``SnapshotEvent`` 算出逆序的还原目标；
+* **还原如实**：``apply_undo`` 逐项把前像写回（新建的文件删除），不可逆项、
+  快照缺失或单项失败都跳过并报告，**不中断其余项**；
+* **历史只追加**：撤销不改写日志前缀，调用方只追加一条 ``UndoEvent``；
+  读源日志必须走 ``read_events_readonly``（``FileSessionLog`` 打开会修尾）。
+
+撤销粒度：
+
+* ``until_seq``：撤销 ``seq <= until_seq`` 的全部副作用（逆序）；
+* ``last_n``：最近 N 条**可逆**副作用（按写入逆序还原；窗口内更晚的不可逆项
+  一并进 ``skipped`` 如实报告）；
+* 两者都为空：撤销全部尚未处理的副作用；
+* 已被既有 ``UndoEvent`` 记录为 ``restored`` / ``skipped`` 的副作用不再重复处理
+  ——重复 undo 是幂等的（第二次没有可撤销项）。
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterable
+from dataclasses import dataclass, replace
+from pathlib import Path
+
+from meteor.tools.snapshot import SnapshotError, SnapshotStore
+from meteor.types import (
+    LogEvent,
+    SideEffectEvent,
+    SideEffectKind,
+    SnapshotEvent,
+    UndoEvent,
+)
+
+__all__ = [
+    "UndoError",
+    "UndoTarget",
+    "UndoPlan",
+    "UndoFailure",
+    "UndoOutcome",
+    "plan_undo",
+    "apply_undo",
+    "default_undo_reason",
+    "describe_undo_outcome",
+]
+
+
+class UndoError(ValueError):
+    """撤销参数非法，或源日志状态不适合执行撤销（如尾部半行/校验失败）。"""
+
+
+@dataclass(frozen=True)
+class UndoTarget:
+    """一个待撤销的副作用目标（还原或跳过）。"""
+
+    seq: int
+    """对应的 ``SideEffectEvent`` 序号。"""
+    agent_id: str
+    tool_call_id: str
+    tool_name: str
+    kind: SideEffectKind
+    target: str
+    """原始 ``SideEffectEvent.target``（写操作为路径字符串，bash 为命令文本）。"""
+    path: Path | None = None
+    snapshot_ref: str | None = None
+    existed: bool | None = None
+    bytes_before: int | None = None
+    reason: str = ""
+    """不可逆 / 跳过原因；可还原目标为空串。"""
+
+
+@dataclass(frozen=True)
+class UndoPlan:
+    """一次撤销的确定性规划结果（逆序：最新副作用在前）。"""
+
+    restorable: tuple[UndoTarget, ...]
+    skipped: tuple[UndoTarget, ...]
+    paths: tuple[Path, ...]
+    until_seq: int | None = None
+    last_n: int | None = None
+
+    @property
+    def is_empty(self) -> bool:
+        """既没有可还原项、也没有需要报告的跳过项。"""
+        return not self.restorable and not self.skipped
+
+
+@dataclass(frozen=True)
+class UndoFailure:
+    """一项还原失败（不中断其余项）。"""
+
+    target: UndoTarget
+    error: str
+
+
+@dataclass(frozen=True)
+class UndoOutcome:
+    """一次撤销的实际结果（供调用方写 ``UndoEvent`` 与展示）。"""
+
+    plan: UndoPlan
+    restored: tuple[UndoTarget, ...]
+    skipped: tuple[UndoTarget, ...]
+    failed: tuple[UndoFailure, ...]
+    paths: tuple[Path, ...]
+    ran_by: str
+    reason: str
+    event: UndoEvent | None = None
+    """已追加的 ``UndoEvent``（``apply_undo`` 单独调用时为 ``None``）。"""
+
+    @property
+    def restored_seqs(self) -> tuple[int, ...]:
+        return tuple(target.seq for target in self.restored)
+
+    @property
+    def skipped_seqs(self) -> tuple[int, ...]:
+        return tuple(target.seq for target in self.skipped)
+
+    def describe(self) -> str:
+        """人可读结果摘要。"""
+        return describe_undo_outcome(self)
+
+
+def default_undo_reason(until_seq: int | None, last_n: int | None, *, empty: bool = False) -> str:
+    """默认的撤销原因（写进 ``UndoEvent.reason``）。"""
+    if empty:
+        return "没有可撤销项（或全部已处理）"
+    if last_n is not None:
+        return f"撤销最近 {last_n} 条可逆副作用"
+    if until_seq is not None:
+        return f"撤销 seq <= {until_seq} 的副作用"
+    return "撤销全部未处理副作用"
+
+
+def _validate_filters(until_seq: int | None, last_n: int | None) -> None:
+    if until_seq is not None and last_n is not None:
+        raise UndoError("until_seq 与 last_n 只能二选一")
+    if until_seq is not None:
+        if not isinstance(until_seq, int) or isinstance(until_seq, bool) or until_seq < 0:
+            raise UndoError(f"until_seq 必须是非负整数，实际为 {until_seq!r}")
+    if last_n is not None:
+        if not isinstance(last_n, int) or isinstance(last_n, bool) or last_n < 1:
+            raise UndoError(f"last_n 必须是大于 0 的整数，实际为 {last_n!r}")
+
+
+def _is_restorable(target: UndoTarget) -> bool:
+    """可还原目标必须路径、快照引用与快照元信息齐全，且没有跳过原因。"""
+    return (
+        target.reason == ""
+        and target.path is not None
+        and target.snapshot_ref is not None
+        and target.existed is not None
+        and target.bytes_before is not None
+    )
+
+
+def _path_for_skipped(effect: SideEffectEvent) -> Path | None:
+    """无快照写操作尽量给出目标路径（bash 的 process_spawn 没有路径）。"""
+    if effect.kind == "process_spawn":
+        return None
+    if effect.target:
+        return Path(effect.target)
+    return None
+
+
+def _target_from_effect(
+    effect: SideEffectEvent,
+    *,
+    path: Path | None = None,
+    snapshot_ref: str | None = None,
+    existed: bool | None = None,
+    bytes_before: int | None = None,
+    reason: str = "",
+) -> UndoTarget:
+    return UndoTarget(
+        seq=effect.seq,
+        agent_id=effect.agent_id,
+        tool_call_id=effect.tool_call_id,
+        tool_name=effect.tool_name,
+        kind=effect.kind,
+        target=effect.target,
+        path=path,
+        snapshot_ref=snapshot_ref,
+        existed=existed,
+        bytes_before=bytes_before,
+        reason=reason,
+    )
+
+
+def _classify(
+    effect: SideEffectEvent,
+    snapshot: SnapshotEvent | None,
+) -> UndoTarget:
+    """把一个 ``SideEffectEvent`` 分类为可还原或跳过目标。
+
+    ``snapshot`` 是同一 ``(agent_id, tool_call_id)`` 在该副作用**之前**最近的一条
+    ``SnapshotEvent``（由 ``plan_undo`` 顺序配对），重复使用同一 id 时不会配错。
+    """
+    if effect.kind == "process_spawn":
+        return _target_from_effect(
+            effect, reason="不可逆：进程执行没有可快照的文件路径"
+        )
+    if not effect.reversible or not effect.snapshot_ref:
+        reason = (
+            "不可逆：该写操作没有写前快照"
+            if not effect.snapshot_ref
+            else "不可逆：SideEffectEvent 未标记可逆"
+        )
+        return _target_from_effect(
+            effect, path=_path_for_skipped(effect), reason=reason
+        )
+    if snapshot is None:
+        return _target_from_effect(
+            effect,
+            path=_path_for_skipped(effect),
+            snapshot_ref=effect.snapshot_ref,
+            reason="快照元数据缺失：日志里没有匹配的 SnapshotEvent",
+        )
+    if snapshot.ref != effect.snapshot_ref:
+        return _target_from_effect(
+            effect,
+            path=snapshot.path,
+            snapshot_ref=effect.snapshot_ref,
+            reason="快照元数据不一致：snapshot_ref 与 SnapshotEvent.ref 不匹配",
+        )
+    return _target_from_effect(
+        effect,
+        path=snapshot.path,
+        snapshot_ref=effect.snapshot_ref,
+        existed=snapshot.existed,
+        bytes_before=snapshot.bytes_before,
+    )
+
+
+def plan_undo(
+    events: Iterable[LogEvent],
+    *,
+    until_seq: int | None = None,
+    last_n: int | None = None,
+) -> UndoPlan:
+    """从日志算出**逆序**要撤销的目标（纯函数、确定性、只看日志内容）。
+
+    Args:
+        events: 日志事件（可含多个智能体；按 ``seq`` 排序后处理）。
+        until_seq: 只撤销 ``seq <= until_seq`` 的副作用（含边界）。
+        last_n: 只撤销最近 N 条**可逆**副作用（不含已被既有 ``UndoEvent``
+            处理过的）；窗口内更晚的不可逆项会进 ``skipped``。
+
+    Returns:
+        ``UndoPlan``：``restorable`` / ``skipped`` 均为逆序（最新在前），
+        ``paths`` 为涉及的实际文件路径（去重、按处理顺序）。
+
+    Raises:
+        UndoError: 两个过滤器同时给出，或取值非法。
+    """
+    _validate_filters(until_seq, last_n)
+    ordered = sorted(events, key=lambda event: event.seq)
+
+    accounted: set[int] = set()
+    for event in ordered:
+        if isinstance(event, UndoEvent):
+            accounted.update(event.restored)
+            accounted.update(event.skipped)
+
+    # 按时间顺序把每个副作用与它**之前**最近的 SnapshotEvent 配对：
+    # 同一 tool_call_id 被复用时不会误配到更晚的快照。
+    pending: list[tuple[SideEffectEvent, SnapshotEvent | None]] = []
+    snapshots_by_call: dict[tuple[str, str], SnapshotEvent] = {}
+    for event in ordered:
+        if isinstance(event, SnapshotEvent):
+            snapshots_by_call[(event.agent_id, event.tool_call_id)] = event
+        elif isinstance(event, SideEffectEvent) and event.seq not in accounted:
+            if until_seq is not None and event.seq > until_seq:
+                continue
+            pending.append(
+                (event, snapshots_by_call.get((event.agent_id, event.tool_call_id)))
+            )
+
+    selected: list[UndoTarget] = []
+    restorable_seen = 0
+    for effect, snapshot in reversed(pending):
+        target = _classify(effect, snapshot)
+        selected.append(target)
+        if _is_restorable(target):
+            restorable_seen += 1
+            if last_n is not None and restorable_seen >= last_n:
+                break
+
+    restorable = tuple(target for target in selected if _is_restorable(target))
+    skipped = tuple(target for target in selected if not _is_restorable(target))
+    paths = tuple(
+        dict.fromkeys(
+            target.path
+            for target in (*restorable, *skipped)
+            if target.path is not None
+        )
+    )
+    return UndoPlan(
+        restorable=restorable,
+        skipped=skipped,
+        paths=paths,
+        until_seq=until_seq,
+        last_n=last_n,
+    )
+
+
+def _delete_restored_absent(path: Path) -> None:
+    """撤销"新建文件"的副作用：把目标文件删掉（不存在视为已达成）。"""
+    if path.is_symlink():
+        path.unlink()
+        return
+    if path.is_dir():
+        raise IsADirectoryError(f"目标路径是目录，拒绝删除：{path}")
+    if path.exists():
+        path.unlink()
+
+
+def _restore_one(store: SnapshotStore | None, target: UndoTarget) -> str | None:
+    """还原一项；成功返回 ``None``，失败返回可读错误。"""
+    if store is None:
+        return "没有可用的快照存储"
+    ref = target.snapshot_ref
+    if not ref:
+        return "缺少 snapshot_ref"
+    if not store.exists(ref):
+        return "快照缺失或已被清理"
+    try:
+        original = store.original_path(ref)
+    except SnapshotError as exc:
+        return str(exc)
+    if target.path is not None and original != target.path:
+        return (
+            f"快照目标路径与日志不一致（清单：{original}，日志：{target.path}）"
+        )
+    try:
+        info = store.restore(ref)
+        if not info.existed:
+            _delete_restored_absent(original)
+    except (SnapshotError, OSError) as exc:
+        return f"{type(exc).__name__}: {exc}"
+    return None
+
+
+def apply_undo(
+    store: SnapshotStore | None,
+    plan: UndoPlan,
+    *,
+    ran_by: str,
+) -> UndoOutcome:
+    """按 ``plan`` 逆序还原（逐项独立，失败不中断其余项）。
+
+    Args:
+        store: 写前快照存储（会话的快照目录）；``None`` 时所有可还原项记为失败。
+        plan: ``plan_undo`` 的结果。
+        ran_by: 谁发起撤销（写进 ``UndoOutcome.ran_by`` 供展示/审计）。
+
+    Returns:
+        ``UndoOutcome``：成功项、跳过项（规划跳过 + 还原失败）、失败明细与路径。
+    """
+    restored: list[UndoTarget] = []
+    failed: list[UndoFailure] = []
+    skipped: list[UndoTarget] = list(plan.skipped)
+
+    for target in plan.restorable:
+        error = _restore_one(store, target)
+        if error is None:
+            restored.append(target)
+        else:
+            failed.append(UndoFailure(target=target, error=error))
+            skipped.append(replace(target, reason=f"还原失败：{error}"))
+
+    # 跳过项按序号逆序给出（最新在前），去重且确定性。
+    deduped_skipped: dict[int, UndoTarget] = {}
+    for target in sorted(skipped, key=lambda item: item.seq, reverse=True):
+        deduped_skipped.setdefault(target.seq, target)
+    skipped_tuple = tuple(deduped_skipped.values())
+
+    return UndoOutcome(
+        plan=plan,
+        restored=tuple(restored),
+        skipped=skipped_tuple,
+        failed=tuple(failed),
+        paths=plan.paths,
+        ran_by=ran_by,
+        reason=default_undo_reason(
+            plan.until_seq, plan.last_n, empty=plan.is_empty
+        ),
+    )
+
+
+def describe_undo_outcome(outcome: UndoOutcome) -> str:
+    """把撤销结果渲染成可读文本（CLI / REPL 共用；纯文本，不含富文本标记）。"""
+    if not outcome.restored and not outcome.skipped and not outcome.failed:
+        return "没有可撤销的副作用。"
+    head = f"已还原 {len(outcome.restored)} 项，跳过 {len(outcome.skipped)} 项"
+    if outcome.failed:
+        head += f"（其中失败 {len(outcome.failed)} 项）"
+    lines = [head]
+    for target in outcome.restored:
+        display = target.path if target.path is not None else target.target
+        lines.append(f"  还原 seq={target.seq} {target.tool_name} {display}")
+    for target in outcome.plan.skipped:
+        display = ""
+        if target.path is not None:
+            display = f" {target.path}"
+        elif target.target:
+            display = f" {target.target}"
+        lines.append(
+            f"  跳过 seq={target.seq} {target.tool_name}{display}：{target.reason or '不可逆'}"
+        )
+    for failure in outcome.failed:
+        display = (
+            failure.target.path
+            if failure.target.path is not None
+            else failure.target.target
+        )
+        lines.append(
+            f"  失败 seq={failure.target.seq} {failure.target.tool_name} {display}：{failure.error}"
+        )
+    return "\n".join(lines)

@@ -1,7 +1,7 @@
 # ADR-0020：写前快照与撤销
 
-> 状态：草稿（M5 开工时写，M5-9 已落地快照部分，M5 收尾定稿）
-> 日期：2026-12-25
+> 状态：草稿（M5 开工时写；M5-9 已落地快照、M5-10 已落地撤销，M5 收尾定稿）
+> 日期：2026-12-25（2026-12-26 修订：补 undo 落地细节与 CLI/REPL 入口）
 
 ## 背景
 
@@ -32,11 +32,19 @@ M5 要实现可逆性，但有一个硬约束：**日志只追加、不改写**�
   `reversible=True` + `snapshot_ref`；
 - **`bash` 不可逆**：`process_spawn` 只有命令文本没有路径，**跳过并如实报告**；
   无快照的写同理；
-- **undo 只追加**：`plan_undo`（纯函数、确定性、只看日志）算出逆序目标；
-  `apply_undo` 用快照还原（新建的删掉、改过的写回前像）；追加一条 `UndoEvent`
+- **undo 只追加**：`plan_undo`（纯函数、确定性、只看日志）按副作用顺序配对各自
+  之前的最近 `SnapshotEvent`，算出逆序目标（`restorable` / `skipped` / `paths`）；
+  `until_seq`（撤销 `seq <= N`）与 `last_n`（最近 N 条可逆副作用）二选一，
+  已被既有 `UndoEvent` 记录的副作用不再重复处理（重复 undo 幂等）；
+  `apply_undo` 用快照还原（新建的删掉、改过的写回前像；快照缺失/路径不一致/无存储
+  逐项失败并跳过，不中断其余项）；追加一条 `UndoEvent`
   （`restored` / `skipped` / `paths` / `reason`）；**原日志前缀逐字不变**，
-  读源日志只走 `read_events_readonly`；
+  读源日志只走 `read_events_readonly`，日志尾部不完整或有校验问题时拒绝执行；
+  入口：`AgentHandle.undo()`、CLI `--undo-last N` / `--undo-to <seq>`
+  （离线模式，缺省最近会话）、REPL `/undo [N]`；
 - **对话维度复用分叉**：`ForkPoint.at_seq` + `fork_agent`，不新造机制。
+  分叉只读源日志（`read_events_readonly`），undo 追加的 `UndoEvent` 只在源会话尾部，
+  不进入更早的前缀。
 
 ## 理由
 

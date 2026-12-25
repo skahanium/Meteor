@@ -146,6 +146,24 @@ M5 要做的，就是把这几类麻烦各给一个明确的处理位置，并�
   与未注入 `SnapshotStore` 的写仍如实记 `False`；
 - **快照不进模型上下文**：`SnapshotEvent` / `UndoEvent` 与 `SideEffectEvent` 都是审计事件。
 
+落地细节（M5-10）：
+
+- **规划与还原分离**：`plan_undo(events, until_seq=..., last_n=...)` 是纯函数
+  （不看时间/随机数）；按时间顺序为每个副作用配对**它之前**最近的 `SnapshotEvent`
+  （同一 `tool_call_id` 复用也不误配），算出逆序 `restorable` / `skipped` / `paths`；
+  已有 `UndoEvent` 记录的 `restored` / `skipped` 序号不再处理（重复 undo 幂等）；
+- **还原如实**：`apply_undo` 逐项 `store.restore(ref)`；`existed=False` 的新建文件直接删除；
+  快照缺失、路径与清单不一致、无快照存储等逐项失败并进入 `skipped`（带原因），
+  不中断其余项；`UndoOutcome` 记录 `restored` / `skipped` / `failed` / `paths`；
+- **日志只追加**：`AgentHandle.undo()` 与离线 `undo_session()` 只追加一条 `UndoEvent`
+  （`restored`/`skipped`/`paths`/`reason`），原前缀逐字节不变；离线读源日志**只走
+  `read_events_readonly`**（不打开 `FileSessionLog`，不修尾），尾部半行/校验问题直接拒绝；
+- **入口**：CLI `--undo-last N` / `--undo-to <seq>`（离线执行、不调模型，缺省取最近会话，
+  `--json` 输出一行 `UndoEvent`），REPL `/undo [N]`；`UndoEvent` 落盘时 `FileSessionLog`
+  会 `fsync` 一次（已改真实文件，语义边界）；
+- **不可逆诚实跳过**：`bash` 的 `process_spawn` 与无快照写被列为 `skipped` 并在
+  `UndoEvent.skipped` 如实列出；undo 不是并发安全事务回滚（按副作用逆序还原）。
+
 对话维度的"回到某一步重来"不新造机制：`ForkPoint` + `fork_agent` 已经是
 "只追加、原日志不动"的分叉语义。
 
@@ -174,6 +192,8 @@ pdm run pytest -q tests/test_budget_wiring.py       # 预算接线与连续截�
 pdm run pytest -q tests/test_interrupt_cleanup.py   # 中断清理、信号升级与纯文本截断保护
 pdm run pytest -q tests/test_m5_dirs.py             # 临时/快照目录迁移与宪法层
 pdm run pytest -q tests/test_snapshot.py            # 写前快照：存储、失败拒写、管道记账与宪法层
+pdm run pytest -q tests/test_undo.py                # 撤销核心：纯函数规划、还原语义与只追加
+pdm run pytest -q tests/test_undo_end_to_end.py     # 撤销端到端：多步还原、不可逆跳过、CLI/REPL
 pdm run python -m meteor.testing.capture /tmp/captures.jsonl
 ```
 

@@ -188,6 +188,8 @@ pdm run python -m meteor.testing.compaction_experiment --cell C --task T3 --json
 | `tests/test_interrupt_cleanup.py` | M5-7 中断清理：循环 finally 不变量、清理登记簿（`on_cancel` 挂载）、spill 关闭清理、SIGTERM/二次 Ctrl-C 强制中断、纯文本截断保护 |
 | `tests/test_m5_dirs.py` | M5-8 目录与宪法层：`tmp/<id>` 与 `snapshots/<id>` 位置/权限、旧路径迁移、`constitutional_extra` 在 `danger-full-access` 与规则 allow 下仍 deny |
 | `tests/test_snapshot.py` | M5-9 写前快照：逐字节前像、`existed=False`、失败/取消回滚与拒写、管道 `SnapshotEvent`/`reversible` 记账、宪法层不可读写、真实循环端到端 |
+| `tests/test_undo.py` | M5-10 撤销核心：`plan_undo` 逆序/窗口/幂等/配对、`apply_undo` 还原与失败隔离、只追加 `UndoEvent`、确定性守卫 |
+| `tests/test_undo_end_to_end.py` | M5-10 撤销端到端：多步写逐字节还原、不可逆跳过、日志前缀不变、CLI/REPL、缺失快照与脏日志、分叉回归 |
 
 ## 前端监听器崩溃不会影响核心
 

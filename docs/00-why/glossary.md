@@ -252,6 +252,12 @@ Meteor 的核心工具就是"让模型运行一条 shell 命令"——因为模�
 放在宪法层目录 `<state_dir>/snapshots/<session_id>/`，模型不可读写；只有存了快照的
 `SideEffectEvent` 才记 `reversible=True`。
 
+**撤销（undo）**
+按写前快照**逆序**还原已发生的写副作用（新建的删掉、改过的写回前像），不可逆项
+（`bash` 的 `process_spawn`、无快照写、快照缺失）**跳过并如实报告**；撤销只向日志
+追加一条 `UndoEvent`，不改写原前缀。入口：`AgentHandle.undo()`、CLI `--undo-last N` /
+`--undo-to <seq>`、REPL `/undo [N]`。对话维度的"回到第 N 步"复用 `ForkPoint` + `fork_agent`。
+
 **Session log（会话日志）**
 一次会话里发生的所有事，按时间顺序只追加记录。Meteor 里它是唯一的事实来源。
 

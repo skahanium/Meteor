@@ -10,6 +10,16 @@ from meteor.agent.fork import ForkedAgent, fork_agent
 from meteor.agent.handle import AgentHandle, RunResult
 from meteor.agent.loop import run_agent
 from meteor.agent.recovery import RecoveryError, RestoredAgent, restore_agent
+from meteor.agent.undo import (
+    UndoError,
+    UndoFailure,
+    UndoOutcome,
+    UndoPlan,
+    UndoTarget,
+    apply_undo,
+    describe_undo_outcome,
+    plan_undo,
+)
 
 __all__ = [
     "EventListener",
@@ -23,4 +33,12 @@ __all__ = [
     "ForkedAgent",
     "RecoveryError",
     "RestoredAgent",
+    "UndoError",
+    "UndoFailure",
+    "UndoOutcome",
+    "UndoPlan",
+    "UndoTarget",
+    "plan_undo",
+    "apply_undo",
+    "describe_undo_outcome",
 ]

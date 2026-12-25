@@ -3,6 +3,18 @@
 > 生命周期：M5 阶段结束时删除。结论回写 `docs/20-design/decisions/0020-snapshot-and-undo.md` 与
 > `docs/30-guide/debugging.md`。
 
+> **状态：已完成**（2026-12-26）。落地：`agent/undo.py` 的 `plan_undo`（纯函数、确定性；
+> 逆序配对副作用与其之前的最近 `SnapshotEvent`；`until_seq`/`last_n` 二选一；已有
+> `UndoEvent` 记过的序号不重复处理）与 `apply_undo`（逐项还原，`existed=False` 删除新建
+> 文件，缺失快照/路径不一致/无存储逐项进 `skipped` 带原因、不中断其余项）、
+> `AgentHandle.undo()` 只追加 `UndoEvent`；`session_wiring.undo_session()` 离线撤销
+> （只走 `read_events_readonly`，尾部半行/校验问题拒绝且不改文件，只追加一行 `UndoEvent`）；
+> CLI `--undo-last N` / `--undo-to <seq>`（离线、不调模型、`--json` 输出 UndoEvent、与
+> `--resume`/`--fork-at`/`-p` 互斥）；REPL `/undo [N]`；`FileSessionLog` 对 `UndoEvent`
+> `fsync`；不动 loop（271 行）。专项测试 60 个（`tests/test_undo.py` 38 +
+> `tests/test_undo_end_to_end.py` 22）；全套 **1476 passed / 2 skipped**，
+> `basedpyright` 0 error / 0 warning。
+
 ## 一、目标
 
 让用户能撤销已经发生的写副作用：按**逆序**用写前快照还原文件（新文件删除、旧文件写回前像），

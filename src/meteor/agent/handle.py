@@ -14,6 +14,11 @@ from typing import Any, TypeVar
 
 from meteor.agent.cleanup import CleanupRegistry
 from meteor.agent.events import EventStream, build_snapshot
+from meteor.agent.undo import (
+    UndoOutcome,
+    apply_undo,
+    plan_undo,
+)
 from meteor.cancel import CancelToken
 from meteor.context.assembler import (
     CompactingAssembler,
@@ -32,6 +37,7 @@ from meteor.types import (
     Message,
     PriceTable,
     ToolResultEvent,
+    UndoEvent,
     Usage,
     UserMessageEvent,
 )
@@ -161,4 +167,45 @@ class AgentHandle:
             status=self.status,
             step=self.step,
             active_tool_calls=self.active_tool_calls,
+        )
+
+    def undo(
+        self,
+        *,
+        until_seq: int | None = None,
+        last_n: int | None = None,
+        reason: str | None = None,
+    ) -> UndoOutcome:
+        """逆序撤销已发生的写副作用，并**只追加**一条 ``UndoEvent``（M5-10）。
+
+        规划只读本智能体的事件流（纯函数、确定性）；还原用 ``snapshot_store``
+        （``None`` 时所有可还原项记为失败）。历史前缀一条不改，只追加撤销事件。
+        """
+        events = self.log.events_for(self.id)
+        plan = plan_undo(events, until_seq=until_seq, last_n=last_n)
+        outcome = apply_undo(
+            self.snapshot_store,
+            plan,
+            ran_by=self.id,
+        )
+        why = reason if reason is not None else outcome.reason
+        stamped = self.record(
+            UndoEvent(
+                agent_id=self.id,
+                parent_id=self.parent_id,
+                restored=outcome.restored_seqs,
+                skipped=outcome.skipped_seqs,
+                paths=outcome.paths,
+                reason=why,
+            )
+        )
+        return UndoOutcome(
+            plan=outcome.plan,
+            restored=outcome.restored,
+            skipped=outcome.skipped,
+            failed=outcome.failed,
+            paths=outcome.paths,
+            ran_by=outcome.ran_by,
+            reason=why,
+            event=stamped,
         )

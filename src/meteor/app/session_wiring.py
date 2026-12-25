@@ -13,13 +13,21 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
+import json
+import os
 
 from meteor.agent.cleanup import clear_spill_dir
 from meteor.agent.fork import ForkedAgent, fork_agent
 from meteor.agent.handle import AgentHandle
 from meteor.agent.recovery import RestoredAgent, restore_agent
+from meteor.agent.undo import (
+    UndoOutcome,
+    apply_undo,
+    plan_undo,
+)
 from meteor.context.fork import ForkPoint
 from meteor.context.log import FileSessionLog, read_events_readonly
+from meteor.context.recovery import validate_log
 from meteor.model.base import ModelProvider
 from meteor.session import (
     SessionInfo,
@@ -30,7 +38,7 @@ from meteor.session import (
 )
 from meteor.tools.base import ToolRegistry
 from meteor.tools.snapshot import SnapshotStore
-from meteor.types import AgentSpec, Boundary, Budget, PriceTable
+from meteor.types import AgentSpec, Boundary, Budget, PriceTable, UndoEvent
 
 __all__ = [
     "SessionStartup",
@@ -40,6 +48,7 @@ __all__ = [
     "resume_latest_session",
     "fork_session",
     "describe_sessions",
+    "undo_session",
 ]
 
 
@@ -386,6 +395,89 @@ def describe_sessions(*, state_dir: Path | None = None, workspace: Path | None =
             f"{info.created}\t{info.session_id}\t{info.model}\t{_count_events(info)}"
         )
     return "\n".join(lines) + "\n"
+
+
+def undo_session(
+    info: SessionInfo,
+    *,
+    until_seq: int | None = None,
+    last_n: int | None = None,
+    reason: str | None = None,
+    agent_id: str = "root",
+) -> UndoOutcome:
+    """离线撤销指定会话的写副作用（CLI ``--undo-last`` / ``--undo-to``，M5-10）。
+
+    源日志**只走 ``read_events_readonly``**：不打开 ``FileSessionLog``（它会修尾部
+    半行、改文件）。日志不干净（有尾部半行或校验问题）时拒绝执行并保持文件原样；
+    撤销完成后只追加一行 ``UndoEvent``，原前缀逐字节不变。
+
+    Raises:
+        SessionWiringError: 日志缺失、尾部不完整/校验失败，或撤销参数非法。
+    """
+    try:
+        events, warnings = read_events_readonly(info.events_path)
+    except (FileNotFoundError, ValueError) as exc:
+        raise SessionWiringError(f"无法读取会话日志：{exc}") from exc
+    if warnings:
+        raise SessionWiringError(
+            f"会话 {info.session_id!r} 的日志尾部不完整（{warnings[0]}）；"
+            + "为避免修改源日志，未执行撤销。请先恢复/修复日志后再试。"
+        )
+    problems = validate_log(events)
+    if problems:
+        raise SessionWiringError(
+            f"会话 {info.session_id!r} 的日志校验发现 {len(problems)} 个问题，未执行撤销：\n"
+            + "\n".join(f"  - {item}" for item in problems)
+        )
+    max_seq = events[-1].seq if events else 0
+    if until_seq is not None and until_seq > max_seq:
+        raise SessionWiringError(
+            f"until_seq={until_seq} 超过会话日志最大 seq={max_seq}"
+        )
+    scoped = tuple(event for event in events if event.agent_id == agent_id)
+    if events and not scoped:
+        raise SessionWiringError(
+            f"会话 {info.session_id!r} 的日志里没有智能体 {agent_id!r} 的事件，无法撤销。"
+        )
+    try:
+        plan = plan_undo(scoped, until_seq=until_seq, last_n=last_n)
+    except ValueError as exc:
+        raise SessionWiringError(str(exc)) from exc
+    store = SnapshotStore(info.snapshot_dir)
+    outcome = apply_undo(store, plan, ran_by="cli")
+    why = reason if reason is not None else outcome.reason
+    next_seq = (events[-1].seq if events else 0) + 1
+    event = UndoEvent(
+        agent_id=agent_id,
+        parent_id=None,
+        seq=next_seq,
+        restored=outcome.restored_seqs,
+        skipped=outcome.skipped_seqs,
+        paths=outcome.paths,
+        reason=why,
+    )
+    _append_event_line(info.events_path, event)
+    return UndoOutcome(
+        plan=outcome.plan,
+        restored=outcome.restored,
+        skipped=outcome.skipped,
+        failed=outcome.failed,
+        paths=outcome.paths,
+        ran_by=outcome.ran_by,
+        reason=why,
+        event=event,
+    )
+
+
+def _append_event_line(path: Path, event: UndoEvent) -> None:
+    """向已有日志**只追加**一行事件（不改动已有前缀字节）。"""
+    line = json.dumps(event.to_dict(), ensure_ascii=False)
+    raw = path.read_bytes()
+    prefix = b"\n" if raw and not raw.endswith(b"\n") else b""
+    with path.open("ab") as fh:
+        fh.write(prefix + (line + "\n").encode("utf-8"))
+        fh.flush()
+        os.fsync(fh.fileno())
 
 
 def _count_events(info: SessionInfo) -> int:
