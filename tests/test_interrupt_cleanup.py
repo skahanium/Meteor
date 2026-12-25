@@ -839,3 +839,33 @@ class TestForkFailureCleanup:
         assert sorted(p.name for p in (state / "snapshots").iterdir()) == before_snap, (
             "失败不能留下新会话的 snapshots 目录"
         )
+
+    def test_fork_log_creation_failure_leaves_no_dirs(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """分叉时连日志都打不开，也不能留下半成品会话目录与 tmp/snapshots。"""
+        from meteor.agent import fork_agent
+        from meteor.context import FileSessionLog, ForkPoint
+        from meteor.session import new_session
+        from meteor.types import UserMessageEvent
+
+        ws = tmp_path / "ws"
+        ws.mkdir()
+        state = tmp_path / "state"
+        info = new_session(model="m", workspace=ws, state_dir=state)
+        with FileSessionLog(info.events_path) as log:
+            log.append(UserMessageEvent(agent_id="root", message=Message.user("问")))
+        before = sorted(p.name for p in (state / "sessions").iterdir())
+        before_tmp = sorted(p.name for p in (state / "tmp").iterdir())
+        before_snap = sorted(p.name for p in (state / "snapshots").iterdir())
+
+        def fail_open(*_args: Any, **_kwargs: Any) -> Any:
+            raise OSError("磁盘满了")
+
+        monkeypatch.setattr("meteor.agent.fork.FileSessionLog", fail_open)
+        with pytest.raises(OSError, match="磁盘满了"):
+            fork_agent(info, ForkPoint(), model=_NullProvider(), tools=create_builtin_registry())
+
+        assert sorted(p.name for p in (state / "sessions").iterdir()) == before
+        assert sorted(p.name for p in (state / "tmp").iterdir()) == before_tmp
+        assert sorted(p.name for p in (state / "snapshots").iterdir()) == before_snap

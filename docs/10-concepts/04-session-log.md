@@ -113,7 +113,8 @@ M1 的 `read_file` 正是靠 `metadata["path"]` 给 M4 的活锁检测供路径�
    开关——真损坏没有"带病继续"的选项。
 5. **分叉复制前缀，原日志不动**：每个会话文件永远是一条干净的线性历史，
    不引入分支索引（见 [ADR-0017](../20-design/decisions/0017-session-storage-and-fork.md)）。
-6. **存放位置**：`~/.local/state/meteor/sessions/<id>/`（工作区之外，权限 `0o700`）。
+6. **存放位置**：`~/.local/state/meteor/sessions/<id>/`（工作区之外，权限 `0o700`）；
+   临时目录 `tmp/<id>/` 与快照目录 `snapshots/<id>/` 在同状态目录下按会话分开（M5-8）。
 
 ## 动手验证
 

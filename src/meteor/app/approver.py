@@ -108,6 +108,11 @@ class TerminalApprover:
             if not cancel_task.done():
                 cancel_task.cancel()
                 await _silence(cancel_task)
+            if not prompt_task.done():
+                # 等待者被取消（例如二次 Ctrl-C 打穿 _ask_approver）时，不能把输入任务
+                # 留在后台继续等人回答——否则下一轮会冒出上一个提示。
+                prompt_task.cancel()
+                await _silence(prompt_task)
 
     async def _prompt(self) -> str:
         if self._session is not None:

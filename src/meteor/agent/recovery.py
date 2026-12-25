@@ -31,7 +31,13 @@ from meteor.context.assembler import (
 from meteor.context.log import FileSessionLog
 from meteor.context.recovery import validate_log
 from meteor.model.base import ModelProvider
-from meteor.session import SessionInfo, migrate_legacy_temp_dir, session_temp_dir
+from meteor.session import (
+    SessionInfo,
+    ensure_session_temp_dir,
+    ensure_snapshot_dir,
+    migrate_legacy_temp_dir,
+    session_temp_dir,
+)
 from meteor.tools.base import ToolRegistry
 from meteor.types import AgentSpec, AssistantMessageEvent, Boundary, PriceTable
 
@@ -178,8 +184,11 @@ def restore_agent(
 
     try:
         migration_warnings = migrate_legacy_temp_dir(info)
+        # 旧会话（M5-8 之前）可能还没有新的 tmp/ 与 snapshots/ 目录：按需创建、0o700。
+        ensure_session_temp_dir(info)
+        ensure_snapshot_dir(info)
     except BaseException:
-        # 迁移失败也不能泄漏刚打开的日志句柄。
+        # 迁移/建目录失败也不能泄漏刚打开的日志句柄。
         log.close()
         raise
 

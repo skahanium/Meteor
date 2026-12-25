@@ -184,3 +184,30 @@ class TestCancellation:
         approver = TerminalApprover(console=CollectingConsole(), session=session)
         response = await approver.ask(request())
         assert response.approved is True
+
+    async def test_task_cancel_also_cancels_pending_prompt(self) -> None:
+        """等待者被取消（如二次 Ctrl-C 打穿审批等待）时，不能把输入任务留在后台。"""
+        started = asyncio.Event()
+        prompt_cancelled = asyncio.Event()
+
+        class HangingSession:
+            async def prompt_async(self, message: str, **_kwargs: Any) -> str:
+                started.set()
+                try:
+                    await asyncio.sleep(10)
+                except asyncio.CancelledError:
+                    prompt_cancelled.set()
+                    raise
+                return "y"
+
+        approver = TerminalApprover(
+            console=CollectingConsole(),
+            session=HangingSession(),
+            cancel=CancelToken(),
+        )
+        task = asyncio.create_task(approver.ask(request()))
+        await asyncio.wait_for(started.wait(), timeout=1.0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert prompt_cancelled.is_set(), "后台输入任务必须随等待者一起取消"

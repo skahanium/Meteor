@@ -1,7 +1,8 @@
 # ADR-0017：会话日志的存放位置与分叉语义
 
 > 状态：已定稿
-> 日期：2026-12-21
+> 日期：2026-12-21（2026-12-25 修订：补目录布局——spill 迁到 `tmp/<session_id>/`、
+> 新增 `snapshots/<session_id>/`，与日志目录同属状态目录下按会话分开的三个目录）
 
 ## 背景
 
@@ -33,8 +34,12 @@ M2 要让会话日志落盘，随之而来两个必须拍板的问题：
 Windows 上用 `%LOCALAPPDATA%\meteor\sessions\<id>\`（轻层跨平台，见 ADR-0007）。
 
 - 目录权限 `0o700`（会话日志含用户输入，可能敏感；Windows 走 ACL，留接口）；
-- 每个会话一个目录：`events.jsonl`（事件日志）+ `session.json`（会话元信息）；
-- `session.json` 记录 `model` / `workspace` / `created`，供 `--resume` 恢复配置。
+- 每个会话一个日志目录：`events.jsonl`（事件日志）+ `session.json`（会话元信息）；
+- `session.json` 记录 `model` / `workspace` / `created`，供 `--resume` 恢复配置；
+- 同状态目录下按会话分开的另外两个目录（M5-8 / ADR-0018 修订）：
+  `tmp/<id>/`（会话临时目录：完整工具输出 spill，边界内可读）与
+  `snapshots/<id>/`（写前快照，宪法层、模型不可读写）；它们**不复用日志目录**，
+  旧会话的 `<session>/tmp` 在恢复时迁移（不丢文件）。
 
 ### 理由
 

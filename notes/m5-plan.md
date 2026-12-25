@@ -43,7 +43,7 @@
 | `app/permissions.py` | `constitutional_extra` **未接线** | 会话日志目录 + 快照目录进宪法层 |
 | `cancel.py` | `on_cancel` 生产零使用；无 SIGTERM/二次 Ctrl-C | 资源登记簿 + `app/turn.py` 信号升级 |
 | `testing/script.py` / `fake_model.py` | 五种故障；缺流中断/空流/断连/429+`Retry-After`/连续 N 次 | 新故障 + `times` + `headers`；`malformed_stream` 遵守 `stream` |
-| 测试基线 | 1082 passed / 2 skipped（M5 开工时）；M5-1/2 后 1141；M5-3/4 后 1230；M5-5/6 后 1299；M5-7/8 后 **1374 passed / 2 skipped** | 每步零回归，收尾按 M4 校准 |
+| 测试基线 | 1082 passed / 2 skipped（M5 开工时）；M5-1/2 后 1141；M5-3/4 后 1230；M5-5/6 后 1299；M5-7/8 后 **1379 passed / 2 skipped** | 每步零回归，收尾按 M4 校准 |
 
 **M4 的教训（必须遵守）**：实现前把相关 ADR 的约束列成检查项——M4 审查发现
 "分档截断没接进真实循环"，就是**产品路径缺失**：单测全绿、默认路径却没走通。

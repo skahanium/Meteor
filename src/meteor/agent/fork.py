@@ -172,13 +172,15 @@ def fork_agent(
         )
 
     info = _create_fork_session(base, resolved_spec, state_dir=state_dir, session_id=session_id)
-    log = FileSessionLog(info.events_path)
+    log: FileSessionLog | None = None
     try:
+        log = FileSessionLog(info.events_path)
         _copy_prefix(log, prefix, base=base, fork_point=fork_point)
     except BaseException:
-        # 复制失败不能留下半成品会话目录（含 M5-8 的 tmp/ 与 snapshots/）：
+        # 建日志或复制前缀失败都不能留下半成品会话目录（含 M5-8 的 tmp/ 与 snapshots/）：
         # 那会被 list_sessions 当成有效会话，或留下无主的临时/快照目录。
-        log.close()
+        if log is not None:
+            log.close()
         shutil.rmtree(info.temp_dir, ignore_errors=True)
         shutil.rmtree(info.snapshot_dir, ignore_errors=True)
         shutil.rmtree(info.path, ignore_errors=True)
@@ -237,7 +239,7 @@ def _create_fork_session(
     session_id: str | None,
 ) -> SessionInfo:
     """为分叉建一个新会话目录（默认与源会话同属一个状态目录）。"""
-    resolved_state = state_dir if state_dir is not None else base.path.parent.parent
+    resolved_state = state_dir if state_dir is not None else base.state_dir
     return new_session(
         model=spec.model,
         workspace=spec.boundary.workspace,

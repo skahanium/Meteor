@@ -84,9 +84,13 @@ def wire_permissions(
 
     # 会话私有临时目录（完整工具输出落盘位置）在能力边界内：
     # 否则模型想读"完整输出在哪"时会被判定越界、需要人批准，边界内零打扰又破了。
-    extra_roots = (
-        (agent.full_output_dir,) if agent.full_output_dir is not None else ()
-    )
+    extra_list: list[Path] = []
+    if agent.full_output_dir is not None:
+        extra_list.append(agent.full_output_dir)
+    if session is not None and session.temp_dir not in extra_list:
+        # 即使某个调用方没把 full_output_dir 接到会话临时目录，只要传了 session，
+        # spill 目录也应算边界内（ADR-0018 的约定不依赖调用方记得设置）。
+        extra_list.append(session.temp_dir)
     # 宪法层（M5-8）：会话日志目录 + 写前快照目录。位置取决于会话身份，只能在
     # 装配时传入；判定顺序里宪法层在档位与规则之前，所以 danger-full-access 也拦。
     constitutional_extra: list[tuple[Path, str]] = []
@@ -96,7 +100,7 @@ def wire_permissions(
     agent.engine = PermissionEngine(
         boundary=boundary,
         rules=rules,
-        extra_roots=extra_roots,
+        extra_roots=tuple(extra_list),
         constitutional_extra=tuple(constitutional_extra),
     )
     # ``approver`` 由 run_agent 构造 ToolContext 时读取；默认永不等待、一律拒绝。

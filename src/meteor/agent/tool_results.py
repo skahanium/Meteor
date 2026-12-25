@@ -26,9 +26,16 @@ def record_tool_outcomes(
             )
             duration_ms = 0
         elif isinstance(outcome, asyncio.CancelledError):
+            # 二次 Ctrl-C 的强制中断会让任务收到 CancelledError；有取消原因就如实写，
+            # 只有外部直接取消任务（令牌未取消）时才退回 task_cancelled。
+            reason = (
+                agent.cancel.reason
+                if agent.cancel.is_cancelled and agent.cancel.reason
+                else "task_cancelled"
+            )
             result = ToolResultBlock(
                 tool_call_id=call.id,
-                content="错误：工具执行已取消（task_cancelled）。",
+                content=f"错误：工具执行已取消（{reason}）。",
                 is_error=True,
             )
             duration_ms = 0

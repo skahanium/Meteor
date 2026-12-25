@@ -81,7 +81,8 @@ class AgentHandle:
     #: 显式正整数会覆盖分档，统一所有输出的上限。
     max_output_chars: int | None = None
     #: 截断时完整输出的落盘目录（会话私有临时目录）；``None`` = 不落盘，
-    #: 截断提示里不给"完整内容在哪"。文件会话由 session_wiring 接到 ``<session>/tmp``。
+    #: 截断提示里不给"完整内容在哪"。文件会话由 session_wiring 接到
+    #: ``<state_dir>/tmp/<session_id>``（M5-8 按 ADR-0018 迁移）。
     full_output_dir: Path | None = None
     #: 权限判定器（M3）。``None`` 表示判定未接线——管道会跳过判定。
     #: 由装配处（CLI / session_wiring）构造，循环只负责传下去。

@@ -12,8 +12,8 @@
 > 把容器日志目录与快照目录接入 `constitutional_extra`（CLI 与 REPL 分叉都传，判定顺序保证
 > `danger-full-access` 与规则 allow 都 deny）；恢复/新建/分叉的 spill 来源统一指向新位置，
 > 分叉失败清理同时删除 tmp/ 与 snapshots/ 子目录；ADR-0018 已修订、boundary/overview/
-> 原理 05/06/调试指南/测试指南/roadmap 回写。专项测试 35 个（`tests/test_m5_dirs.py`）。
-> 全套 **1374 passed / 2 skipped**。
+> 原理 05/06/调试指南/测试指南/roadmap 回写。专项测试 38 个（`tests/test_m5_dirs.py`）；自查补 `session` 自动补 spill 边界、旧会话恢复按需建目录、
+> 旧目录内符号链接不搬移。全套 **1379 passed / 2 skipped**。
 
 ## 一、目标
 

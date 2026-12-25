@@ -312,6 +312,21 @@ class TestLegacyTempMigration:
         assert (info.temp_dir / "bash-c1.txt").read_text(encoding="utf-8") == "full"
 
 
+    def test_symlink_inside_legacy_dir_is_not_moved(self, tmp_path: Path) -> None:
+        """旧目录里的符号链接不能跟随/搬移（避免把链接目标的文件搬走）。"""
+        info = _info(tmp_path)
+        target = tmp_path / "precious"
+        target.mkdir()
+        (target / "file.txt").write_text("keep", encoding="utf-8")
+        legacy = info.legacy_temp_dir
+        legacy.mkdir()
+        (legacy / "link.txt").symlink_to(target / "file.txt")
+        warnings = migrate_legacy_temp_dir(info)
+        assert any("符号链接未迁移" in w for w in warnings)
+        assert (target / "file.txt").read_text(encoding="utf-8") == "keep"
+        assert (legacy / "link.txt").is_symlink()
+
+
 # --------------------------------------------------------------------------- #
 # 4. 恢复 / 新建 / 分叉接线使用新目录，旧会话迁移留痕
 # --------------------------------------------------------------------------- #
@@ -425,6 +440,28 @@ class TestWiringUsesNewDirs:
             assert forked.agent.full_output_dir == forked.session.temp_dir
         finally:
             forked.close()
+
+
+    def test_restore_ensures_missing_dirs_for_old_session(self, tmp_path: Path) -> None:
+        """M5-8 之前的旧会话没有 tmp/ 与 snapshots/：恢复时按需创建。"""
+        info = _info(tmp_path)
+        with FileSessionLog(info.events_path) as log:
+            log.append(UserMessageEvent(agent_id="root", message=Message.user("问")))
+        info.temp_dir.rmdir()
+        info.snapshot_dir.rmdir()
+        info.temp_dir.parent.rmdir()
+        info.snapshot_dir.parent.rmdir()
+        restored = restore_agent(
+            info, model=_NullProvider(), tools=create_builtin_registry()
+        )
+        try:
+            assert info.temp_dir.is_dir()
+            assert info.snapshot_dir.is_dir()
+            if IS_POSIX:
+                assert _mode(info.temp_dir) == 0o700
+                assert _mode(info.snapshot_dir) == 0o700
+        finally:
+            restored.close()
 
 
 # --------------------------------------------------------------------------- #
@@ -570,6 +607,33 @@ class TestConstitutionalLayer:
         )
         assert allowed.verdict == "allow"
         assert denied.verdict == "deny"
+
+    def test_wire_permissions_adds_session_temp_dir_to_extra_roots(
+        self, tmp_path: Path
+    ) -> None:
+        """即使调用方没设置 full_output_dir，传了 session 也要把 spill 目录算边界内。"""
+        info = _info(tmp_path)
+        agent = AgentHandle(
+            id="root",
+            spec=AgentSpec(
+                name="root", model="m", boundary=Boundary(workspace=_ws(tmp_path))
+            ),
+            model=_NullProvider(),  # type: ignore[arg-type]
+            tools=create_builtin_registry(),
+        )
+        wire_permissions(
+            agent,
+            workspace=_ws(tmp_path),
+            rules_path=tmp_path / "no-rules.toml",
+            session=info,
+        )
+        assert isinstance(agent.engine, PermissionEngine)
+        assert info.temp_dir in agent.engine.extra_roots
+        assert info.snapshot_dir not in agent.engine.extra_roots
+        decision = agent.engine.decide(
+            AccessRequest("read_file", "read", paths=(str(info.temp_dir / "out.txt"),))
+        )
+        assert decision.verdict == "allow"
 
     def test_wire_without_session_keeps_previous_behavior(self, tmp_path: Path) -> None:
         """不传 session 时行为与 M3/M4 一致（内存入口无会话身份）。"""

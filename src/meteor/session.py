@@ -1,4 +1,4 @@
-"""会话身份与目录约定（ADR-0017）。
+"""会话身份与目录约定（ADR-0017 / ADR-0018）。
 
 每个会话一个日志目录，位于**工作区之外**；临时目录与快照目录是同状态目录下的兄弟目录（M5-8 / ADR-0018）::
 
@@ -8,8 +8,9 @@
     $XDG_STATE_HOME/meteor/tmp/<session_id>/        会话私有临时目录（边界内、模型可读）
     $XDG_STATE_HOME/meteor/snapshots/<session_id>/  写前快照目录（宪法层、模型不可读写）
 
-为什么必须放在工作区之外：会话日志属于宪法层（见 ``docs/20-design/boundary.md``）——
-模型能改自己的日志，"模型可见即已记录"（ADR-0008）就失效了。
+为什么必须放在工作区之外：会话日志与写前快照属于宪法层（见
+``docs/20-design/boundary.md``）——模型能改自己的日志，"模型可见即已记录"
+（ADR-0008）就失效了；临时目录也必须在工作区之外，才能稳定地作为能力边界的一部分。
 这不是约定而是硬约束，所以这里做了**主动校验**：
 只要解析出的会话目录落在工作区之内，就直接拒绝，而不是默默接受。
 
@@ -216,7 +217,7 @@ def session_path(
 
 
 def _ensure_outside_workspace(path: Path, workspace: Path | None) -> None:
-    """硬约束：会话目录不得落在工作区之内。
+    """硬约束：会话日志 / 临时 / 快照目录都不得落在工作区之内。
 
     能力边界文档写明"边界必须由模型够不到的东西来执行"。日志进了工作区，
     模型就能改自己的历史，边界只是装饰。所以这里主动校验并拒绝——
@@ -228,8 +229,8 @@ def _ensure_outside_workspace(path: Path, workspace: Path | None) -> None:
     ws = workspace.resolve()
     if resolved == ws or ws in resolved.parents:
         raise SessionLocationError(
-            f"会话目录 {resolved} 位于工作区 {ws} 之内——会话日志属于宪法层，"
-            + "必须放在模型够不到的工作区之外。"
+            f"会话目录 {resolved} 位于工作区 {ws} 之内——会话日志/临时/快照目录"
+            + "属于宪法层与边界约定，必须放在工作区之外。"
             + "请检查 XDG_STATE_HOME / LOCALAPPDATA 是否指向了项目目录。"
         )
 
@@ -370,7 +371,7 @@ def migrate_legacy_temp_dir(info: SessionInfo) -> tuple[str, ...]:
 
     * **移动而非删除**：文件搬到新位置，内容不丢；
     * **冲突不覆盖**：新位置已有同名文件时保留旧文件并给出警告；
-    * 子目录/移动失败的文件留在原处并给出警告，绝不静默丢文件；
+    * 子目录 / 符号链接 / 移动失败的文件全部留在原处并给出警告，绝不静默丢文件；
     * 迁移完成后若旧目录已空则移除，否则保留并已在上面的警告里说明。
 
     Returns:
@@ -400,14 +401,24 @@ def migrate_legacy_temp_dir(info: SessionInfo) -> tuple[str, ...]:
         )
     warnings: list[str] = []
     migrated = 0
-    for entry in sorted(legacy.iterdir()):
-        if entry.is_dir() and not entry.is_symlink():
+    try:
+        entries = sorted(legacy.iterdir())
+    except OSError as exc:
+        return (f"无法读取旧临时目录 {legacy}：{exc}（未迁移）",)
+    for entry in entries:
+        if entry.is_symlink():
+            # 绝不跟随/搬移符号链接（跨文件系统移动目录链接时 shutil.move 会遍历目标）。
+            warnings.append(
+                f"旧临时目录里的符号链接未迁移：{entry.name}（仍留在 {legacy}）"
+            )
+            continue
+        if entry.is_dir():
             warnings.append(
                 f"旧临时目录里的子目录未迁移：{entry.name}（仍留在 {legacy}）"
             )
             continue
         target = new_dir / entry.name
-        if target.exists():
+        if target.exists() or target.is_symlink():
             warnings.append(
                 f"旧临时文件 {entry.name} 与新位置同名，已保留旧文件未覆盖（{legacy}）"
             )

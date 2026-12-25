@@ -3,7 +3,7 @@
 三条纪律：
 
 * **清理挂在循环外面**：循环只做编排，资源清理通过 ``CleanupRegistry`` 注册；
-  取消令牌的 ``on_cancel`` 是现成挂载点（此前生产零使用），取消时按 LIFO 执行；
+  挂载点是 ``CancelToken.on_cancel``（M5-7 起生产接入），取消时按 LIFO 执行；
 * **失败隔离**：单个清理回调抛异常不阻断其余回调，异常记入 ``errors``；
 * **一次性**：``run()`` 执行后清空登记，重复调用安全且不重复执行；运行期间新登记的回调
   留到下一次。spill 清理只删除目录内的文件，不递归、不删父目录。
@@ -115,7 +115,7 @@ def clear_spill_dir(directory: Path | None) -> int:
                 continue
             entry.unlink()
             removed += 1
-        except (FileNotFoundError, OSError):
+        except OSError:
             continue
     return removed
 

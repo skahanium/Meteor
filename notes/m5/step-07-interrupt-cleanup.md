@@ -13,8 +13,9 @@
 > 清空 spill + 关日志（中途取消不清 spill）；`app/turn.py` 增 `TurnSignals`：SIGTERM →
 > 协作取消、二次 Ctrl-C → `escalate("强制中断")` + 取消当前任务，循环的 `CancelledError`
 > 分支在令牌已取消时走协作收尾并返回 `RunResult`；工具结果落账外提
-> `agent/tool_results.py`；`loop.py` 288 → **270 行**。专项测试 40 个
-> （`tests/test_interrupt_cleanup.py`）。全套 **1374 passed / 2 skipped**。
+> `agent/tool_results.py`；`loop.py` 288 → **270 行**。专项测试 41 个
+> （`tests/test_interrupt_cleanup.py`）；自查补分叉日志打开失败清理与审批输入任务取消。
+> 全套 **1379 passed / 2 skipped**。
 
 ## 一、目标
 

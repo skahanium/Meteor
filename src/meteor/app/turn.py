@@ -35,7 +35,7 @@ SIGTERM_REASON = "SIGTERM"
 
 #: 安装一个信号处理器并返回卸载函数；装不上返回 ``None``（如 Windows / 非主线程）。
 SignalInstaller = Callable[
-    [asyncio.AbstractEventLoop, "signal.Signals", Callable[[], None]],
+    [asyncio.AbstractEventLoop, signal.Signals, Callable[[], None]],
     Callable[[], None] | None,
 ]
 

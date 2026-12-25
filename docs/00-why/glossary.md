@@ -243,6 +243,15 @@ Meteor 的第二个前端消费者：把每条事件序列化成一行 JSONL 写
 接收你输入的命令并执行它的程序。macOS/Linux 上常用 bash，Windows 上是 PowerShell。
 Meteor 的核心工具就是"让模型运行一条 shell 命令"——因为模型可以靠它做几乎任何事。
 
+**spill（完整输出落盘）**
+超长工具输出被截断时，把完整原文写到会话私有临时目录（`<state_dir>/tmp/<session_id>/`），
+并在截断提示里告诉模型路径。该目录在能力边界内、模型可读；会话关闭时清空。
+
+**写前快照（snapshot）**
+结构化写原语（`write_file` / `edit_file`）在原子替换前保存的目标文件前像，
+放在宪法层目录 `<state_dir>/snapshots/<session_id>/`，模型不可读写；只有存了快照的
+`SideEffectEvent` 才记 `reversible=True`。
+
 **Session log（会话日志）**
 一次会话里发生的所有事，按时间顺序只追加记录。Meteor 里它是唯一的事实来源。
 
