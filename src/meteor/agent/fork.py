@@ -176,9 +176,17 @@ def fork_agent(
     try:
         _copy_prefix(log, prefix, base=base, fork_point=fork_point)
     except BaseException:
-        # 复制失败不能留下半成品会话目录：那会被 list_sessions 当成有效会话。
+        # 复制失败不能留下半成品会话目录（含 M5-8 的 tmp/ 与 snapshots/）：
+        # 那会被 list_sessions 当成有效会话，或留下无主的临时/快照目录。
         log.close()
+        shutil.rmtree(info.temp_dir, ignore_errors=True)
+        shutil.rmtree(info.snapshot_dir, ignore_errors=True)
         shutil.rmtree(info.path, ignore_errors=True)
+        for container in (info.temp_dir.parent, info.snapshot_dir.parent):
+            try:
+                container.rmdir()
+            except OSError:
+                pass
         raise
 
     handle = AgentHandle(

@@ -11,9 +11,10 @@ REPL 的 ``/sessions``、``/fork`` 与 CLI 的 ``--resume`` / ``--fork-at`` 都�
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
+from meteor.agent.cleanup import clear_spill_dir
 from meteor.agent.fork import ForkedAgent, fork_agent
 from meteor.agent.handle import AgentHandle
 from meteor.agent.recovery import RestoredAgent, restore_agent
@@ -65,13 +66,27 @@ class SessionStartup:
     problems: tuple[str, ...] = ()
     #: 打开的日志；调用方负责关闭（新建与分叉落盘时非空）。
     log_owner: object | None = None
+    _closed: bool = field(default=False, init=False, repr=False, compare=False)
 
     def close(self) -> None:
-        """关闭自己打开的日志（重复调用安全）。"""
-        owner = self.log_owner
-        close = getattr(owner, "close", None)
-        if callable(close):
-            close()
+        """执行清理并关闭自己打开的日志（重复调用安全）。
+
+        清理顺序（M5-7）：执行句柄登记簿的清理回调 → 清空 spill 目录里的文件
+        （不删目录本身，也不碰子目录）→ 关闭日志文件。无 spill 时无副作用。
+        """
+        if self._closed:
+            return
+        object.__setattr__(self, "_closed", True)
+        try:
+            self.agent.cleanup.run("session_close")
+        finally:
+            try:
+                clear_spill_dir(self.agent.full_output_dir)
+            finally:
+                owner = self.log_owner
+                close = getattr(owner, "close", None)
+                if callable(close):
+                    close()
 
 
 def _bind_provider(provider: ModelProvider, agent: AgentHandle) -> None:

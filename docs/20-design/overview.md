@@ -32,7 +32,7 @@
 | `types.py` | 词汇表：内容块、消息、模型请求、事件、智能体规格、边界、预算 | M1 |
 | `cancel.py` | 树形协作取消令牌（沿智能体树与工具任务向下传播） | M1 |
 | `config.py` | 配置加载：CLI > 环境变量 > TOML > 默认值（含预算与 `[pricing]` 价目表） | M1（M5 预算配置） |
-| `session.py` | 会话身份与目录约定（`SessionInfo`、`session.json`、会话私有临时目录，工作区之外硬约束） | M2（临时目录 M4） |
+| `session.py` | 会话身份与目录约定（`SessionInfo`、`session.json`、`tmp/<id>` 临时目录与 `snapshots/<id>` 快照目录、旧路径迁移，工作区之外硬约束） | M2（临时目录 M4，M5-8 迁移与快照目录） |
 | `context/log.py` | 只追加的事件日志接缝（`EventLog`）；M1 内存实现，M2 落盘与恢复/分叉 | M1 起（M2 落盘） |
 | `context/assembler.py` | 日志 → 模型消息的确定性投影；系统提示分段；**成对跳过**被扫内容；`CompactingAssembler` 在此触发标记/活锁检测/清扫（循环不感知）；填 `cache_breakpoints` | M1 起（M4 压缩） |
 | `context/marks.py` | 确定性标记器：四类死内容（已被取代 / 已过期 / 重复 / 相似），零模型调用、零 I/O；畸形 `metadata` 跳过并记警告 | M4 |
@@ -44,7 +44,7 @@
 | `tools/` | 工具定义 + 执行管道：校验 → 权限 → 执行 → 截断 → 记录；内置最小原语 | M1 起 |
 | `permission/` | 进程内判定器 + 规则集（allow / deny）+ 审批协议，失效即拒绝（**已落地**） | M3 |
 | `sandbox/` | 边界定义 + 沙箱提供者（三阶段）；M3 只做第 1 级收窄，第 2 级在 M6 | M3 起 |
-| `agent/` | 智能体句柄、事件流、状态快照、核心循环、恢复（`restore_agent`）、分叉（`fork_agent`）、预算账本（`budget.py`）；M7 补齐树、委派、消息 | M1 起（M2 恢复/分叉，M5 预算，M7 完整） |
+| `agent/` | 智能体句柄、事件流、状态快照、核心循环、恢复（`restore_agent`）、分叉（`fork_agent`）、预算账本（`budget.py`）、中断清理（`cleanup.py`：登记簿 / spill 清理 / 未收尾 turn 兜底）；M7 补齐树、委派、消息 | M1 起（M2 恢复/分叉，M5 预算与清理，M7 完整） |
 | `app/` | CLI 入口、会话接线 `session_wiring.py`、JSON 模式、终端 REPL、共享取消辅助 `turn.py` | M1 起（M2 接线） |
 | `testing/` | 假模型服务器 + 抓包 + 重放；M4 的 2×2 压缩实验脚本（`compaction_experiment.py`，可复跑） | M0（M4 实验） |
 
@@ -129,7 +129,7 @@ class ContextAssembler(Protocol):
    ├→ agent.assembler.assemble(...)     从日志投影出 ModelRequest
    ├→ _stream_reply(agent, request)     流式拿回复，实时广播 delta 事件
    ├→ agent.record(assistant_message)   先记账，再处理
-   ├→ finish_reason == "length"？→ 整批工具拒执行（配对记账），回到开头
+   ├→ finish_reason == "length"？→ 整批工具拒执行（配对记账），回到开头（纯文本截断同样继续）
    ├→ 没有工具调用？→ 结束
    ├→ _execute_tool_batch(...)          并行；管道：校验 → 权限 → 执行 → 截断
    ├→ agent.record(tool_result) × N     按原 tool_calls 顺序落账
@@ -248,16 +248,18 @@ src/meteor/
     approval.py      审批协议与 DenyAllApprover
   sandbox/          边界与沙箱提供者（M3 起）
   agent/            智能体
-    handle.py       AgentHandle / RunResult
+    handle.py       AgentHandle / RunResult（挂载清理登记簿）
     events.py       事件流与状态快照
-    loop.py         核心循环 run_agent
+    loop.py         核心循环 run_agent（try/finally 收尾，270 行）
+    cleanup.py      资源清理登记簿、spill 清理、未收尾 turn 兜底（M5-7）
+    tool_results.py 工具结果按原序落账（含取消/异常配对）
     budget.py       预算账本、价目表、成本计价与停止判定（从日志重算）
     recovery.py     从落盘日志重建句柄（restore_agent / RestoredAgent）
     fork.py         复制前缀建新分支（fork_agent / ForkedAgent）
   app/              前端
     cli.py          命令行入口
     session_wiring.py  新建 / 恢复 / 分叉的公开接线入口
-    turn.py         共享的 Ctrl-C 取消辅助
+    turn.py         共享的取消辅助：SIGINT/SIGTERM → 协作取消，二次 Ctrl-C 强制中断
     json_mode.py    JSON 模式消费者
     repl.py         终端 REPL 消费者
   testing/          假模型、抓包、重放（compaction_experiment.py 为 M4 实验脚本）

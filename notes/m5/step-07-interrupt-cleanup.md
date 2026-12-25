@@ -3,6 +3,19 @@
 > 生命周期：M5 阶段结束时删除。结论回写 `docs/10-concepts/06-reliability.md` 与
 > `docs/30-guide/debugging.md`。
 
+> **状态：已完成**（2026-12-25）。落地：`loop.py` 加 `try/finally`（`agent/cleanup.py`
+> 的 `abort_unfinished_turn` 幂等补齐 `TurnFinishedEvent(finish_reason="error")`、复位
+> `status`/`active_tool_calls`、补齐当前轮已落账工具调用的配对错误结果，不吞原始异常）；
+> `finish_reason=="length"` 去掉 `and tool_calls` 漏口（纯文本截断也继续，由连续截断熔断
+> 兜底）；`agent/cleanup.py` 提供 `CleanupRegistry`（LIFO、失败隔离、一次执行、可反注册，
+> 经 `CancelToken.on_cancel` 挂载；`AgentHandle.__post_init__`/`replace_cancel` 负责挂载与
+> 换令牌重挂）与 `clear_spill_dir`（只删文件不递归）；`SessionStartup.close()` 执行登记簿 +
+> 清空 spill + 关日志（中途取消不清 spill）；`app/turn.py` 增 `TurnSignals`：SIGTERM →
+> 协作取消、二次 Ctrl-C → `escalate("强制中断")` + 取消当前任务，循环的 `CancelledError`
+> 分支在令牌已取消时走协作收尾并返回 `RunResult`；工具结果落账外提
+> `agent/tool_results.py`；`loop.py` 288 → **270 行**。专项测试 40 个
+> （`tests/test_interrupt_cleanup.py`）。全套 **1374 passed / 2 skipped**。
+
 ## 一、目标
 
 堵住中断的三类漏口：① 任何异常/取消都补齐 `TurnFinishedEvent`、复位 `status` 与

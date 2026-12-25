@@ -8,7 +8,8 @@
 * **零悬空 tool_call_id**：截断拒执行、协作取消或外部协程取消时，都会按原序补齐配对的
   ``ToolResultEvent``，确保取消后仍可无缝继续下一轮对话；
 * **成对生命周期事件**：每次 ``TurnStartedEvent`` 无论成功、取消还是报错，都有对应的
-  ``TurnFinishedEvent`` 收尾。
+  ``TurnFinishedEvent`` 收尾；``try/finally`` 兜底未捕获异常（M5-7），不吞异常；
+* **截断保护**：``finish_reason == "length"`` 一律不当作正常结束（带工具调用时整批拒执行）。
 """
 
 from __future__ import annotations
@@ -18,7 +19,9 @@ import time
 import uuid
 
 from meteor.agent.budget import check_stop_detail, finish_budget_stop
+from meteor.agent.cleanup import abort_unfinished_turn
 from meteor.agent.handle import AgentHandle, RunResult
+from meteor.agent.tool_results import record_tool_outcomes
 from meteor.cancel import CancelError
 from meteor.model.base import ModelError
 from meteor.tools.base import ToolContext, ToolRegistry
@@ -41,16 +44,15 @@ _TRUNCATED_MSG = (
 async def run_agent(agent: AgentHandle, *, turn_id: str | None = None) -> RunResult:
     """运行单个智能体直到模型不再调用工具、触发预算上限或被取消。"""
     tid = turn_id or f"turn-{uuid.uuid4().hex[:8]}"
-    scoped_tools = agent.tools.narrow(agent.spec.allowed_tools)
-    tool_specs = scoped_tools.specs()
     turn_usage = Usage()
     turn_steps = 0
 
     agent.status = "running"
     agent.active_tool_calls = ()
-    agent.record(TurnStartedEvent(agent_id=agent.id, parent_id=agent.parent_id, turn_id=tid))
-
     try:
+        agent.record(TurnStartedEvent(agent_id=agent.id, parent_id=agent.parent_id, turn_id=tid))
+        scoped_tools = agent.tools.narrow(agent.spec.allowed_tools)
+        tool_specs = scoped_tools.specs()
         while True:
             if agent.cancel.is_cancelled:
                 return _finish(
@@ -87,7 +89,9 @@ async def run_agent(agent: AgentHandle, *, turn_id: str | None = None) -> RunRes
                 finish_budget_stop(agent, stop, tool_calls=tool_calls)
                 return _finish(agent, tid, reply_msg.text, stop.limit, turn_steps, turn_usage)
 
-            if finish_reason == "length" and tool_calls:
+            if finish_reason == "length":
+                # 纯文本被截断（没有工具调用）同样不当作正常结束：继续下一步，
+                # 由连续截断熔断兜底；带工具调用时整批拒绝执行并配对错误结果。
                 for call in tool_calls:
                     agent.record(
                         ToolResultEvent(
@@ -120,8 +124,19 @@ async def run_agent(agent: AgentHandle, *, turn_id: str | None = None) -> RunRes
         )
         raise
     except asyncio.CancelledError:
-        _finish(agent, tid, "", "cancelled", turn_steps, turn_usage, cancelled_reason="task_cancelled")
+        result = _finish(
+            agent, tid, "", "cancelled", turn_steps, turn_usage,
+            cancelled_reason=agent.cancel.reason or "task_cancelled",
+        )
+        # 二次 Ctrl-C 强制取消（令牌已取消后再取消任务）仍走协作收尾并正常返回结果；
+        # 外部直接取消任务且令牌未取消时保留原有的取消传播语义。
+        if agent.cancel.is_cancelled:
+            return result
         raise
+    finally:
+        # 任何未捕获异常（装配器/记账/注册表）都补齐 TurnFinishedEvent 并复位运行态；
+        # 已由正常/取消/模型错误路径收尾的 turn 不会被重复写（幂等），异常照常向上抛。
+        abort_unfinished_turn(agent, tid, turn_usage)
 
 
 async def _stream_reply(agent: AgentHandle, request: ModelRequest) -> tuple[Message, str, Usage]:
@@ -216,49 +231,16 @@ async def _execute_tool_batch(
             if not task.done():
                 task.cancel()
         outcomes = await asyncio.gather(*tasks, return_exceptions=True)
-        _record_tool_outcomes(agent, tool_calls, outcomes)
+        record_tool_outcomes(agent, tool_calls, outcomes)
         raise
     finally:
         agent.active_tool_calls = ()
 
-    _record_tool_outcomes(agent, tool_calls, outcomes)
+    record_tool_outcomes(agent, tool_calls, outcomes)
     return next(
         (o.reason for o in outcomes if isinstance(o, CancelError)),
         (agent.cancel.reason or "cancelled") if agent.cancel.is_cancelled else None,
     )
-
-
-def _record_tool_outcomes(
-    agent: AgentHandle,
-    tool_calls: tuple[ToolCallBlock, ...],
-    outcomes: list[tuple[ToolResultBlock, int] | BaseException],
-) -> None:
-    for call, outcome in zip(tool_calls, outcomes):
-        if isinstance(outcome, CancelError):
-            result = ToolResultBlock(
-                tool_call_id=call.id, content=f"错误：工具执行已取消（{outcome.reason}）。", is_error=True
-            )
-            duration_ms = 0
-        elif isinstance(outcome, asyncio.CancelledError):
-            result = ToolResultBlock(
-                tool_call_id=call.id, content="错误：工具执行已取消（task_cancelled）。", is_error=True
-            )
-            duration_ms = 0
-        elif isinstance(outcome, BaseException):
-            result = ToolResultBlock(
-                tool_call_id=call.id,
-                content=f"错误：工具执行异常中断（{type(outcome).__name__}）：{outcome}",
-                is_error=True,
-            )
-            duration_ms = 0
-        else:
-            result, duration_ms = outcome
-
-        agent.record(
-            ToolResultEvent(
-                agent_id=agent.id, parent_id=agent.parent_id, name=call.name, result=result, duration_ms=duration_ms
-            )
-        )
 
 
 def _finish(

@@ -103,6 +103,19 @@ class CancelToken:
             raise first_error
         return True
 
+    def escalate(self, reason: str) -> bool:
+        """在已取消后更新取消原因（供二次 Ctrl-C 强制中断等升级场景使用）。
+
+        **不重新触发回调**：回调已在第一次取消时收到通知；这里只替换原因，让
+        随后捕获到 ``asyncio.CancelledError`` 的循环把更明确的原因写进事件。
+        未取消时返回 ``False``（升级之前必须先正常取消）。
+        """
+        if not self._cancelled:
+            return False
+        if reason:
+            self._reason = reason
+        return True
+
     def child(self) -> CancelToken:
         """派生一个子令牌：父取消时子自动取消；子取消不影响父。"""
         token = CancelToken()

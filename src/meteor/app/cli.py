@@ -389,7 +389,10 @@ async def _run_with_session(
     if not args.json_mode:
         approver = TerminalApprover(console=console_for_permissions, cancel=agent.cancel)
     permission_warnings, permission_errors = wire_permissions(
-        agent, mode=args.permission_mode, approver=approver
+        agent,
+        mode=args.permission_mode,
+        approver=approver,
+        session=startup.info,
     )
     for warning in permission_warnings:
         console_for_permissions.print(f"[yellow]注意：{escape_markup(warning)}[/yellow]",

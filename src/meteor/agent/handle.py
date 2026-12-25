@@ -7,10 +7,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, TypeVar
 
+from meteor.agent.cleanup import CleanupRegistry
 from meteor.agent.events import EventStream, build_snapshot
 from meteor.cancel import CancelToken
 from meteor.context.assembler import (
@@ -88,10 +90,34 @@ class AgentHandle:
     approver: Any | None = None
     #: 价目表（M5-5/M5-6）：提供时 ``max_cost`` 才生效；``None`` = 只记 token 不算钱。
     prices: PriceTable | None = None
+    #: 资源清理登记簿（M5-7）：会话关闭与协作取消时执行已登记的清理回调。
+    cleanup: CleanupRegistry = field(default_factory=CleanupRegistry)
 
     status: AgentStatus = field(default="idle", init=False)
     step: int = field(default=0, init=False)
     active_tool_calls: tuple[str, ...] = field(default=(), init=False)
+    _cleanup_unsubscribe: Callable[[], None] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+
+    def __post_init__(self) -> None:
+        self.attach_cleanup()
+
+    def attach_cleanup(self) -> None:
+        """把资源清理登记簿挂到当前取消令牌上（M5-7：生产使用 ``on_cancel``）。"""
+        if self._cleanup_unsubscribe is not None:
+            self._cleanup_unsubscribe()
+        self._cleanup_unsubscribe = self.cleanup.attach(self.cancel)
+
+    def replace_cancel(self, token: CancelToken | None = None) -> CancelToken:
+        """换一个新的取消令牌（下一轮对话用），并重新挂接清理回调。
+
+        直接给 ``agent.cancel`` 赋新令牌会丢失 ``on_cancel`` 挂载；REPL 每轮重置令牌时
+        走这里，保证取消时资源清理依旧生效。
+        """
+        self.cancel = token if token is not None else CancelToken()
+        self.attach_cleanup()
+        return self.cancel
 
     def record(self, event: _E) -> _E:
         """先记日志再发事件，保证日志序号与对外事件严格一致。"""

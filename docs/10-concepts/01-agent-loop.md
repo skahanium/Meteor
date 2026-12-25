@@ -109,7 +109,8 @@ Meteor 的循环遵循三条：
 2. **写成"运行一个智能体"的函数**：智能体的身份、工具、边界、预算都是参数（原则 6）；
 3. **循环只调接口**：重试、压缩、权限、截断都在别的模块。
 
-M1 已实现；M5-6 把预算判定外提到 `agent/budget.py`（`loop.py` 现 288 行），骨架如下：
+M1 已实现；M5-6 把预算判定外提到 `agent/budget.py`，M5-7 补 `try/finally` 兜底并把
+工具结果落账外提到 `agent/tool_results.py`（`loop.py` 现 270 行），骨架如下：
 
 ```python
 async def run_agent(agent: AgentHandle, *, turn_id: str | None = None) -> RunResult:
@@ -121,10 +122,10 @@ async def run_agent(agent: AgentHandle, *, turn_id: str | None = None) -> RunRes
         request = agent.assembler.assemble(agent.log, agent.id, agent.spec, tool_specs)
         reply_msg, finish_reason, step_usage = await _stream_reply(agent, request)
         agent.record(AssistantMessageEvent(...))        # 先记账，再处理
-        if finish_reason == "length" and reply_msg.tool_calls:
-            for call in reply_msg.tool_calls:           # 截断保护：整批不执行
+        if finish_reason == "length":                   # 截断保护：不当作正常结束
+            for call in reply_msg.tool_calls:           # 带工具调用时整批不执行
                 agent.record(ToolResultEvent(...))      # 但照样配对记账
-            continue
+            continue                                    # 纯文本截断也继续下一步
         if not reply_msg.tool_calls:
             return _finish(agent, ..., reply_msg.text, finish_reason, ...)   # 结束条件
         if cancelled := await _execute_tool_batch(agent, scoped_tools, reply_msg.tool_calls):
@@ -139,7 +140,10 @@ async def run_agent(agent: AgentHandle, *, turn_id: str | None = None) -> RunRes
   `TextDeltaEvent` / `ReasoningDeltaEvent`，前端不用等整轮结束；
 - **取消与截断都保证"零悬空 `tool_call_id`"**：无论是被 Ctrl-C 打断还是输出被截断，
   当轮每一个工具调用都会按原序补齐一条配对的 `ToolResultEvent`，
-  所以取消后可以直接开始下一轮对话。
+  所以取消后可以直接开始下一轮对话；
+- **`finally` 兜底**：装配器/记账/注册表抛出的未捕获异常也会补一条
+  `TurnFinishedEvent(finish_reason="error")` 并复位运行态（`agent/cleanup.py`），
+  异常本身照常向上抛。
 
 M7 会在循环里再补上 `drain_steering(agent.inbox)`（转向消息 / 子节点返回）与
 `maybe_compact(agent)`（压缩检查）——它们只是循环里的一个新节点，不改变形状。

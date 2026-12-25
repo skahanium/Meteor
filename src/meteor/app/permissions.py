@@ -20,6 +20,7 @@ from pathlib import Path
 from meteor.agent.handle import AgentHandle
 from meteor.permission import PermissionEngine, RuleSet, load_rules
 from meteor.permission.approval import Approver, DenyAllApprover
+from meteor.session import SessionInfo
 from meteor.types import AgentSpec, Boundary, SandboxMode
 
 __all__ = ["wire_permissions", "PERMISSION_MODES", "PERMISSION_MODE_HELP"]
@@ -40,6 +41,7 @@ def wire_permissions(
     mode: SandboxMode | None = None,
     rules_path: Path | None = None,
     approver: Approver | None = None,
+    session: SessionInfo | None = None,
 ) -> tuple[list[str], list[str]]:
     """给句柄装上判定器与审批器。
 
@@ -49,6 +51,8 @@ def wire_permissions(
         mode: 覆盖边界档位（CLI ``--permission-mode``）；``None`` 保留句柄原有档位。
         rules_path: 规则文件路径；缺省用 ``~/.config/meteor/permissions.toml``。
         approver: 审批回答者；缺省 ``DenyAllApprover``（永不等待，一律拒绝）。
+        session: 会话身份；提供时把会话日志目录与写前快照目录加入宪法层
+            （M5-8：``danger-full-access`` 下也不可读写，规则 allow 也救不回）。
 
     Returns:
         ``(warnings, errors)``：规则文件的警告（如"这条规则事实上关掉了边界"）
@@ -83,8 +87,17 @@ def wire_permissions(
     extra_roots = (
         (agent.full_output_dir,) if agent.full_output_dir is not None else ()
     )
+    # 宪法层（M5-8）：会话日志目录 + 写前快照目录。位置取决于会话身份，只能在
+    # 装配时传入；判定顺序里宪法层在档位与规则之前，所以 danger-full-access 也拦。
+    constitutional_extra: list[tuple[Path, str]] = []
+    if session is not None:
+        constitutional_extra.append((session.path, "会话日志"))
+        constitutional_extra.append((session.snapshot_dir, "写前快照"))
     agent.engine = PermissionEngine(
-        boundary=boundary, rules=rules, extra_roots=extra_roots
+        boundary=boundary,
+        rules=rules,
+        extra_roots=extra_roots,
+        constitutional_extra=tuple(constitutional_extra),
     )
     # ``approver`` 由 run_agent 构造 ToolContext 时读取；默认永不等待、一律拒绝。
     agent.approver = approver if approver is not None else DenyAllApprover()

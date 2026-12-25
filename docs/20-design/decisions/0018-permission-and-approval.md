@@ -1,7 +1,9 @@
 # ADR-0018：权限判定、规则文件与审批接缝
 
 > 状态：已定稿
-> 日期：2026-12-22（2026-12-24 修订：`SideEffectEvent` 增 `snapshot_ref` 字段，`reversible` 语义随 M5 快照/undo 更新）
+> 日期：2026-12-22（2026-12-24 修订：`SideEffectEvent` 增 `snapshot_ref` 字段，`reversible` 语义随 M5 快照/undo 更新；
+> 2026-12-25 修订：M5-8 把会话临时目录迁回 `$XDG_STATE_HOME/meteor/tmp/<session_id>/`、
+> 新增 `snapshots/<session_id>/`，并把会话日志目录与快照目录接入 `constitutional_extra`）
 
 ## 背景
 
@@ -188,15 +190,28 @@ M7 多智能体需要按智能体配规则时，加 `agent` 维度。
 超时后判定线程可能还在跑（无副作用，只是浪费一点 CPU）；规则文件必须在构造期读完，
 运行期不能再碰文件。
 
-## 会话临时目录（附带决定）
+## 会话临时目录与快照目录（附带决定）
 
 [能力边界](../boundary.md) 写的是"工作区 + 一个会话私有的临时目录"都在边界内，
-但代码里只有前者。M3 补上：
+但代码里只有前者。M3 补上；M5-8 按本节约定修正 M4 的漂移：
 
 - `$XDG_STATE_HOME/meteor/tmp/<session_id>/`（默认 `~/.local/state/meteor/tmp/<session_id>/`），
   Windows 用 `%LOCALAPPDATA%\meteor\tmp\<session_id>\`；权限 `0o700`；
-- 必须在工作区之外，判定时算作边界内；
-- **不复用会话日志目录**——那是宪法层，模型不许碰。
+- **必须在工作区之外，判定时算作边界内**（`extra_roots`，模型可读完整工具输出）；
+- **不复用会话日志目录**——那是宪法层，模型不许碰；
+- M4 曾把 spill 目录放在 `<session>/tmp/`（会话日志目录内）；M5-8 迁回
+  `<state_dir>/tmp/<session_id>/`，旧会话恢复时由 `migrate_legacy_temp_dir()` 迁移：
+  只移动文件不删除、同名冲突保留旧文件并警告、子目录/符号链接不跟随并警告，
+  迁移结果写进恢复 `warnings`；
+- 新增写前快照目录 `$XDG_STATE_HOME/meteor/snapshots/<session_id>/`（Windows
+  `%LOCALAPPDATA%\meteor\snapshots\<session_id>\`）：权限 `0o700`、在工作区之外、
+  **模型不可读写**（M5-9 写前快照的前像与 manifest 落在这里，undo 是 harness 行为）；
+- 会话日志目录（`sessions/<session_id>/`）与快照目录都通过
+  `PermissionEngine(..., constitutional_extra=((session.path, "会话日志"), (session.snapshot_dir, "写前快照")))`
+  接入宪法层：判定顺序在档位与规则之前，`danger-full-access` 与规则 `allow` 都救不回；
+  `app/permissions.py` 的 `wire_permissions(..., session=...)` 负责装配（CLI 与 REPL 分叉都传）；
+- 三个目录都在 `new_session()` 里校验"在工作区之外"并创建（`0o700`）；
+  已有容器目录（如用户把状态目录指到 `/` 撞上系统 `/tmp`）不改权限，只收紧会话自己的目录。
 
 ## 记账事件（M3-1 的字段依据）
 

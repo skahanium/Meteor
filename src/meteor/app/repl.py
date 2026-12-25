@@ -21,7 +21,9 @@ from rich.console import Console
 from rich.markup import escape as escape_markup
 
 from meteor.agent.handle import AgentHandle
+from meteor.app.approver import TerminalApprover
 from meteor.app.banner import permission_banner_lines
+from meteor.app.permissions import wire_permissions
 from meteor.app.session_wiring import (
     SessionStartup,
     SessionWiringError,
@@ -231,7 +233,7 @@ async def run_repl(
                 out.print(format_snapshot(agent.snapshot()), markup=False, highlight=False)
                 continue
 
-            agent.cancel = CancelToken()
+            agent.replace_cancel(CancelToken())
             agent.add_user_message(text)
             try:
                 await run_turn_with_sigint(agent)
@@ -284,6 +286,23 @@ def _handle_fork(
         out.print(f"[red]分叉失败：{escape_markup(str(exc))}[/red]")
         return None
 
+    # 终端审批器持有取消令牌：新分支必须换一个绑定到新令牌的实例，不能沿用旧分支的。
+    approver = (
+        TerminalApprover(console=out, cancel=forked.agent.cancel)
+        if isinstance(agent.approver, TerminalApprover)
+        else agent.approver
+    )
+    warnings, errors = wire_permissions(
+        forked.agent,
+        workspace=forked.info.workspace,
+        mode=agent.spec.boundary.mode,
+        approver=approver,
+        session=forked.info,
+    )
+    for warning in warnings:
+        out.print(f"[yellow]注意：{escape_markup(warning)}[/yellow]", highlight=False)
+    for error in errors:
+        out.print(f"[bold red]权限配置错误：{escape_markup(error)}[/bold red]", highlight=False)
     out.print(
         f"[green]已分叉[/green] 到会话 {escape_markup(forked.info.session_id)}"
         + f"（{forked.restored_events} 条事件，源 {escape_markup(str(forked.base_session_id))}）"

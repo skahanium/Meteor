@@ -216,7 +216,7 @@ append-only JSONL 落盘（`FileSessionLog`）、会话身份与目录约定、
   `cache_breakpoints` 填在稳定前缀末尾（M4-7）；
 - `tools/truncate.py` + `tools/pipeline.py` + 循环接线：按类型分档的截断策略
   （文件 20000 / 命令 12000 / 错误 4000）**在真实循环默认生效**（`max_output_chars=None`），
-  完整输出落盘到会话私有临时目录 `<session>/tmp`（0o700、在权限边界内）并在截断提示里给出路径（M4-6）；
+  完整输出落盘到会话私有临时目录（M4-6 当时是 `<session>/tmp`；M5-8 按 ADR-0018 迁到 `<state_dir>/tmp/<session_id>/`，0o700、在权限边界内）并在截断提示里给出路径；
 - `tools/context_control.py`：`mark_context` / `sweep_context` 两个模型自管原语，
   **默认注册**（ADR-0014 定稿"交给模型"）、零打扰、按 `tool_call_id` 寻址；
 - **默认接线（四处）**：句柄默认装配器带压缩、默认触发 `model_self`、上下文工具默认注册、

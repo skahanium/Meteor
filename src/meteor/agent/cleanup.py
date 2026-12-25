@@ -1,0 +1,219 @@
+"""中断清理：资源登记簿、spill 清理与未收尾 turn 的兜底（M5-7）。
+
+三条纪律：
+
+* **清理挂在循环外面**：循环只做编排，资源清理通过 ``CleanupRegistry`` 注册；
+  取消令牌的 ``on_cancel`` 是现成挂载点（此前生产零使用），取消时按 LIFO 执行；
+* **失败隔离**：单个清理回调抛异常不阻断其余回调，异常记入 ``errors``；
+* **一次性**：``run()`` 执行后清空登记，重复调用安全且不重复执行；运行期间新登记的回调
+  留到下一次。spill 清理只删除目录内的文件，不递归、不删父目录。
+
+spill 目录（完整工具输出的落盘位置）只在**会话关闭**时清空——中途取消仍保留，
+下一轮还能读得到“完整输出在哪”。
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Protocol
+
+from meteor.cancel import CancelToken
+from meteor.types import (
+    AgentStatus,
+    AssistantMessageEvent,
+    LogEvent,
+    ToolResultBlock,
+    ToolResultEvent,
+    TurnFinishedEvent,
+    TurnStartedEvent,
+    Usage,
+)
+
+__all__ = [
+    "CleanupRegistry",
+    "clear_spill_dir",
+    "abort_unfinished_turn",
+]
+
+_ABORTED_TOOL_MESSAGE = "错误：本轮因未捕获异常中断，该工具调用没有产生结果。"
+
+
+@dataclass
+class CleanupRegistry:
+    """资源清理回调登记簿（可按 LIFO 执行、可反注册、异常隔离）。"""
+
+    _entries: list[tuple[str, Callable[[str], None]]] = field(
+        default_factory=list, init=False, repr=False
+    )
+    #: 最近一次 ``run()`` 中失败的回调（不打断其余清理，供诊断读取）。
+    errors: list[str] = field(default_factory=list, init=False)
+
+    def __len__(self) -> int:
+        return len(self._entries)
+
+    def register(
+        self, callback: Callable[[str], None], *, name: str = ""
+    ) -> Callable[[], None]:
+        """登记一个清理回调（参数是触发原因）；返回反注册函数。"""
+        label = name or f"cleanup-{len(self._entries) + 1}"
+        entry = (label, callback)
+        self._entries.append(entry)
+
+        def unsubscribe() -> None:
+            try:
+                self._entries.remove(entry)
+            except ValueError:
+                pass
+
+        return unsubscribe
+
+    def attach(self, token: CancelToken) -> Callable[[], None]:
+        """把登记簿挂到取消令牌上（取消时以取消原因执行清理），返回反注册函数。"""
+        return token.on_cancel(self.run)
+
+    def clear(self) -> None:
+        """清空全部登记（会话关闭后释放引用，避免回调泄漏）。"""
+        self._entries.clear()
+
+    def run(self, reason: str = "cleanup") -> None:
+        """按 LIFO 执行全部已登记回调；单个失败记入 ``errors`` 并继续。
+
+        执行前先取走并清空登记（一次性），所以取消之后再关闭会话不会重复清理；
+        回调执行期间新登记的条目留给下一次 ``run()``。
+        """
+        entries = list(self._entries)
+        self._entries.clear()
+        for label, callback in reversed(entries):
+            try:
+                callback(reason)
+            except Exception as exc:
+                self.errors.append(f"{label}: {type(exc).__name__}: {exc}")
+
+
+def clear_spill_dir(directory: Path | None) -> int:
+    """清空 spill 目录里的**文件**（不递归、不删除目录本身）；返回删除数量。
+
+    spill 文件是工具完整输出的落盘副本（``<tool>-<call_id>.txt``），都直接放在
+    会话临时目录顶层。只删文件/符号链接，不删子目录与父目录——避免误删非 spill
+    内容（风险表：只清 ``full_output_dir`` 下的工具输出文件，不 ``rmtree`` 父目录）。
+    """
+    if directory is None:
+        return 0
+    root = Path(directory)
+    if not root.is_dir():
+        return 0
+    try:
+        entries = list(root.iterdir())
+    except OSError:
+        return 0
+    removed = 0
+    for entry in entries:
+        try:
+            if entry.is_dir() and not entry.is_symlink():
+                continue
+            entry.unlink()
+            removed += 1
+        except (FileNotFoundError, OSError):
+            continue
+    return removed
+
+
+class _TurnLog(Protocol):
+    def events_for(self, agent_id: str) -> tuple[LogEvent, ...]: ...
+
+
+class _TurnAgent(Protocol):
+    id: str
+    parent_id: str | None
+    status: AgentStatus
+    active_tool_calls: tuple[str, ...]
+
+    @property
+    def log(self) -> _TurnLog: ...
+
+    def record(self, event: LogEvent) -> object: ...
+
+
+def _pair_aborted_tool_calls(agent: _TurnAgent, events: tuple[LogEvent, ...]) -> None:
+    """给最后一轮助手回复里尚未配对的 ``tool_call_id`` 补错误结果（异常兜底）。"""
+    assistant = next(
+        (event for event in reversed(events) if isinstance(event, AssistantMessageEvent)),
+        None,
+    )
+    if assistant is None or not assistant.message.tool_calls:
+        return
+    resolved = {
+        event.result.tool_call_id
+        for event in events
+        if isinstance(event, ToolResultEvent) and event.seq > assistant.seq
+    }
+    for call in assistant.message.tool_calls:
+        if call.id in resolved:
+            continue
+        try:
+            agent.record(
+                ToolResultEvent(
+                    agent_id=agent.id,
+                    parent_id=agent.parent_id,
+                    name=call.name,
+                    result=ToolResultBlock(
+                        tool_call_id=call.id,
+                        content=_ABORTED_TOOL_MESSAGE,
+                        is_error=True,
+                    ),
+                )
+            )
+        except Exception:
+            # 记账本身持续失败时无法再补；原始异常由调用方继续向上抛。
+            continue
+
+
+def abort_unfinished_turn(agent: _TurnAgent, turn_id: str, usage: Usage) -> bool:
+    """给未收尾的 turn 补一条 ``TurnFinishedEvent(finish_reason="error")`` 并复位状态。
+
+    只在日志里**确实没有**该 turn 的收尾事件时动作（幂等）：正常返回、取消、模型错误
+    路径都已经写过自己的 ``TurnFinishedEvent``，这里不会再补第二条。
+    若当前 turn 已记下助手工具调用却因异常没来得及配对，先尽量补齐错误结果，
+    保持“零悬空 ``tool_call_id``”不变量。
+    不吞调用方异常——它只是 ``finally`` 里的兜底，清理失败不覆盖原始异常。
+    """
+    try:
+        events = tuple(agent.log.events_for(agent.id))
+    except Exception:
+        # 日志读也坏了：至少完成运行态复位，不覆盖调用方的原始异常。
+        agent.active_tool_calls = ()
+        agent.status = "error"
+        return False
+
+    if any(
+        isinstance(event, TurnFinishedEvent) and event.turn_id == turn_id
+        for event in events
+    ):
+        return False
+
+    turn_start: int | None = None
+    for index, event in enumerate(events):
+        if isinstance(event, TurnStartedEvent) and event.turn_id == turn_id:
+            turn_start = index
+    agent.active_tool_calls = ()
+    agent.status = "error"
+    if turn_start is None:
+        return False
+
+    _pair_aborted_tool_calls(agent, events[turn_start:])
+    try:
+        agent.record(
+            TurnFinishedEvent(
+                agent_id=agent.id,
+                parent_id=agent.parent_id,
+                turn_id=turn_id,
+                finish_reason="error",
+                usage=usage,
+            )
+        )
+    except Exception:
+        # 记账本身也坏了时，至少完成状态复位；原始异常由调用方继续向上抛。
+        pass
+    return True

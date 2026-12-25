@@ -3,6 +3,18 @@
 > 生命周期：M5 阶段结束时删除。结论回写 `docs/20-design/decisions/0018-permission-and-approval.md`（修订）、
 > `docs/20-design/boundary.md` 与 `docs/20-design/overview.md`。
 
+> **状态：已完成**（2026-12-25）。落地：`session.py` 的 `SessionInfo.temp_dir` 改为
+> `<state_dir>/tmp/<session_id>/`、新增 `snapshot_dir`（`<state_dir>/snapshots/<session_id>/`）
+> 与 `ensure_session_temp_dir`/`ensure_snapshot_dir`、`migrate_legacy_temp_dir`（移动旧
+> `<session>/tmp` 文件：不覆盖、不跟随符号链接、子目录保留并警告、结果进恢复 `warnings`）；
+> `new_session()` 校验三处目录在工作区外并创建 0o700（已有容器目录不改权限；失败清理不
+> 碰失败前已存在的孤儿目录）；`app/permissions.py` 的 `wire_permissions(..., session=...)`
+> 把容器日志目录与快照目录接入 `constitutional_extra`（CLI 与 REPL 分叉都传，判定顺序保证
+> `danger-full-access` 与规则 allow 都 deny）；恢复/新建/分叉的 spill 来源统一指向新位置，
+> 分叉失败清理同时删除 tmp/ 与 snapshots/ 子目录；ADR-0018 已修订、boundary/overview/
+> 原理 05/06/调试指南/测试指南/roadmap 回写。专项测试 35 个（`tests/test_m5_dirs.py`）。
+> 全套 **1374 passed / 2 skipped**。
+
 ## 一、目标
 
 修两处 M4 留下的漂移，为快照/undo 铺路：

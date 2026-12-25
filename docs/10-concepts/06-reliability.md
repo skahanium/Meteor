@@ -76,14 +76,26 @@ M5 要做的，就是把这几类麻烦各给一个明确的处理位置，并�
 所以：
 
 - 循环用 `try/finally` 保证**无论怎么退出**都有配对的生命周期事件，
-  `status` 与 `active_tool_calls` 复位；
-- 清理动作注册在**循环外面**（`CancelToken.on_cancel` 是现成的挂载点），
-  而不是写进循环；
-- 会话关闭时清掉 spill 目录（完整工具输出的落盘位置）；
-- 二次 Ctrl-C 强制取消，仍走协作路径；SIGTERM 也映射为协作取消。
+  `status` 与 `active_tool_calls` 复位；兜底由 `agent/cleanup.py` 的
+  `abort_unfinished_turn()` 完成（只补一次、幂等、不吞原始异常），
+  当前轮已落账的助手工具调用也会在兜底时补配对错误结果；
+- 清理动作注册在**循环外面**：`agent.cleanup`（`CleanupRegistry`）挂到
+  `CancelToken.on_cancel` 上，取消时按 LIFO 执行、失败隔离、可反注册
+  （`AgentHandle.replace_cancel()` 换令牌时会重新挂接）；
+- **会话关闭时清掉 spill 目录**（`SessionStartup.close()`：执行登记簿 → 清空
+  `full_output_dir` 里的文件 → 关日志）；**中途取消不清理 spill**——下一轮还能读到
+  "完整输出在哪"；只删文件不递归、不删目录本身；spill 位于
+  `<state_dir>/tmp/<session_id>/`（边界内、模型可读，M5-8 按 ADR-0018 迁移）；
+- **二次 Ctrl-C 强制中断**：第一次 SIGINT 走协作取消；第二次升级为
+  `"强制中断"` 并取消当前轮任务，即使工具忽略协作取消也会被打断，循环的
+  `CancelledError` 分支照常补齐配对结果并正常返回 `RunResult`；
+- **SIGTERM 也映射为协作取消**（`"SIGTERM"`）；信号处理用完即卸载；
+- 会话日志目录与写前快照目录进入**宪法层**（`constitutional_extra`）：
+  `danger-full-access` 与规则 `allow` 都救不回"改/删会话日志或快照"。
 
 > 诚实边界：极短窗口内（例如进程被 SIGKILL）仍可能丢当前轮尾部——
-> 恢复语义本来就允许丢"未完成的一轮"（ADR-0017）。
+> 恢复语义本来就允许丢"未完成的一轮"（ADR-0017）。二次 Ctrl-C 强制中断仍走
+> 协作收尾，极短窗口（任务取消到收尾完成之间被再次打断）可能丢当前轮尾部。
 
 ## 四、截断保护：不是"重试"，而是"整批不执行"
 
@@ -94,7 +106,9 @@ M5 要做的，就是把这几类麻烦各给一个明确的处理位置，并�
 
 - **整批工具不执行**，并为每个 `tool_call_id` 补一条可读的错误结果
   （零悬空配对）；模型下一轮能自己改；
-- **纯文本被截断**（没有工具调用）也一样要保护，不能当正常结束；
+- **纯文本被截断**（没有工具调用）也一样要保护，不能当正常结束：循环不会把它当作
+  `finish_reason="stop"` 导出，而是进入下一步（由连续截断熔断兜底），
+  `RunResult.finish_reason` 最终是续写结果或 `consecutive_truncations`；
 - **连续截断**要有熔断：连续 3 次（**拍的，待实测调整**）就停下来，
   否则只会无限烧步数。计数**从日志算**（不存内存），与 M4 的租金同源；
   按**本轮**计（最后一条 `TurnStartedEvent` 之后），中间一次成功即清零，新轮重新计数。
@@ -127,10 +141,11 @@ M5 要做的，就是把这几类麻烦各给一个明确的处理位置，并�
 | `model/retry.py` | 可重试分类、退避、`Retry-After`、零事件才重试 | M5 |
 | `model/fallback.py` | 重试耗尽后切显式配置的备用模型/端点 | M5 |
 | `agent/budget.py` | 预算账本（从日志重算）+ 价目表 + 停止判定 | M5 |
+| `agent/cleanup.py` | 清理登记簿（挂 `on_cancel`）、spill 清理、未收尾 turn 兜底 | M5 |
 | `tools/snapshot.py` | 写前快照：`capture` / `restore` / manifest | M5 |
 | `agent/undo.py` | `plan_undo`（纯函数）+ `apply_undo` + 只追加 `UndoEvent` | M5 |
-| `app/turn.py` | SIGTERM / 二次 Ctrl-C → 协作取消 | M5（加固） |
-| `agent/loop.py` | 只做编排：`try/finally` 收尾，其余全在循环外 | 原则 1 |
+| `app/turn.py` | SIGTERM / 二次 Ctrl-C → 协作取消 / 强制中断 | M5（加固） |
+| `agent/loop.py` | 只做编排：`try/finally` 收尾（270 行），其余全在循环外 | 原则 1 |
 
 **一条贯穿始终的纪律**：这些能力的决策都只依赖**日志内容**（不看时间、不看随机数），
 所以重放日志、恢复会话、分叉之后，结论都一样——与 M4 的租金、活锁同源。
@@ -141,6 +156,8 @@ M5 要做的，就是把这几类麻烦各给一个明确的处理位置，并�
 pdm run pytest -q tests/test_m5_fault_injection.py   # 故障注入矩阵
 pdm run pytest -q tests/test_budget_ledger.py       # 预算账本
 pdm run pytest -q tests/test_budget_wiring.py       # 预算接线与连续截断熔断
+pdm run pytest -q tests/test_interrupt_cleanup.py   # 中断清理、信号升级与纯文本截断保护
+pdm run pytest -q tests/test_m5_dirs.py             # 临时/快照目录迁移与宪法层
 pdm run python -m meteor.testing.capture /tmp/captures.jsonl
 ```
 

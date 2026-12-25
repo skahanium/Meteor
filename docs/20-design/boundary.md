@@ -93,11 +93,19 @@
 | POSIX | `$XDG_STATE_HOME/meteor/sessions/<id>/`（默认 `~/.local/state/meteor/sessions/<id>/`） |
 | Windows | `%LOCALAPPDATA%\meteor\sessions\<id>\` |
 
-目录权限 `0o700`，每个会话一个目录（`events.jsonl` + `session.json`）。
-每个会话还有一个私有临时目录 `<session>/tmp/`（同样 `0o700`，在能力边界内但不含日志）：
-M4-6 把超长工具输出的完整原文落在这里，截断提示里告诉模型路径——模型可读，
-因为它在边界内，不需要人批准。
-这条不靠约定而靠代码执行：`new_session()` 会**主动校验**解析出的会话目录，
+目录权限 `0o700`，每个会话一个日志目录（`events.jsonl` + `session.json`）。
+同状态目录下还有两个按会话分开的兄弟目录（M5-8 按 ADR-0018 修正）：
+
+| 目录 | 位置 | 权限 | 模型能否读写 |
+|---|---|---|---|
+| 会话临时目录（spill） | `<state_dir>/tmp/<session_id>/` | `0o700` | **可读**：在能力边界内，超长工具输出的完整原文落在这里 |
+| 写前快照目录 | `<state_dir>/snapshots/<session_id>/` | `0o700` | **不可读写**：宪法层，M5-9 的写前前像在这里 |
+
+M4-6 曾把 spill 放在 `<session>/tmp/`（会话日志目录内，与 ADR-0018 "不复用日志目录"漂移）；
+M5-8 已迁回 `tmp/<session_id>/`，旧会话恢复时自动迁移（不静默丢文件）。
+会话日志目录与快照目录通过 `constitutional_extra` 接入判定器——即使
+`danger-full-access` 或规则文件写了 `allow` 也仍然 `deny`（ADR-0018 修订）。
+这条不靠约定而靠代码执行：`new_session()` 会**主动校验**三处目录都在工作区之外，
 一旦落在工作区之内就抛 `SessionLocationError` 拒绝（典型触发场景是
 `XDG_STATE_HOME` 被指到项目目录里）。
 

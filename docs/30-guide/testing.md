@@ -185,6 +185,8 @@ pdm run python -m meteor.testing.compaction_experiment --cell C --task T3 --json
 | `tests/test_truncation_policy.py` | M4-6 三档截断、完整输出落盘，以及真实循环接入分档的回归 |
 | `tests/test_budget_ledger.py` | M5-5 账本纯函数：按缓存拆分计价（反例钉死不重复计费）、从日志重算、重放确定性、无价目表不算钱 |
 | `tests/test_budget_wiring.py` | M5-6 预算接线：三种上限 + 连续截断熔断真实循环端到端、配置优先级、恢复/分叉保留预算与价目表 |
+| `tests/test_interrupt_cleanup.py` | M5-7 中断清理：循环 finally 不变量、清理登记簿（`on_cancel` 挂载）、spill 关闭清理、SIGTERM/二次 Ctrl-C 强制中断、纯文本截断保护 |
+| `tests/test_m5_dirs.py` | M5-8 目录与宪法层：`tmp/<id>` 与 `snapshots/<id>` 位置/权限、旧路径迁移、`constitutional_extra` 在 `danger-full-access` 与规则 allow 下仍 deny |
 
 ## 前端监听器崩溃不会影响核心
 

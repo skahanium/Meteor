@@ -371,8 +371,14 @@ def check_stop_detail(
     # * 本轮还没有助手回复（循环开头）→ 检查；
     # * 最后一条助手回复带工具调用且已配对（工具已执行完，回到循环开头）→ 检查；
     # * 工具调用尚未配对（刚落账、待执行）→ 不在这里停（工具先执行完）；
-    # * 最后一条助手回复是普通文本（或无工具调用的截断）→ 让循环按原逻辑收尾。
-    needs_next_step = last_assistant is None or bool(last_assistant.message.tool_calls)
+    # * 最后一条助手回复是普通文本且正常结束 → 让循环按原逻辑收尾；
+    # * 最后一条助手回复被截断（finish_reason == "length"）→ 还需要下一步（纯文本截断
+    #   也会继续，由连续截断熔断兜底；M5-7）。
+    needs_next_step = (
+        last_assistant is None
+        or bool(last_assistant.message.tool_calls)
+        or last_assistant.finish_reason == "length"
+    )
     return _stop_detail(
         ledger,
         agent.spec.budget,

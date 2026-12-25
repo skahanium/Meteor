@@ -31,7 +31,7 @@ from meteor.context.assembler import (
 from meteor.context.log import FileSessionLog
 from meteor.context.recovery import validate_log
 from meteor.model.base import ModelProvider
-from meteor.session import SessionInfo, session_temp_dir
+from meteor.session import SessionInfo, migrate_legacy_temp_dir, session_temp_dir
 from meteor.tools.base import ToolRegistry
 from meteor.types import AgentSpec, AssistantMessageEvent, Boundary, PriceTable
 
@@ -121,7 +121,8 @@ def restore_agent(
             ``DefaultContextAssembler()``。
         max_output_chars: 工具输出总上限；``None`` 按类型自动分档（M4-6）。
         full_output_dir: 完整输出落盘目录；缺省用会话私有临时目录
-            ``<session>/tmp``。
+            ``<state_dir>/tmp/<session_id>``（M5-8 按 ADR-0018 迁移；旧会话的
+            ``<session>/tmp`` 会在恢复时迁移并写入 ``warnings``）。
         prices: 估算价目表（M5-6）；恢复会话时显式传入，否则 ``max_cost`` 不生效。
         strict: 为真时校验发现问题就拒绝恢复并抛 ``RecoveryError``；
             为假时照常恢复，把问题留给调用方自己看。
@@ -175,6 +176,13 @@ def restore_agent(
         log.close()
         raise
 
+    try:
+        migration_warnings = migrate_legacy_temp_dir(info)
+    except BaseException:
+        # 迁移失败也不能泄漏刚打开的日志句柄。
+        log.close()
+        raise
+
     handle = AgentHandle(
         id=agent_id,
         spec=spec if spec is not None else _spec_from_session(info, agent_id),
@@ -200,7 +208,7 @@ def restore_agent(
         log=log,
         session_id=info.session_id,
         problems=tuple(problems),
-        warnings=tuple(log.warnings),
+        warnings=tuple(log.warnings) + migration_warnings,
     )
 
 

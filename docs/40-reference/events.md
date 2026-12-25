@@ -43,6 +43,12 @@
 | `SnapshotEvent` | `snapshot` | 见下 | 写原语 / 快照存储（M5-9） | **否** |
 | `UndoEvent` | `undo` | 见下 | undo（M5-10） | **否** |
 
+> **异常兜底（M5-7）**：`run_agent` 对装配器/记账/注册表等未捕获异常用 `finally` 补一条
+> `turn_finished(finish_reason="error")`（幂等，不重复写），并把当前轮尚未配对的工具调用
+> 补成错误 `tool_result`；运行态 `status` 复位为 `error`、`active_tool_calls` 清空，
+> 原始异常照常向上抛。取消时 `agent_cancelled.reason` 如实记录来源：
+> `"用户按下 Ctrl-C"` / `"SIGTERM"` / `"强制中断"`（二次 Ctrl-C）。
+
 ### `PermissionDecisionEvent`（M3）
 
 一次权限判定的记账。**只记账，不拦任何东西**。

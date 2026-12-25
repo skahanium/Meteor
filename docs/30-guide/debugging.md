@@ -168,6 +168,19 @@ DefaultContextAssembler()                          # 压缩后的请求
 | 连续截断为什么熔断 | 连续 3 次 `finish_reason="length"`（**拍的，待实测调整**）；中间任意一次成功会清零；新的一轮重新计数 |
 | 想调大/关闭预算 | `--max-steps` / `--max-tokens` / `--max-cost` 或 `config.toml` 对应项；`max_tokens`/`max_cost` 缺省不启用 |
 
+## 二·七、查中断清理与目录问题
+
+| 现象 | 看哪里 |
+|---|---|
+| 异常后日志缺 `turn_finished` / 下一轮报错 | 预期不会发生：`run_agent` 的 `finally` 会补 `turn_finished(finish_reason="error")` 并复位状态；若见到半轮，检查是不是进程被 SIGKILL |
+| 取消后 `agent_cancelled.reason` 是"强制中断" | 二次 Ctrl-C（或 SIGTERM 之后的 Ctrl-C）；仍走协作路径，工具结果已配对 |
+| 取消后日志里 `agent_cancelled.reason` 是"SIGTERM" | 容器/服务停止信号，协作取消 |
+| 会话关闭后完整输出文件没了 | 预期行为：`SessionStartup.close()` 清空 `tmp/<session_id>/` 里的文件；中途取消不清 |
+| 恢复旧会话时多了一条 warnings | 旧 `<session>/tmp` 文件已迁移到 `<state_dir>/tmp/<session_id>/`；同名冲突或子目录/符号链接会保留旧文件并警告 |
+| `danger-full-access` 下读写会话日志/快照仍被拒 | 预期行为：它们通过 `constitutional_extra` 进入宪法层（`sessions/<id>/`、`snapshots/<id>/`） |
+| 完整输出读不到但截断提示里有路径 | 路径应在 `<state_dir>/tmp/<session_id>/`（M5-8 起）；旧会话恢复时才在 `<session>/tmp`（迁移后移除） |
+| 纯文本回复被截断后没有结束本轮 | 预期行为：`finish_reason="length"`（即使无工具调用）不当作正常结束，继续下一步直至续写完成或连续截断熔断（3 次） |
+
 ## 三、查会话恢复与分叉的问题
 
 会话状态全部来自落盘日志，所以"恢复后行为不对"几乎总能归结为**日志里的某一拍**

@@ -1,10 +1,12 @@
 """会话身份与目录约定（ADR-0017）。
 
-每个会话一个目录，位于**工作区之外**::
+每个会话一个日志目录，位于**工作区之外**；临时目录与快照目录是同状态目录下的兄弟目录（M5-8 / ADR-0018）::
 
     $XDG_STATE_HOME/meteor/sessions/<session_id>/
         session.json     会话元信息（model / workspace / created / log_version）
         events.jsonl     事件日志（由 FileSessionLog 写）
+    $XDG_STATE_HOME/meteor/tmp/<session_id>/        会话私有临时目录（边界内、模型可读）
+    $XDG_STATE_HOME/meteor/snapshots/<session_id>/  写前快照目录（宪法层、模型不可读写）
 
 为什么必须放在工作区之外：会话日志属于宪法层（见 ``docs/20-design/boundary.md``）——
 模型能改自己的日志，"模型可见即已记录"（ADR-0008）就失效了。
@@ -24,6 +26,7 @@ from __future__ import annotations
 import json
 import os
 import secrets
+import shutil
 import sys
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -37,7 +40,13 @@ __all__ = [
     "SESSION_META_NAME",
     "EVENTS_LOG_NAME",
     "SESSION_TEMP_DIR_NAME",
+    "TEMP_DIR_NAME",
+    "SNAPSHOT_DIR_NAME",
     "session_temp_dir",
+    "snapshot_dir",
+    "ensure_session_temp_dir",
+    "ensure_snapshot_dir",
+    "migrate_legacy_temp_dir",
     "SessionInfo",
     "SessionError",
     "SessionNotFoundError",
@@ -57,7 +66,13 @@ SESSION_META_NAME = "session.json"
 #: 事件日志文件名。
 EVENTS_LOG_NAME = "events.jsonl"
 
-#: 会话私有临时目录名（工具完整输出落盘等；在会话目录内、工作区外）。
+#: 状态目录下的临时目录容器名：``<state_dir>/tmp/<session_id>/``（M5-8 按 ADR-0018 迁移）。
+TEMP_DIR_NAME = "tmp"
+
+#: 状态目录下的快照目录容器名：``<state_dir>/snapshots/<session_id>/``（模型不可读写，M5-8）。
+SNAPSHOT_DIR_NAME = "snapshots"
+
+#: 旧版（M4）会话目录内的临时目录名 ``<session>/tmp/``；保留用于旧路径迁移与兼容。
 SESSION_TEMP_DIR_NAME = "tmp"
 
 #: POSIX 上会话目录的权限位：只有本人可读写执行。
@@ -102,8 +117,27 @@ class SessionInfo:
         return self.path / SESSION_META_NAME
 
     @property
+    def state_dir(self) -> Path:
+        """会话状态目录（``<state_dir>/sessions/<session_id>`` 的上两级）。"""
+        return self.path.parent.parent
+
+    @property
     def temp_dir(self) -> Path:
-        """会话私有临时目录（按需创建；权限 0o700）。"""
+        """会话私有临时目录：``<state_dir>/tmp/<session_id>/``（权限 0o700，边界内可读）。
+
+        按 ADR-0018 约定不复用会话日志目录（那是宪法层，模型不许碰）。
+        旧会话（M4）的 ``<session>/tmp`` 由 ``migrate_legacy_temp_dir`` 迁移。
+        """
+        return self.state_dir / TEMP_DIR_NAME / self.session_id
+
+    @property
+    def snapshot_dir(self) -> Path:
+        """写前快照目录：``<state_dir>/snapshots/<session_id>/``（0o700，宪法层不可读写）。"""
+        return self.state_dir / SNAPSHOT_DIR_NAME / self.session_id
+
+    @property
+    def legacy_temp_dir(self) -> Path:
+        """旧版（M4）会话目录内的临时目录 ``<session>/tmp``，仅用于迁移。"""
         return self.path / SESSION_TEMP_DIR_NAME
 
     def to_dict(self) -> dict[str, Any]:
@@ -215,6 +249,29 @@ def _secure_directory(path: Path) -> bool:
     return True
 
 
+def _ensure_private_dir(path: Path, *, workspace: Path | None) -> Path:
+    """确保目录存在、位于工作区之外、权限 ``0o700``。
+
+    容器目录（``<state_dir>/tmp`` / ``<state_dir>/snapshots``）只在**本次新建**时收紧到
+    ``0o700``：已存在的容器可能是用户自选目录（极端情况如 ``--state-dir /`` 会撞上系统
+    ``/tmp``），不能悄悄改别人的权限位。
+    """
+    _ensure_outside_workspace(path, workspace)
+    if path.exists() and not path.is_dir():
+        raise SessionError(f"会话目录路径被文件占用：{path}")
+    container = path.parent
+    if container.name in (TEMP_DIR_NAME, SNAPSHOT_DIR_NAME):
+        _ensure_outside_workspace(container, workspace)
+        if container.exists() and not container.is_dir():
+            raise SessionError(f"会话目录容器被文件占用：{container}")
+        if not container.exists():
+            container.mkdir(parents=True, exist_ok=True)
+            _secure_directory(container)
+    path.mkdir(parents=True, exist_ok=True)
+    _secure_directory(path)
+    return path
+
+
 def new_session(
     *,
     model: str,
@@ -243,27 +300,136 @@ def new_session(
     if path.exists():
         raise SessionError(f"会话 {sid!r} 已存在：{path}")
 
-    path.mkdir(parents=True, exist_ok=False)
-    _secure_directory(path)
+    # 先校验三处目录都在工作区之外，再创建任何一个——避免半成品目录留在工作区内。
+    temp_dir = path.parent.parent / TEMP_DIR_NAME / sid
+    snapshot_dir_path = path.parent.parent / SNAPSHOT_DIR_NAME / sid
+    _ensure_outside_workspace(temp_dir, resolved_workspace)
+    _ensure_outside_workspace(snapshot_dir_path, resolved_workspace)
 
-    moment = now if now is not None else datetime.now(timezone.utc)
-    info = SessionInfo(
-        session_id=sid,
-        path=path,
-        created=moment.isoformat(timespec="seconds"),
-        model=model,
-        workspace=resolved_workspace,
-    )
-    path.joinpath(SESSION_META_NAME).write_text(
-        json.dumps(info.to_dict(), ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-    )
+    temp_existed = temp_dir.exists()
+    snapshot_existed = snapshot_dir_path.exists()
+    path.mkdir(parents=True, exist_ok=False)
+    try:
+        _secure_directory(path)
+        moment = now if now is not None else datetime.now(timezone.utc)
+        info = SessionInfo(
+            session_id=sid,
+            path=path,
+            created=moment.isoformat(timespec="seconds"),
+            model=model,
+            workspace=resolved_workspace,
+        )
+        path.joinpath(SESSION_META_NAME).write_text(
+            json.dumps(info.to_dict(), ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        _ensure_private_dir(info.temp_dir, workspace=resolved_workspace)
+        _ensure_private_dir(info.snapshot_dir, workspace=resolved_workspace)
+    except BaseException:
+        # 创建中途失败（只读/磁盘满等）不能留下半成品会话目录与空目录。
+        # 失败前已存在的孤儿临时/快照目录不动（可能是别的崩溃会话留下的文件）。
+        if not snapshot_existed:
+            shutil.rmtree(snapshot_dir_path, ignore_errors=True)
+        if not temp_existed:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+        shutil.rmtree(path, ignore_errors=True)
+        for container in (temp_dir.parent, snapshot_dir_path.parent):
+            try:
+                container.rmdir()
+            except OSError:
+                pass
+        raise
     return info
 
 
 def session_temp_dir(info: SessionInfo) -> Path:
-    """返回会话私有临时目录路径（不保证已存在，写入方按需创建并收紧权限）。"""
+    """返回会话私有临时目录路径（按 ADR-0018 位于 ``<state_dir>/tmp/<session_id>``）。"""
     return info.temp_dir
+
+
+def snapshot_dir(info: SessionInfo) -> Path:
+    """返回会话写前快照目录路径（``<state_dir>/snapshots/<session_id>``）。"""
+    return info.snapshot_dir
+
+
+def ensure_session_temp_dir(info: SessionInfo) -> Path:
+    """确保会话临时目录存在、在工作区之外且权限 ``0o700``（旧会话按需创建）。"""
+    return _ensure_private_dir(info.temp_dir, workspace=info.workspace)
+
+
+def ensure_snapshot_dir(info: SessionInfo) -> Path:
+    """确保快照目录存在、在工作区之外且权限 ``0o700``（旧会话按需创建）。"""
+    return _ensure_private_dir(info.snapshot_dir, workspace=info.workspace)
+
+
+def migrate_legacy_temp_dir(info: SessionInfo) -> tuple[str, ...]:
+    """把旧版 ``<session>/tmp`` 里的文件迁移到 ``<state_dir>/tmp/<session_id>``。
+
+    M4 把 spill 目录放在会话目录内；M5-8 按 ADR-0018 迁到状态目录下的独立 ``tmp/``
+    （日志目录回到纯宪法层）。旧会话恢复时调用本函数：
+
+    * **移动而非删除**：文件搬到新位置，内容不丢；
+    * **冲突不覆盖**：新位置已有同名文件时保留旧文件并给出警告；
+    * 子目录/移动失败的文件留在原处并给出警告，绝不静默丢文件；
+    * 迁移完成后若旧目录已空则移除，否则保留并已在上面的警告里说明。
+
+    Returns:
+        人可读的迁移警告（无旧目录时为空元组）。
+    """
+    legacy = info.legacy_temp_dir
+    if not legacy.exists() and not legacy.is_symlink():
+        return ()
+    if legacy.is_symlink():
+        try:
+            if legacy.resolve() == info.temp_dir.resolve():
+                return ()
+        except OSError:
+            pass
+        # 不跟随符号链接迁移：旧路径是链接时留在原处并明确提示，绝不搬走链接目标里的文件。
+        return (f"旧临时路径 {legacy} 是符号链接，跳过迁移（请人工确认后处理）。",)
+    if not legacy.is_dir():
+        return (f"旧临时路径 {legacy} 不是目录，未迁移。",)
+
+    try:
+        new_dir = _ensure_private_dir(info.temp_dir, workspace=info.workspace)
+    except SessionLocationError:
+        raise
+    except OSError as exc:
+        return (
+            f"无法创建新临时目录 {info.temp_dir}：{exc}（旧临时文件保留在 {legacy}）",
+        )
+    warnings: list[str] = []
+    migrated = 0
+    for entry in sorted(legacy.iterdir()):
+        if entry.is_dir() and not entry.is_symlink():
+            warnings.append(
+                f"旧临时目录里的子目录未迁移：{entry.name}（仍留在 {legacy}）"
+            )
+            continue
+        target = new_dir / entry.name
+        if target.exists():
+            warnings.append(
+                f"旧临时文件 {entry.name} 与新位置同名，已保留旧文件未覆盖（{legacy}）"
+            )
+            continue
+        try:
+            shutil.move(str(entry), str(target))
+            migrated += 1
+        except OSError as exc:
+            warnings.append(
+                f"迁移旧临时文件 {entry.name} 失败：{exc}（文件保留在 {legacy}）"
+            )
+
+    if migrated:
+        warnings.append(
+            f"旧临时目录的 {migrated} 个文件已迁移到 {new_dir}（来自 {legacy}）"
+        )
+    try:
+        legacy.rmdir()
+    except OSError:
+        # 还有未迁移的文件/子目录：保留旧目录（已有对应警告）。
+        pass
+    return tuple(warnings)
 
 
 def load_session(
