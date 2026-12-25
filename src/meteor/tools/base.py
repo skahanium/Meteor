@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from meteor.cancel import CancelToken
+from meteor.tools.snapshot import SnapshotStore
 from meteor.types import AccessAction, Boundary, ToolSpec
 
 __all__ = [
@@ -81,6 +82,10 @@ class ToolContext:
     #: 模型自管两格永远空转，因为模型根本无从得知序号）。
     #: 由循环注入，工具层因此不必导入 ``context/``（架构守卫守着这条）。
     resolve_result_seq: Callable[[str], int | None] | None = None
+    #: 写前快照存储（M5-9）；``None`` = 不拍快照，写原语行为与 M4 一致。
+    snapshot_store: SnapshotStore | None = None
+    #: 本次工具调用的 ``tool_call_id``（由管道注入）；快照引用与 ``SnapshotEvent`` 需要。
+    tool_call_id: str = ""
 
 
 @dataclass(frozen=True)

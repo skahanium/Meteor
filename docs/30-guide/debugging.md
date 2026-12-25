@@ -180,6 +180,10 @@ DefaultContextAssembler()                          # 压缩后的请求
 | `danger-full-access` 下读写会话日志/快照仍被拒 | 预期行为：它们通过 `constitutional_extra` 进入宪法层（`sessions/<id>/`、`snapshots/<id>/`） |
 | 完整输出读不到但截断提示里有路径 | 路径应在 `<state_dir>/tmp/<session_id>/`（M5-8 起）；旧会话恢复时才在 `<session>/tmp`（迁移后移除） |
 | 纯文本回复被截断后没有结束本轮 | 预期行为：`finish_reason="length"`（即使无工具调用）不当作正常结束，继续下一步直至续写完成或连续截断熔断（3 次） |
+| 写文件报"无法创建写前快照"且目标未变 | 预期行为（M5-9 快照失败拒绝写）：检查 `<state_dir>/snapshots/<session_id>/` 是否存在/可写、是否被文件占用；此时不会记 `SnapshotEvent` / `SideEffectEvent` |
+| 想查一次写操作的写前前像 | `SnapshotEvent.ref` → `<state_dir>/snapshots/<session_id>/<ref>`；`manifest.jsonl` 记录 ref、路径、`existed`、`bytes_before` |
+| `SideEffectEvent.reversible` 为什么是 `false` | 只有带完整有效快照（`write_file` / `edit_file` 且注入了 `SnapshotStore`）才为 `true`；`bash` 的 `process_spawn` 与无快照写/旧日志为 `false` |
+| 失败/取消的写留下了快照？ | 预期不会：写入失败或取消会把刚拍的快照 `discard`（删文件与清单条目）；若见到残留，检查是否进程被 SIGKILL |
 
 ## 三、查会话恢复与分叉的问题
 

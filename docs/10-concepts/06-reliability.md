@@ -131,6 +131,21 @@ M5 要做的，就是把这几类麻烦各给一个明确的处理位置，并�
 > `undo` 按逆序用快照还原（新建的删掉、改过的写回前像），不可逆项**跳过并如实报告**，
 > 并**只追加一条 `UndoEvent`**。
 
+落地细节（M5-9）：
+
+- **快照存储**：`SnapshotStore(root)` 位于 `<state_dir>/snapshots/<session_id>/`（`0o700`）；
+  `capture(target, tool_call_id)` 逐字节复制前像，目标不存在记 `existed=False`；
+  文件名由 `tool_call_id + 路径哈希` 生成（长 id/净化撞名也由哈希区分），
+  `manifest.jsonl` 记录 ref → 原路径映射；
+- **失败即拒写**：快照失败（目录不可用、目标非法等）时写原语**拒绝写**，
+  目标一个字节不变；写入失败或取消时把已拍快照 `discard` 掉，不留半截/孤儿文件；
+  目标存在但是空文件按"覆盖"处理（`created=False`），不会误判成新建；
+- **有快照才可逆**：管道只在 metadata 含完整快照信息（`snapshot_ref` / `path: Path` /
+  `existed` / `bytes_before`）时先追加 `SnapshotEvent` 再记
+  `SideEffectEvent(reversible=True, snapshot_ref=...)`；`bash` 的 `process_spawn`
+  与未注入 `SnapshotStore` 的写仍如实记 `False`；
+- **快照不进模型上下文**：`SnapshotEvent` / `UndoEvent` 与 `SideEffectEvent` 都是审计事件。
+
 对话维度的"回到某一步重来"不新造机制：`ForkPoint` + `fork_agent` 已经是
 "只追加、原日志不动"的分叉语义。
 
@@ -145,7 +160,7 @@ M5 要做的，就是把这几类麻烦各给一个明确的处理位置，并�
 | `tools/snapshot.py` | 写前快照：`capture` / `restore` / manifest | M5 |
 | `agent/undo.py` | `plan_undo`（纯函数）+ `apply_undo` + 只追加 `UndoEvent` | M5 |
 | `app/turn.py` | SIGTERM / 二次 Ctrl-C → 协作取消 / 强制中断 | M5（加固） |
-| `agent/loop.py` | 只做编排：`try/finally` 收尾（270 行），其余全在循环外 | 原则 1 |
+| `agent/loop.py` | 只做编排：`try/finally` 收尾（271 行），其余全在循环外 | 原则 1 |
 
 **一条贯穿始终的纪律**：这些能力的决策都只依赖**日志内容**（不看时间、不看随机数），
 所以重放日志、恢复会话、分叉之后，结论都一样——与 M4 的租金、活锁同源。
@@ -158,6 +173,7 @@ pdm run pytest -q tests/test_budget_ledger.py       # 预算账本
 pdm run pytest -q tests/test_budget_wiring.py       # 预算接线与连续截断熔断
 pdm run pytest -q tests/test_interrupt_cleanup.py   # 中断清理、信号升级与纯文本截断保护
 pdm run pytest -q tests/test_m5_dirs.py             # 临时/快照目录迁移与宪法层
+pdm run pytest -q tests/test_snapshot.py            # 写前快照：存储、失败拒写、管道记账与宪法层
 pdm run python -m meteor.testing.capture /tmp/captures.jsonl
 ```
 

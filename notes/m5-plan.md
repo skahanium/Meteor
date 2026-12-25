@@ -43,7 +43,7 @@
 | `app/permissions.py` | `constitutional_extra` **未接线** | 会话日志目录 + 快照目录进宪法层 |
 | `cancel.py` | `on_cancel` 生产零使用；无 SIGTERM/二次 Ctrl-C | 资源登记簿 + `app/turn.py` 信号升级 |
 | `testing/script.py` / `fake_model.py` | 五种故障；缺流中断/空流/断连/429+`Retry-After`/连续 N 次 | 新故障 + `times` + `headers`；`malformed_stream` 遵守 `stream` |
-| 测试基线 | 1082 passed / 2 skipped（M5 开工时）；M5-1/2 后 1141；M5-3/4 后 1230；M5-5/6 后 1299；M5-7/8 后 **1379 passed / 2 skipped** | 每步零回归，收尾按 M4 校准 |
+| 测试基线 | 1082 passed / 2 skipped（M5 开工时）；M5-1/2 后 1141；M5-3/4 后 1230；M5-5/6 后 1299；M5-7/8 后 1379；M5-9 后 **1416 passed / 2 skipped** | 每步零回归，收尾按 M4 校准 |
 
 **M4 的教训（必须遵守）**：实现前把相关 ADR 的约束列成检查项——M4 审查发现
 "分档截断没接进真实循环"，就是**产品路径缺失**：单测全绿、默认路径却没走通。
@@ -95,7 +95,7 @@ M5 每一步的验收标准必须包含**真实 `run_agent` 的端到端用例**
 | M5-6 | 预算接线与超限收尾：config/CLI/会话 + 循环外提 + 连续截断熔断 | [step-06-budget-wiring.md](m5/step-06-budget-wiring.md) | **M5-5** | 400–600 行（**已完成**） |
 | M5-7 | 中断清理：循环 `finally` + 资源登记簿 + spill 清理 + SIGTERM/二次 Ctrl-C | [step-07-interrupt-cleanup.md](m5/step-07-interrupt-cleanup.md) | M5-6 | 400–600 行（**已完成**） |
 | M5-8 | 目录与宪法层修正：spill 迁到 ADR-0018 位置 + snapshots 目录 + `constitutional_extra` | [step-08-dirs-and-constitution.md](m5/step-08-dirs-and-constitution.md) | M5-2（可与重试线并行） | 300–450 行（**已完成**） |
-| M5-9 | 写前快照：`tools/snapshot.py` + `write_file`/`edit_file` 接入 | [step-09-snapshot.md](m5/step-09-snapshot.md) | M5-2、M5-8 | 500–700 行 |
+| M5-9 | 写前快照：`tools/snapshot.py` + `write_file`/`edit_file` 接入 | [step-09-snapshot.md](m5/step-09-snapshot.md) | M5-2、M5-8 | 500–700 行（**已完成**） |
 | M5-10 | undo：逆序还原 + CLI/REPL + 对话维度复用分叉 | [step-10-undo.md](m5/step-10-undo.md) | M5-9 | 600–800 行 |
 | M5-11 | 收尾：ADR 定稿、故障注入矩阵、文档回写、清理 | [step-11-closure.md](m5/step-11-closure.md) | 全部 | 文档 + 审计 |
 
@@ -114,7 +114,7 @@ M5 每步控制在一个模块 + 它的测试 + 必要的接线内。
    只在**零事件**时重试；有一个"已产出 delta 后失败不重试"的反向用例。
 2. **取消不能被重试**：`CancelError` 不在 `ModelError` 下，包装器仍要显式排除
    `asyncio.CancelledError`——否则 Ctrl-C 会被当成一次可重试失败。
-3. **`loop.py` 300 行红线（M5-6 后 288、M5-7 后 270）**：预算、熔断、清理一律外提；守卫测试会抓。
+3. **`loop.py` 300 行红线（M5-6 后 288、M5-7 后 270、M5-9 后 271）**：预算、熔断、清理、快照一律外提；守卫测试会抓。
 4. **日志只追加 + `LOG_FORMAT_VERSION` 保持 1**：新事件/新字段必须有默认值 +
    严格 `event_from_dict` 分支；undo 绝不改写/删除事件。
 5. **原日志一字不动**：undo/快照读源日志只能走 `read_events_readonly`

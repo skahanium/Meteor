@@ -41,10 +41,10 @@
 | `context/recovery.py` | 恢复时的日志不变量校验（`validate_log`）：`seq` 连续、`tool_call_id` 配对、turn 成对、血缘自洽；只报告不抛异常 | M2 |
 | `context/fork.py` | 分叉点解析（`ForkPoint`）与只读视图（`ForkView`）；`append()` 抛错——写视图等于改写历史 | M2 |
 | `model/` | `ModelProvider` 接口 + Chat Completions（DeepSeek）适配器；`retry.py` 重试/退避 + `fallback.py` 降级包装 | M1（M5 加固） |
-| `tools/` | 工具定义 + 执行管道：校验 → 权限 → 执行 → 截断 → 记录；内置最小原语 | M1 起 |
+| `tools/` | 工具定义 + 执行管道：校验 → 权限 → 执行 → 截断 → 记录；内置最小原语；`snapshot.py` 提供写前快照存储（M5-9） | M1 起（M5 快照） |
 | `permission/` | 进程内判定器 + 规则集（allow / deny）+ 审批协议，失效即拒绝（**已落地**） | M3 |
 | `sandbox/` | 边界定义 + 沙箱提供者（三阶段）；M3 只做第 1 级收窄，第 2 级在 M6 | M3 起 |
-| `agent/` | 智能体句柄、事件流、状态快照、核心循环、恢复（`restore_agent`）、分叉（`fork_agent`）、预算账本（`budget.py`）、中断清理（`cleanup.py`：登记簿 / spill 清理 / 未收尾 turn 兜底）；M7 补齐树、委派、消息 | M1 起（M2 恢复/分叉，M5 预算与清理，M7 完整） |
+| `agent/` | 智能体句柄、事件流、状态快照、核心循环、恢复（`restore_agent`）、分叉（`fork_agent`）、预算账本（`budget.py`）、中断清理（`cleanup.py`：登记簿 / spill 清理 / 未收尾 turn 兜底）、撤销（`undo.py`，M5-10）；M7 补齐树、委派、消息 | M1 起（M2 恢复/分叉，M5 预算/清理/快照与撤销，M7 完整） |
 | `app/` | CLI 入口、会话接线 `session_wiring.py`、JSON 模式、终端 REPL、共享取消辅助 `turn.py` | M1 起（M2 接线） |
 | `testing/` | 假模型服务器 + 抓包 + 重放；M4 的 2×2 压缩实验脚本（`compaction_experiment.py`，可复跑） | M0（M4 实验） |
 
@@ -241,6 +241,7 @@ src/meteor/
     context_control.py  上下文控制原语：mark_context / sweep_context
     bash.py         内置原语：执行命令
     shell.py        轻层跨平台 Shell 提供者
+    snapshot.py     写前快照存储（capture / restore / manifest，M5-9）
   permission/       权限判定、规则集与审批协议（M3 已落地）
     paths.py         路径规范化与边界包含判定
     rules.py         三维度规则集（只接受 allow / deny）
@@ -250,10 +251,11 @@ src/meteor/
   agent/            智能体
     handle.py       AgentHandle / RunResult（挂载清理登记簿）
     events.py       事件流与状态快照
-    loop.py         核心循环 run_agent（try/finally 收尾，270 行）
+    loop.py         核心循环 run_agent（try/finally 收尾，271 行）
     cleanup.py      资源清理登记簿、spill 清理、未收尾 turn 兜底（M5-7）
     tool_results.py 工具结果按原序落账（含取消/异常配对）
     budget.py       预算账本、价目表、成本计价与停止判定（从日志重算）
+    undo.py         撤销规划与还原（plan_undo / apply_undo，只追加 UndoEvent，M5-10）
     recovery.py     从落盘日志重建句柄（restore_agent / RestoredAgent）
     fork.py         复制前缀建新分支（fork_agent / ForkedAgent）
   app/              前端

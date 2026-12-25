@@ -18,10 +18,14 @@
 from __future__ import annotations
 
 import asyncio
+import os
+import tempfile
 from pathlib import Path
 from typing import Any
 
+from meteor.cancel import CancelToken
 from meteor.tools.base import Tool, ToolAccess, ToolContext, ToolResult
+from meteor.tools.snapshot import SnapshotError, SnapshotStore
 from meteor.tools.write_file import MAX_WRITE_BYTES, resolve_write_target
 
 __all__ = ["EDIT_FILE_SCHEMA", "make_edit_file_tool"]
@@ -72,9 +76,16 @@ def _line_of(text: str, index: int) -> int:
 
 
 def _apply_edit(
-    target: Path, old: str, new: str, replace_all: bool
+    target: Path,
+    old: str,
+    new: str,
+    replace_all: bool,
+    *,
+    snapshot_store: SnapshotStore | None = None,
+    tool_call_id: str = "",
+    cancel: CancelToken | None = None,
 ) -> tuple[str, dict[str, Any]]:
-    """读 → 匹配 → 算新内容 → 原子替换。任何失败都不写文件。
+    """读 → 匹配 → 算新内容 → 写前快照 → 原子替换。任何失败都不写文件。
 
     Returns:
         ``(可读结果文案, metadata)``。
@@ -124,36 +135,59 @@ def _apply_edit(
             {"path": target, "matches": len(matches)},
         )
 
-    # 原子替换：失败时目标文件不变（写临时文件 → os.replace）。
-    import os
-    import tempfile
+    # 写前快照（M5-9）：必须在原子替换之前；快照失败拒绝写（ADR-0020）。
+    snapshot = None
+    if snapshot_store is not None:
+        try:
+            snapshot = snapshot_store.capture(target, tool_call_id or "call")
+        except SnapshotError as exc:
+            return (
+                f"错误：无法创建写前快照，未编辑 {target}：{exc}",
+                {"path": target, "snapshot_failed": True},
+            )
 
-    before = target.stat().st_size
-    fd, tmp_name = tempfile.mkstemp(
-        prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent)
-    )
-    tmp_path = Path(tmp_name)
+    # 原子替换：失败时目标文件不变（写临时文件 → os.replace）。
+    before = snapshot.bytes_before if snapshot is not None else target.stat().st_size
+    tmp_path: Path | None = None
     try:
+        if cancel is not None:
+            cancel.raise_if_cancelled()
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent)
+        )
+        tmp_path = Path(tmp_name)
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
             fh.write(new_content)
             fh.flush()
             os.fsync(fh.fileno())
+        if cancel is not None:
+            cancel.raise_if_cancelled()
         os.replace(tmp_path, target)
+        tmp_path = None
     except BaseException:
-        tmp_path.unlink(missing_ok=True)
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+        if snapshot is not None and snapshot_store is not None:
+            try:
+                snapshot_store.discard(snapshot.ref)
+            except SnapshotError:
+                pass
         raise
 
     replaced = len(matches) if replace_all else 1
-    return (
-        f"已替换 {replaced} 处（{target}）。",
-        {
-            "path": target,
-            "matches": replaced,
-            "match_lines": tuple(sorted({_line_of(original, m) for m in matches})),
-            "bytes_before": before,
-            "bytes_after": target.stat().st_size,
-        },
-    )
+    metadata: dict[str, Any] = {
+        "path": target,
+        "matches": replaced,
+        "match_lines": tuple(sorted({_line_of(original, m) for m in matches})),
+        "bytes_before": before,
+        "bytes_after": target.stat().st_size,
+        # edit_file 只能编辑已存在的文件：补齐与 write_file 一致的 created 形状。
+        "created": False,
+    }
+    if snapshot is not None:
+        metadata["snapshot_ref"] = snapshot.ref
+        metadata["existed"] = snapshot.existed
+    return f"已替换 {replaced} 处（{target}）。", metadata
 
 
 async def _execute(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
@@ -171,7 +205,16 @@ async def _execute(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
 
     target = resolve_write_target(raw_path, ctx)
     try:
-        message, metadata = await asyncio.to_thread(_apply_edit, target, old, new, replace_all)
+        message, metadata = await asyncio.to_thread(
+            _apply_edit,
+            target,
+            old,
+            new,
+            replace_all,
+            snapshot_store=ctx.snapshot_store,
+            tool_call_id=ctx.tool_call_id,
+            cancel=ctx.cancel,
+        )
     except OSError as exc:
         return ToolResult(
             content=f"错误：无法编辑 {raw_path}：{exc}",

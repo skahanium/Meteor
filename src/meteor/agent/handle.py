@@ -23,6 +23,7 @@ from meteor.context.assembler import (
 from meteor.context.log import EventLog, InMemoryLog
 from meteor.model.base import ModelProvider
 from meteor.tools.base import ToolRegistry
+from meteor.tools.snapshot import SnapshotStore
 from meteor.types import (
     AgentSnapshot,
     AgentSpec,
@@ -91,6 +92,9 @@ class AgentHandle:
     approver: Any | None = None
     #: 价目表（M5-5/M5-6）：提供时 ``max_cost`` 才生效；``None`` = 只记 token 不算钱。
     prices: PriceTable | None = None
+    #: 写前快照存储（M5-9）：由会话接线注入 ``<state_dir>/snapshots/<session_id>/``；
+    #: ``None`` 时写原语不拍快照，行为与 M4 一致。
+    snapshot_store: SnapshotStore | None = None
     #: 资源清理登记簿（M5-7）：会话关闭与协作取消时执行已登记的清理回调。
     cleanup: CleanupRegistry = field(default_factory=CleanupRegistry)
 

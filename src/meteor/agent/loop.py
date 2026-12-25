@@ -214,6 +214,7 @@ async def _execute_tool_batch(
             boundary=agent.spec.boundary, engine=agent.engine, record=agent.record,
             approver=agent.approver, approval_lock=approval_lock,
             resolve_result_seq=agent.resolve_result_seq,
+            snapshot_store=agent.snapshot_store,
         )
         result = await execute_tool_call(
             call, registry, ctx,

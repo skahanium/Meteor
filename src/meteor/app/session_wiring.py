@@ -29,6 +29,7 @@ from meteor.session import (
     new_session,
 )
 from meteor.tools.base import ToolRegistry
+from meteor.tools.snapshot import SnapshotStore
 from meteor.types import AgentSpec, Boundary, Budget, PriceTable
 
 __all__ = [
@@ -180,6 +181,7 @@ def start_new_session(
         max_output_chars=max_output_chars,
         full_output_dir=info.temp_dir,
         prices=pricing,
+        snapshot_store=SnapshotStore(info.snapshot_dir),
     )
     _bind_provider(provider, handle)
     return SessionStartup(agent=handle, info=info, kind="new", log_owner=log)

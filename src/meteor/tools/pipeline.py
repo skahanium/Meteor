@@ -18,6 +18,7 @@ import json
 import os
 import time
 from dataclasses import replace
+from pathlib import Path
 from typing import Any
 
 from meteor.cancel import CancelError
@@ -30,6 +31,7 @@ from meteor.types import (
     PermissionDecisionEvent,
     PermissionVerdict,
     SideEffectEvent,
+    SnapshotEvent,
     ToolCallBlock,
     ToolResultBlock,
 )
@@ -142,6 +144,9 @@ async def execute_tool_call(
             # 授权与规范化路径只对这一次调用有效：换一个新上下文，
             # 不改原上下文、不落盘。
             ctx = replace(ctx, grants=granted, resolved_paths=resolved_paths)
+
+    # 工具需要知道本次调用的 tool_call_id（写前快照的 ref 与 SnapshotEvent 用）。
+    ctx = replace(ctx, tool_call_id=call.id)
 
     # 5. 执行工具
     try:
@@ -547,22 +552,49 @@ def _record_side_effect(
     ctx: ToolContext,
     result: ToolResult,
 ) -> None:
-    """写一条副作用事件（``ctx.record is None`` 时跳过）。
+    """写一条（及有快照时的 ``SnapshotEvent``）副作用事件。
 
     只在**操作真的成功**时记：被拒绝、失败、取消的操作没有副作用。
-    ``reversible`` 如实记 ``False``——M3 还没有快照/undo（M5 才有），
-    提前假装可逆会让审计失真。
+    只有 metadata 里带着**有效写前快照**（``snapshot_ref`` 非空、路径与元信息齐全）时
+    才记 ``reversible=True`` + ``snapshot_ref``，并先追加 ``SnapshotEvent``；
+    无快照（``bash`` 的 ``process_spawn``、未注入 ``SnapshotStore`` 的写）仍如实记
+    ``reversible=False``——提前假装可逆会让审计与 undo 失真。
     """
     if ctx.record is None or tool.access is None:
         return
     action = tool.access.action
+    metadata = result.metadata or {}
     if action == "write":
         kind = "file_edit" if tool.name == "edit_file" else "file_write"
-        metadata = result.metadata or {}
         target_value = metadata.get("path", "")
         target = str(target_value) if target_value else next(
             (str(args[name]) for name in tool.access.path_args if name in args), ""
         )
+        snapshot = _snapshot_from_metadata(metadata)
+        if snapshot is not None:
+            path, ref, existed, bytes_before = snapshot
+            ctx.record(
+                SnapshotEvent(
+                    agent_id=ctx.agent_id,
+                    tool_call_id=call.id,
+                    path=path,
+                    ref=ref,
+                    existed=existed,
+                    bytes_before=bytes_before,
+                )
+            )
+            ctx.record(
+                SideEffectEvent(
+                    agent_id=ctx.agent_id,
+                    tool_call_id=call.id,
+                    tool_name=tool.name,
+                    kind=kind,  # type: ignore[arg-type]
+                    target=target,
+                    reversible=True,
+                    snapshot_ref=ref,
+                )
+            )
+            return
     elif action == "exec":
         kind = "process_spawn"
         target = _command_text(tool, args) or tool.name
@@ -578,6 +610,25 @@ def _record_side_effect(
             reversible=False,
         )
     )
+
+
+def _snapshot_from_metadata(
+    metadata: dict[str, Any],
+) -> tuple[Any, str, bool, int] | None:
+    """从工具 metadata 取写前快照信息；字段不全或类型不对时返回 ``None``。"""
+    ref = metadata.get("snapshot_ref")
+    path = metadata.get("path")
+    existed = metadata.get("existed")
+    bytes_before = metadata.get("bytes_before")
+    if not isinstance(ref, str) or not ref:
+        return None
+    if not isinstance(path, Path):
+        return None
+    if not isinstance(existed, bool):
+        return None
+    if not isinstance(bytes_before, int) or isinstance(bytes_before, bool):
+        return None
+    return path, ref, existed, bytes_before
 
 
 def _infer_output_kind(tool: Tool, result: ToolResult) -> OutputKind:

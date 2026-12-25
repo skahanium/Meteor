@@ -23,7 +23,9 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+from meteor.cancel import CancelToken
 from meteor.tools.base import Tool, ToolAccess, ToolContext, ToolResult
+from meteor.tools.snapshot import SnapshotError, SnapshotRef, SnapshotStore
 
 __all__ = [
     "MAX_WRITE_BYTES",
@@ -80,8 +82,13 @@ def _looks_binary(path: Path) -> bool:
         return False
 
 
-def _write_atomically(target: Path, content: str) -> tuple[int, int]:
+def _write_atomically(
+    target: Path, content: str, *, cancel: CancelToken | None = None
+) -> tuple[int, int]:
     """原子写入：临时文件 → ``os.replace``。失败时清理临时文件，目标不变。
+
+    ``cancel`` 在真正替换前再检查一次：写线程无法被强行打断，但取消一旦到达，
+    宁可丢弃临时文件也不把已取消的写入落地。
 
     Returns:
         ``(写入前字节数, 写入后字节数)``。目标不存在时写入前为 0。
@@ -99,12 +106,46 @@ def _write_atomically(target: Path, content: str) -> tuple[int, int]:
             fh.write(content)
             fh.flush()
             os.fsync(fh.fileno())
+        if cancel is not None:
+            cancel.raise_if_cancelled()
         os.replace(tmp_path, target)
     except BaseException:
         # 失败不留半截文件：临时文件可能已部分写入，必须删掉。
         tmp_path.unlink(missing_ok=True)
         raise
     return before, target.stat().st_size
+
+
+def _snapshot_and_write(
+    target: Path,
+    content: str,
+    *,
+    snapshot_store: SnapshotStore | None,
+    tool_call_id: str,
+    cancel: CancelToken,
+) -> tuple[SnapshotRef | None, int, int, bool]:
+    """写前快照 → 原子替换。快照失败或取消失败时目标不变、快照回滚清理。
+
+    Returns:
+        ``(快照引用或 None, 写入前字节数, 写入后字节数, 写入前目标是否存在)``。
+    """
+    existed_before = target.exists()
+    snapshot: SnapshotRef | None = None
+    if snapshot_store is not None:
+        snapshot = snapshot_store.capture(target, tool_call_id or "call")
+        existed_before = snapshot.existed
+    try:
+        cancel.raise_if_cancelled()
+        before, after = _write_atomically(target, content, cancel=cancel)
+    except BaseException:
+        # 写入/取消失败：把刚拍的前像从清单与目录里清掉，不留半截/孤儿快照。
+        if snapshot is not None and snapshot_store is not None:
+            try:
+                snapshot_store.discard(snapshot.ref)
+            except SnapshotError:
+                pass
+        raise
+    return snapshot, before, after, existed_before
 
 
 async def _execute(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
@@ -139,7 +180,21 @@ async def _execute(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
         )
 
     try:
-        before, after = await asyncio.to_thread(_write_atomically, target, content)
+        snapshot, before, after, existed_before = await asyncio.to_thread(
+            _snapshot_and_write,
+            target,
+            content,
+            snapshot_store=ctx.snapshot_store,
+            tool_call_id=ctx.tool_call_id,
+            cancel=ctx.cancel,
+        )
+    except SnapshotError as exc:
+        # 快照失败拒绝写（ADR-0020）：宁可报错，也不写一份不可逆的改动。
+        return ToolResult(
+            content=f"错误：无法创建写前快照，未写入 {raw_path}：{exc}",
+            is_error=True,
+            metadata={"path": target, "snapshot_failed": True},
+        )
     except OSError as exc:
         return ToolResult(
             content=f"错误：无法写入 {raw_path}：{exc}",
@@ -147,21 +202,25 @@ async def _execute(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
             metadata={"path": target},
         )
 
-    created = before == 0
+    created = not existed_before
+    metadata: dict[str, Any] = {
+        # ``Path`` 而非 ``str``：M2-1 的类型标签让它落盘读回仍是 Path，
+        # M4 的标记与 M5 的快照都靠它做跨平台比较。
+        "path": target,
+        "bytes_before": before,
+        "bytes_after": after,
+        "created": created,
+    }
+    if snapshot is not None:
+        metadata["snapshot_ref"] = snapshot.ref
+        metadata["existed"] = snapshot.existed
     return ToolResult(
         content=(
             f"已{'创建' if created else '覆盖'} {raw_path}"
             f"（{after} 字节{'' if created else f'，原 {before} 字节'}）。"
         ),
         is_error=False,
-        metadata={
-            # ``Path`` 而非 ``str``：M2-1 的类型标签让它落盘读回仍是 Path，
-            # M4 的标记与 M5 的快照都靠它做跨平台比较。
-            "path": target,
-            "bytes_before": before,
-            "bytes_after": after,
-            "created": created,
-        },
+        metadata=metadata,
     )
 
 

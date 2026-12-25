@@ -3,6 +3,19 @@
 > 生命周期：M5 阶段结束时删除。结论回写 `docs/20-design/decisions/0020-snapshot-and-undo.md` 与
 > `docs/10-concepts/06-reliability.md`。
 
+> **状态：已完成**（2026-12-25）。落地：`tools/snapshot.py` 的 `SnapshotStore(root)`
+> （`capture` 逐字节复制前像 / 不存在记 `existed=False`、`restore` 原子写回、`exists`、
+> `original_path`、`discard` 失败回滚；ref 由 `tool_call_id + 路径` 哈希生成且唯一；
+> `manifest.jsonl` 记录映射；根目录 0o700；拒绝符号链接/目录目标与非法 ref）；
+> `write_file.py` / `edit_file.py` 在原子替换前捕获、失败/取消时回滚快照并保持目标不变
+> （快照失败拒绝写，返回 `snapshot_failed`）；metadata 增 `snapshot_ref` / `existed`，
+> `edit_file` 补齐 `created=False`；`tools/pipeline.py` 注入 `tool_call_id`，
+> `_record_side_effect` 只在 metadata 含完整有效快照信息时先记 `SnapshotEvent` 再记
+> `SideEffectEvent(reversible=True, snapshot_ref=...)`，`bash` 与无快照写仍为 `False`；
+> `AgentHandle.snapshot_store` 由新建/恢复/分叉注入（分叉视图为 None）；loop 传递
+> `snapshot_store`（271 行）。专项测试 37 个（`tests/test_snapshot.py`）；
+> 全套 **1416 passed / 2 skipped**，`basedpyright` 0 error / 0 warning。
+
 ## 一、目标
 
 给 `write_file` / `edit_file` 在**原子替换之前**存一份**写前文件快照**（前像），

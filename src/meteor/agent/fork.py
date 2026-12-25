@@ -39,6 +39,7 @@ from meteor.context.recovery import validate_log
 from meteor.model.base import ModelProvider
 from meteor.session import SessionInfo, new_session, session_temp_dir
 from meteor.tools.base import ToolRegistry
+from meteor.tools.snapshot import SnapshotStore
 from meteor.types import AgentSpec, AssistantMessageEvent, Boundary, LogEvent, PriceTable
 
 __all__ = ["ForkedAgent", "fork_agent"]
@@ -202,6 +203,7 @@ def fork_agent(
         max_output_chars=max_output_chars,
         full_output_dir=session_temp_dir(info),
         prices=prices,
+        snapshot_store=SnapshotStore(info.snapshot_dir),
     )
     handle.step = sum(
         1 for event in log.events_for(agent_id) if isinstance(event, AssistantMessageEvent)

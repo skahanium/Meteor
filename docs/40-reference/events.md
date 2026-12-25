@@ -193,7 +193,8 @@
 
 ### `SnapshotEvent`（M5-9）
 
-一次写前快照的记账。只有真的存下了前像，`SideEffectEvent` 才允许记 `reversible=true`。
+一次写前快照的记账（M5-9）。只有真的存下了前像，`SideEffectEvent` 才允许记 `reversible=true`；
+快照存储位于宪法层 `<state_dir>/snapshots/<session_id>/`，`ref` 对应 `manifest.jsonl` 中的条目。
 
 | 字段 | 类型 | 含义 |
 |---|---|---|

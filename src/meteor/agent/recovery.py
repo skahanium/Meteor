@@ -39,6 +39,7 @@ from meteor.session import (
     session_temp_dir,
 )
 from meteor.tools.base import ToolRegistry
+from meteor.tools.snapshot import SnapshotStore
 from meteor.types import AgentSpec, AssistantMessageEvent, Boundary, PriceTable
 
 __all__ = ["RecoveryError", "RestoredAgent", "restore_agent"]
@@ -207,6 +208,7 @@ def restore_agent(
         max_output_chars=max_output_chars,
         full_output_dir=full_output_dir if full_output_dir is not None else session_temp_dir(info),
         prices=prices,
+        snapshot_store=SnapshotStore(info.snapshot_dir),
     )
     # 恢复累计步数：让 snapshot().step 与兜底 tool_call_id 接续历史，而不是归零。
     handle.step = sum(

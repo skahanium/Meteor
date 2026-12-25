@@ -43,6 +43,12 @@ from meteor.tools.shell import (
     WindowsPowerShellProvider,
     default_shell_provider,
 )
+from meteor.tools.snapshot import (
+    MANIFEST_NAME,
+    SnapshotError,
+    SnapshotRef,
+    SnapshotStore,
+)
 from meteor.tools.truncate import DEFAULT_MAX_OUTPUT_CHARS, truncate_output
 from meteor.tools.write_file import (
     MAX_WRITE_BYTES,
@@ -95,6 +101,10 @@ __all__ = [
     "ToolResult",
     "DEFAULT_MAX_OUTPUT_CHARS",
     "truncate_output",
+    "MANIFEST_NAME",
+    "SnapshotError",
+    "SnapshotRef",
+    "SnapshotStore",
     "validate_args",
     "execute_tool_call",
     "build_access_request",

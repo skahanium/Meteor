@@ -1,6 +1,6 @@
 # ADR-0020：写前快照与撤销
 
-> 状态：草稿（M5 开工时写，M5 收尾定稿）
+> 状态：草稿（M5 开工时写，M5-9 已落地快照部分，M5 收尾定稿）
 > 日期：2026-12-25
 
 ## 背景
@@ -23,7 +23,8 @@ M5 要实现可逆性，但有一个硬约束：**日志只追加、不改写**�
 
 - **只做单文件写前快照**：`SnapshotStore.capture(target, tool_call_id)` 在原子替换前
   逐字节复制目标文件；目标不存在记 `existed=False`（无需前像）；文件名按
-  `tool_call_id + 路径哈希` 生成，带 `manifest.jsonl`；
+  `tool_call_id + 路径哈希` 生成，带 `manifest.jsonl` 记录 ref → 原路径映射；
+  `restore(ref)` 原子写回，`discard(ref)` 在写入失败/取消时回滚（M5-9 已落地）；
 - **快照目录在宪法层**：`$XDG_STATE_HOME/meteor/snapshots/<session_id>/`，
   `0o700`、工作区外、**模型不可读写**（`constitutional_extra` 接线）；spill 目录同时
   迁回 ADR-0018 约定的 `tmp/<session_id>/`（仍边界内、模型可读）；
