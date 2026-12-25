@@ -93,7 +93,9 @@ with FakeModel(script) as fake:              # 端口由操作系统分配
 - **序号原子分配**：并发请求在锁内递增计数器，绝不会拿到重复步骤，且抓包按序号升序存储；
 - **前缀缓存真实模拟**：相邻请求在 `model`、`tools` 与消息前缀逐字不变时，自动把命中的前缀计入
   `prompt_tokens_details.cached_tokens`，新增部分计入 `cache_creation_input_tokens`
-  （也可由剧本的 `usage` 字段覆盖）。
+  （模拟支持显式缓存写入的厂商；DeepSeek 真实响应没有该字段，`parse_usage` 的
+  `cache_creation_tokens` 只认 `cache_creation_input_tokens`，见 M5-5 口径）；
+  也可由剧本的 `usage` 字段覆盖。
 
 **不保证的**：token 数是估算（字符数 ÷ 4）。真实 token 数由模型的分词器决定，
 所以有 usage 报告时以它为准。

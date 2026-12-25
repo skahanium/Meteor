@@ -31,7 +31,7 @@
 |---|---|---|
 | `types.py` | 词汇表：内容块、消息、模型请求、事件、智能体规格、边界、预算 | M1 |
 | `cancel.py` | 树形协作取消令牌（沿智能体树与工具任务向下传播） | M1 |
-| `config.py` | 配置加载：CLI > 环境变量 > TOML > 默认值 | M1 |
+| `config.py` | 配置加载：CLI > 环境变量 > TOML > 默认值（含预算与 `[pricing]` 价目表） | M1（M5 预算配置） |
 | `session.py` | 会话身份与目录约定（`SessionInfo`、`session.json`、会话私有临时目录，工作区之外硬约束） | M2（临时目录 M4） |
 | `context/log.py` | 只追加的事件日志接缝（`EventLog`）；M1 内存实现，M2 落盘与恢复/分叉 | M1 起（M2 落盘） |
 | `context/assembler.py` | 日志 → 模型消息的确定性投影；系统提示分段；**成对跳过**被扫内容；`CompactingAssembler` 在此触发标记/活锁检测/清扫（循环不感知）；填 `cache_breakpoints` | M1 起（M4 压缩） |
@@ -125,7 +125,7 @@ class ContextAssembler(Protocol):
    └→ record(user_message)：先写日志（分配 seq），再发事件
    └→ 调用 run_agent(agent)
 3. run_agent 循环
-   ├→ _check_budget(agent)              步数 / token 上限
+   ├→ budget.check_stop_detail(...)     步数 / token / 成本 / 连续截断
    ├→ agent.assembler.assemble(...)     从日志投影出 ModelRequest
    ├→ _stream_reply(agent, request)     流式拿回复，实时广播 delta 事件
    ├→ agent.record(assistant_message)   先记账，再处理

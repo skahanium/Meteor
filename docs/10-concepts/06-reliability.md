@@ -140,6 +140,7 @@ M5 要做的，就是把这几类麻烦各给一个明确的处理位置，并�
 ```bash
 pdm run pytest -q tests/test_m5_fault_injection.py   # 故障注入矩阵
 pdm run pytest -q tests/test_budget_ledger.py       # 预算账本
+pdm run pytest -q tests/test_budget_wiring.py       # 预算接线与连续截断熔断
 pdm run python -m meteor.testing.capture /tmp/captures.jsonl
 ```
 

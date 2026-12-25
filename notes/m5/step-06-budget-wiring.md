@@ -13,9 +13,9 @@
 > `_check_budget`，轮首与每步落账后各判定一次（单步超限不再滞后到下一轮），超限时
 > 配对未执行工具的错误结果、写 `BudgetExhaustedEvent`、保留 `RunResult.text`；
 > 连续截断阈值 3（**拍的，待实测调整**）由 `count_consecutive_truncations` 从日志纯函数算
-> （按本轮计、新轮清零）。`loop.py` 291 → **288 行**。专项测试 29 个
+> （按本轮计、新轮清零）。`loop.py` 291 → **288 行**。专项测试 33 个
 > （`tests/test_budget_wiring.py`，真实 `run_agent` 端到端 + CLI 配置优先级 + 恢复/分叉
-> 保留预算/价目表回归）；全套 1295 passed / 2 skipped。
+> 保留预算/价目表回归）；全套 1299 passed / 2 skipped。
 
 ## 一、目标
 

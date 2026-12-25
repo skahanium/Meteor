@@ -13,9 +13,12 @@ import pytest
 from meteor.agent import AgentHandle, run_agent
 from meteor.agent.budget import (
     DEFAULT_TRUNCATION_THRESHOLD,
+    BudgetStop,
     PriceTable,
     check_stop,
+    check_stop_detail,
     count_consecutive_truncations,
+    finish_budget_stop,
     project_budget,
 )
 from meteor.app.cli import async_main, build_parser, create_agent
@@ -95,6 +98,24 @@ def _make_agent(
         tools=create_builtin_registry(),
         prices=prices,
     )
+
+
+class _MinimalAgent:
+    """满足 ``check_stop_detail`` 协议的最小智能体（不依赖真实 AgentHandle 的模型/工具）。"""
+
+    id = "root"
+    parent_id: str | None = None
+
+    def __init__(self, log: InMemoryLog, spec: AgentSpec) -> None:
+        self._log = log
+        self.spec = spec
+
+    @property
+    def log(self) -> InMemoryLog:
+        return self._log
+
+    def record(self, event: Any) -> Any:
+        return self._log.append(event)
 
 
 def _usage(prompt: int, completion: int, *, cached: int = 0, creation: int = 0) -> dict[str, Any]:
@@ -449,7 +470,7 @@ class TestLoopBudgetEndToEnd:
         )
         assert validate_log(agent.log.all_events()) == []
 
-    async def test_max_cost_requires_complete_price_table(self, tmp_path: Path) -> None:
+    async def test_max_cost_without_price_table_is_inactive(self, tmp_path: Path) -> None:
         """无价目表（或缺价项）时 max_cost 不生效，不硬算钱。"""
         script = parse_replies([{"text": "没配价目表", "usage": COST_USAGE}])
         with FakeModel(script) as fake:
@@ -640,21 +661,7 @@ class TestCheckStopUnit:
             budget=Budget(max_steps=5, max_tokens=100),
         )
 
-        class _MinimalAgent:
-            id = "root"
-            parent_id: str | None = None
-
-            def __init__(self) -> None:
-                self.spec = spec
-
-            @property
-            def log(self) -> InMemoryLog:
-                return log
-
-            def record(self, event: Any) -> Any:
-                return log.append(event)
-
-        agent = _MinimalAgent()
+        agent = _MinimalAgent(log, spec)
         assert check_stop(agent, 0, Usage(), log, None) is None
         log.append(
             AssistantMessageEvent(
@@ -665,6 +672,73 @@ class TestCheckStopUnit:
             )
         )
         assert check_stop(agent, 1, Usage(), log, None) == "max_tokens"
+
+    def test_check_stop_detail_adds_only_unrecorded_turn_delta(self) -> None:
+        """调用方传入尚未落账的本轮用量时，只把差额加进会话账本（不把会话总量当本轮）。"""
+        log = InMemoryLog()
+        log.append(TurnStartedEvent(agent_id="root", turn_id="t1"))
+        log.append(
+            AssistantMessageEvent(
+                agent_id="root",
+                message=Message.assistant("上一轮答"),
+                finish_reason="stop",
+                usage=Usage(prompt_tokens=40, completion_tokens=20, total_tokens=60),
+            )
+        )
+        log.append(TurnFinishedEvent(agent_id="root", turn_id="t1", finish_reason="stop"))
+        log.append(TurnStartedEvent(agent_id="root", turn_id="t2"))
+        spec = AgentSpec(
+            name="root",
+            model="m",
+            boundary=Boundary(workspace=Path(".")),
+            budget=Budget(max_steps=5, max_tokens=120),
+        )
+
+        agent = _MinimalAgent(log, spec)
+        # 上一轮 60 + 本轮尚未落账的 60 = 120，达到上限应触发且 used 是会话总量 120
+        stop = check_stop_detail(
+            agent, 1, Usage(prompt_tokens=40, completion_tokens=20, total_tokens=60), log, None
+        )
+        assert stop is not None
+        assert (stop.limit, stop.used, stop.limit_value) == ("max_tokens", 120, 120)
+
+    def test_max_steps_does_not_trigger_when_final_step_answers(self) -> None:
+        """max_steps 只在还需要下一步时触发：恰好用满最后一步并答完不算触顶。"""
+        log = InMemoryLog()
+        log.append(TurnStartedEvent(agent_id="root", turn_id="t1"))
+        log.append(
+            AssistantMessageEvent(
+                agent_id="root",
+                message=Message.assistant("答完"),
+                finish_reason="stop",
+            )
+        )
+        spec = AgentSpec(
+            name="root",
+            model="m",
+            boundary=Boundary(workspace=Path(".")),
+            budget=Budget(max_steps=1),
+        )
+
+        agent = _MinimalAgent(log, spec)
+        assert check_stop_detail(agent, 1, Usage(), log, None) is None
+
+    def test_finish_budget_stop_without_turn_assistant_returns_empty_text(self) -> None:
+        log = InMemoryLog()
+        log.append(TurnStartedEvent(agent_id="root", turn_id="t1"))
+        log.append(TurnFinishedEvent(agent_id="root", turn_id="t1", finish_reason="stop"))
+        log.append(TurnStartedEvent(agent_id="root", turn_id="t2"))
+        spec = AgentSpec(
+            name="root",
+            model="m",
+            boundary=Boundary(workspace=Path(".")),
+            budget=Budget(max_steps=1),
+        )
+
+        agent = _MinimalAgent(log, spec)
+        stop = BudgetStop(limit="max_steps", used=1, limit_value=1)
+        assert finish_budget_stop(agent, stop) == ""
+        assert any(isinstance(e, BudgetExhaustedEvent) for e in log.all_events())
 
     def test_ledger_projection_has_no_hidden_state(self) -> None:
         log = InMemoryLog()
@@ -999,6 +1073,23 @@ class TestCliBudgetFlags:
 
 
 class TestNoRegressionDefaultBehavior:
+    async def test_max_steps_one_does_not_trigger_when_loop_finishes_in_one_step(
+        self, tmp_path: Path
+    ) -> None:
+        script = parse_replies([{"text": "一步答完"}])
+        with FakeModel(script) as fake:
+            async with ChatCompletionsProvider(base_url=fake.base_url) as provider:
+                agent = _make_agent(tmp_path, provider, budget=Budget(max_steps=1))
+                agent.add_user_message("问")
+                result = await run_agent(agent)
+
+        assert result.steps == 1
+        assert result.finish_reason == "stop"
+        assert result.text == "一步答完"
+        assert not any(
+            isinstance(e, BudgetExhaustedEvent) for e in agent.log.events_for("root")
+        )
+
     async def test_default_budget_does_not_stop_normal_loop(self, tmp_path: Path) -> None:
         script = parse_replies([{"text": "普通回答", "usage": _usage(1000, 100)}])
         with FakeModel(script) as fake:

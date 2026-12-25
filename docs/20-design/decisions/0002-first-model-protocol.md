@@ -35,7 +35,10 @@ usage 字段的名字都不一样。Meteor 的 `model/` 层只能先实现一家
 2. **缓存亲和与显式缓存拆分**：
    - `ModelRequest` 携带可选 `cache_key`（会话/智能体亲和标识）和 `cache_breakpoints`（为未来接入 Anthropic 等显式断点厂商留位）；
    - 适配器统一把 DeepSeek 的 `prompt_cache_hit_tokens` / `prompt_cache_miss_tokens`
-     以及标准 `prompt_tokens_details.cached_tokens` 归一化到内部 `Usage` 结构。
+     以及标准 `prompt_tokens_details.cached_tokens` 归一化到内部 `Usage` 结构；
+     **口径（M5-5 核实）**：DeepSeek 的 `prompt_cache_miss_tokens` 是"未命中缓存"
+     （计入 `uncached_tokens = prompt_tokens - cached_tokens`），不是"缓存创建"，
+     不映射到 `cache_creation_tokens`（后者只认 `cache_creation_input_tokens`）。
 3. **Harness 提示角色由适配器映射**：
    - 日志内部统一记为 `role="harness"`（如仪表盘、活锁提醒）；
    - 适配器按后端支持情况稳定映射（如 `developer` 或带 `[harness]` 前缀的 `user`），

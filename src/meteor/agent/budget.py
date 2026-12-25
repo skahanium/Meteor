@@ -145,6 +145,26 @@ class BudgetLedger:
         return self.usage.total_tokens
 
 
+def _sum_usage(events: Iterable[LogEvent]) -> Usage:
+    """累计一段事件里所有 ``AssistantMessageEvent.usage``。"""
+    usage = Usage()
+    for event in events:
+        if isinstance(event, AssistantMessageEvent):
+            usage = usage + event.usage
+    return usage
+
+
+def _usage_delta(new: Usage, old: Usage) -> Usage:
+    """两个累计用量的差（逐字段不小于 0）。"""
+    return Usage(
+        prompt_tokens=max(0, new.prompt_tokens - old.prompt_tokens),
+        completion_tokens=max(0, new.completion_tokens - old.completion_tokens),
+        total_tokens=max(0, new.total_tokens - old.total_tokens),
+        cached_tokens=max(0, new.cached_tokens - old.cached_tokens),
+        cache_creation_tokens=max(0, new.cache_creation_tokens - old.cache_creation_tokens),
+    )
+
+
 def _project_from_events(
     events: Iterable[LogEvent], *, prices: PriceTable | None
 ) -> BudgetLedger:
@@ -264,11 +284,12 @@ def stop_reason(
     return None if stop is None else stop.limit
 
 
-def _last_assistant(events: tuple[LogEvent, ...]) -> AssistantMessageEvent | None:
-    for event in reversed(events):
+def _last_assistant(events: Iterable[LogEvent]) -> AssistantMessageEvent | None:
+    found: AssistantMessageEvent | None = None
+    for event in events:
         if isinstance(event, AssistantMessageEvent):
-            return event
-    return None
+            found = event
+    return found
 
 
 def _turn_events(events: Iterable[LogEvent]) -> list[LogEvent]:
@@ -326,20 +347,32 @@ def check_stop_detail(
     ``turn_usage`` 用于在调用方传入的事件快照还没包含当前步时兜底。
     """
     agent_events = _agent_events(agent, events)
+    turn_events = _turn_events(agent_events)
     ledger = _project_from_events(agent_events, prices=prices)
-    if turn_usage.total_tokens > ledger.usage.total_tokens:
-        # 调用方传入的事件快照还没包含当前步时兜底；正常循环里当前助手事件已先记账，
-        # 会话累计 ≥ 本轮累计，不会触发替换。
-        ledger = replace(ledger, usage=turn_usage, cost=cost_of(turn_usage, prices))
+    recorded_turn_usage = _sum_usage(turn_events)
+    delta = _usage_delta(turn_usage, recorded_turn_usage)
+    if any(
+        (
+            delta.prompt_tokens,
+            delta.completion_tokens,
+            delta.total_tokens,
+            delta.cached_tokens,
+            delta.cache_creation_tokens,
+        )
+    ):
+        # 调用方传入的事件快照还没包含当前步时，只把"本轮尚未落账的差额"补进会话账本；
+        # 正常循环里当前助手事件已先记账，差额为 0，不会改动账本。
+        usage = ledger.usage + delta
+        ledger = replace(ledger, usage=usage, cost=cost_of(usage, prices))
 
-    last_assistant = _last_assistant(agent_events)
-    needs_next_step = last_assistant is None or (
-        bool(last_assistant.message.tool_calls)
-        or last_assistant.finish_reason == "length"
-    )
+    last_assistant = _last_assistant(turn_events)
     pending_tools = _has_pending_tool_calls(agent_events, last_assistant)
-    # max_steps 保持既有契约：最后一步的工具先执行完，回到循环开头再停；
-    # 模型恰好用满最后一步并正常答完时不算触顶（needs_next_step 为假）。
+    # max_steps 保持既有契约（每轮）：
+    # * 本轮还没有助手回复（循环开头）→ 检查；
+    # * 最后一条助手回复带工具调用且已配对（工具已执行完，回到循环开头）→ 检查；
+    # * 工具调用尚未配对（刚落账、待执行）→ 不在这里停（工具先执行完）；
+    # * 最后一条助手回复是普通文本（或无工具调用的截断）→ 让循环按原逻辑收尾。
+    needs_next_step = last_assistant is None or bool(last_assistant.message.tool_calls)
     return _stop_detail(
         ledger,
         agent.spec.budget,

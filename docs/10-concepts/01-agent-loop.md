@@ -109,15 +109,15 @@ Meteor 的循环遵循三条：
 2. **写成"运行一个智能体"的函数**：智能体的身份、工具、边界、预算都是参数（原则 6）；
 3. **循环只调接口**：重试、压缩、权限、截断都在别的模块。
 
-M1 已实现（`src/meteor/agent/loop.py`，280 行），骨架如下：
+M1 已实现；M5-6 把预算判定外提到 `agent/budget.py`（`loop.py` 现 288 行），骨架如下：
 
 ```python
 async def run_agent(agent: AgentHandle, *, turn_id: str | None = None) -> RunResult:
     while True:
         if agent.cancel.is_cancelled:                  # 协作取消：体面收尾
             return _finish(agent, ..., cancelled_reason=...)
-        if budget_stop := _check_budget(agent, steps, usage):
-            return _finish(agent, ..., budget_stop, ...)   # 步数 / token 上限
+        if stop := check_stop_detail(agent, steps, usage, log, prices):
+            return _finish(agent, ..., stop.limit, ...)    # 步数 / token / 成本 / 截断
         request = agent.assembler.assemble(agent.log, agent.id, agent.spec, tool_specs)
         reply_msg, finish_reason, step_usage = await _stream_reply(agent, request)
         agent.record(AssistantMessageEvent(...))        # 先记账，再处理

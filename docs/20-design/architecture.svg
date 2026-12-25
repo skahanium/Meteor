@@ -33,7 +33,7 @@
     <rect x="70" y="252" width="720" height="70" rx="8" fill="#dafbe1" stroke="#4ac26b" stroke-width="1.5"/>
     <text x="92" y="280" font-size="15" font-weight="600" fill="#1a7f37">循环层　agent/loop</text>
     <text x="768" y="280" text-anchor="end" font-size="12" fill="#57606a">核心 · 一屏读完</text>
-    <text x="92" y="304" font-size="12.5" fill="#1f2328">run_agent（280 行）：调模型 → 执行工具 → 再调</text>
+    <text x="92" y="304" font-size="12.5" fill="#1f2328">run_agent（≤ 300 行）：调模型 → 执行工具 → 再调</text>
 
     <!-- 三个并列模块 -->
     <rect x="70" y="337" width="230" height="96" rx="8" fill="#fff8c5" stroke="#d4a72c" stroke-width="1.5"/>
