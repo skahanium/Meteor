@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import os
 import tempfile
 from pathlib import Path
@@ -128,7 +129,8 @@ def _apply_edit(
     new_content = original.replace(old, new) if replace_all else (
         original[: matches[0]] + new + original[matches[0] + len(old):]
     )
-    encoded = len(new_content.encode("utf-8"))
+    new_bytes = new_content.encode("utf-8")
+    encoded = len(new_bytes)
     if encoded > MAX_WRITE_BYTES:
         return (
             f"错误：编辑后的内容 {encoded} 字节超过上限 {MAX_WRITE_BYTES} 字节，未写入。",
@@ -183,6 +185,8 @@ def _apply_edit(
         "bytes_after": target.stat().st_size,
         # edit_file 只能编辑已存在的文件：补齐与 write_file 一致的 created 形状。
         "created": False,
+        # 写进去的内容指纹：撤销前比对"文件还是不是这次编辑的结果"。
+        "sha256_after": hashlib.sha256(new_bytes).hexdigest(),
     }
     if snapshot is not None:
         metadata["snapshot_ref"] = snapshot.ref

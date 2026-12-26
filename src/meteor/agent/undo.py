@@ -8,6 +8,10 @@
   快照缺失或单项失败都跳过并报告，**不中断其余项**；
 * **不静默丢改动**：``until_seq`` 撤销时，如果同一路径上还有更晚的、不在撤销范围内
   的写，还原前像会把那次写覆盖掉——这种目标**跳过并说明**，不替用户做决定；
+* **不覆盖之后的改动**：每次写入都在 ``SideEffectEvent.sha256_after`` 里记下写进文件的
+  内容指纹。还原之前先比对文件现在的内容——还是这份内容才还原；被改过、被删除、
+  变成了符号链接或目录，就**不动它并报告**（进 ``conflicted``）。旧日志没有指纹，
+  无从比对，保持原来的行为；
 * **历史只追加**：撤销不改写日志前缀，调用方只追加一条 ``UndoEvent``；
   读源日志必须走 ``read_events_readonly``（``FileSessionLog`` 打开会修尾）。
 
@@ -29,6 +33,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
+import hashlib
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -80,6 +85,8 @@ class UndoTarget:
     bytes_before: int | None = None
     reason: str = ""
     """不可逆 / 跳过原因；可还原目标为空串。"""
+    sha256_after: str | None = None
+    """这次写入写进文件的内容指纹；``None`` 表示日志里没有（旧日志），撤销时不做比对。"""
 
 
 @dataclass(frozen=True)
@@ -117,6 +124,8 @@ class UndoOutcome:
     paths: tuple[Path, ...]
     ran_by: str
     reason: str
+    conflicted: tuple[UndoTarget, ...] = ()
+    """文件在写入之后被改动过、因此**没有动**的目标（同时列在 ``skipped`` 里）。"""
     event: UndoEvent | None = None
     """已追加的 ``UndoEvent``（``apply_undo`` 单独调用时为 ``None``）。"""
 
@@ -196,6 +205,7 @@ def _target_from_effect(
         existed=existed,
         bytes_before=bytes_before,
         reason=reason,
+        sha256_after=effect.sha256_after or None,
     )
 
 
@@ -340,29 +350,76 @@ def _delete_restored_absent(path: Path) -> None:
         path.unlink()
 
 
-def _restore_one(store: SnapshotStore | None, target: UndoTarget) -> str | None:
-    """还原一项；成功返回 ``None``，失败返回可读错误。"""
+@dataclass(frozen=True)
+class _RestoreProblem:
+    """一项没还原成的原因：``conflict`` 为真是"文件在写入之后变过，故意不动"，否则是失败。"""
+
+    conflict: bool
+    message: str
+
+
+def _sha256_of_file(path: Path) -> str:
+    """流式计算文件内容的 SHA-256（文件可能很大，不整个读进内存）。"""
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _conflict(target: UndoTarget, path: Path) -> _RestoreProblem | None:
+    """文件还是这次写入留下的样子吗？不是就不能动它。
+
+    撤销会把前像写回去——如果用户（或别的程序）在写入之后改过这个文件，还原等于
+    悄悄抹掉后来的改动。所以先比对内容指纹；读文件失败按失败处理（不是冲突）。
+    """
+    if target.sha256_after is None:
+        return None  # 旧日志没有内容指纹：无从比对，保持原来的行为
+    if path.is_symlink():
+        return _RestoreProblem(True, "路径在写入之后被替换成了符号链接，未还原以免写到别处")
+    if path.is_dir():
+        return _RestoreProblem(True, "路径在写入之后变成了目录，未还原")
+    if not path.exists():
+        if target.existed is False:
+            return None  # 这次写入新建的文件已经被删掉：正是撤销要达到的状态
+        return _RestoreProblem(True, "文件在写入之后已被删除，未还原以免抹掉这一变化")
+    try:
+        current = _sha256_of_file(path)
+    except OSError as exc:
+        return _RestoreProblem(False, f"{type(exc).__name__}: {exc}")
+    if current != target.sha256_after:
+        return _RestoreProblem(
+            True, "文件在写入之后被改动过（当前内容与这次写入的结果不一致），未还原以免覆盖新的改动"
+        )
+    return None
+
+
+def _restore_one(store: SnapshotStore | None, target: UndoTarget) -> _RestoreProblem | None:
+    """还原一项；成功返回 ``None``，否则返回原因（区分冲突与失败）。"""
     if store is None:
-        return "没有可用的快照存储"
+        return _RestoreProblem(False, "没有可用的快照存储")
     ref = target.snapshot_ref
     if not ref:
-        return "缺少 snapshot_ref"
+        return _RestoreProblem(False, "缺少 snapshot_ref")
     if not store.exists(ref):
-        return "快照缺失或已被清理"
+        return _RestoreProblem(False, "快照缺失或已被清理")
     try:
         original = store.original_path(ref)
     except SnapshotError as exc:
-        return str(exc)
+        return _RestoreProblem(False, str(exc))
     if target.path is not None and original != target.path:
-        return (
-            f"快照目标路径与日志不一致（清单：{original}，日志：{target.path}）"
+        return _RestoreProblem(
+            False, f"快照目标路径与日志不一致（清单：{original}，日志：{target.path}）"
         )
+    problem = _conflict(target, original)
+    if problem is not None:
+        return problem
     try:
         info = store.restore(ref)
         if not info.existed:
             _delete_restored_absent(original)
     except (SnapshotError, OSError) as exc:
-        return f"{type(exc).__name__}: {exc}"
+        return _RestoreProblem(False, f"{type(exc).__name__}: {exc}")
     return None
 
 
@@ -380,19 +437,26 @@ def apply_undo(
         ran_by: 谁发起撤销（写进 ``UndoOutcome.ran_by`` 供展示/审计）。
 
     Returns:
-        ``UndoOutcome``：成功项、跳过项（规划跳过 + 还原失败）、失败明细与路径。
+        ``UndoOutcome``：成功项、跳过项（规划跳过 + 冲突 + 还原失败）、冲突明细、
+        失败明细与路径。
     """
     restored: list[UndoTarget] = []
     failed: list[UndoFailure] = []
+    conflicted: list[UndoTarget] = []
     skipped: list[UndoTarget] = list(plan.skipped)
 
     for target in _ordered_for_restore(store, plan.restorable):
-        error = _restore_one(store, target)
-        if error is None:
+        problem = _restore_one(store, target)
+        if problem is None:
             restored.append(target)
+        elif problem.conflict:
+            # 文件在写入之后被改动过：不动它，如实报告。这不是"还原失败"。
+            kept = replace(target, reason=problem.message)
+            conflicted.append(kept)
+            skipped.append(kept)
         else:
-            failed.append(UndoFailure(target=target, error=error))
-            skipped.append(replace(target, reason=f"还原失败：{error}"))
+            failed.append(UndoFailure(target=target, error=problem.message))
+            skipped.append(replace(target, reason=f"还原失败：{problem.message}"))
 
     # 跳过项按序号逆序给出（最新在前），去重且确定性。
     deduped_skipped: dict[int, UndoTarget] = {}
@@ -405,6 +469,7 @@ def apply_undo(
         restored=tuple(restored),
         skipped=skipped_tuple,
         failed=tuple(failed),
+        conflicted=tuple(conflicted),
         paths=plan.paths,
         ran_by=ran_by,
         reason=default_undo_reason(
@@ -463,29 +528,47 @@ def _ordered_for_restore(
 
 
 def undo_notice(outcome: UndoOutcome) -> str | None:
-    """撤销之后给模型看的提示文本；没有实际改动（无可还原项）时返回 ``None``。
+    """撤销之后给模型看的提示文本；没有任何可撤销的目标时返回 ``None``。
 
     撤销改的是磁盘，而模型的上下文里还留着"我写过这个文件"的工具结果。不告诉
-    它，它就会基于已经不存在的文件内容继续工作。提示走 ``HarnessMessageEvent``
-    追加在末尾（与活锁提示同款，不打掉前缀缓存），由调用方负责落日志。
+    它，它就会基于已经不存在的文件内容继续工作。有目标因为"文件在写入之后被改动过"
+    而没有还原时同样要告诉它：用户想撤销这次写入，而文件已经不是模型写的那份了。
+    提示走 ``HarnessMessageEvent`` 追加在末尾（与活锁提示同款，不打掉前缀缓存），
+    由调用方负责落日志。
     """
-    if not outcome.restored:
+    if not outcome.restored and not outcome.conflicted:
         return None
     lines: list[str] = []
-    for target in outcome.restored[:_NOTICE_PATH_LIMIT]:
-        if target.path is None:
-            continue
-        if target.existed:
-            lines.append(f"- {target.path} 已还原为那次写入之前的内容")
-        else:
-            lines.append(f"- {target.path} 是被撤销的那次写入新建的文件，现已删除")
-    if len(outcome.restored) > _NOTICE_PATH_LIMIT:
-        lines.append(f"- ……另有 {len(outcome.restored) - _NOTICE_PATH_LIMIT} 项，见撤销记录")
-    return (
-        f"[harness] 刚执行了撤销：{len(outcome.restored)} 项文件写入已被还原，磁盘内容已改变。\n"
-        + "\n".join(lines)
-        + "\n请以磁盘上的当前内容为准；需要时重新读取文件，不要假设此前的写入仍然有效。"
-    )
+    if outcome.restored:
+        lines.append(
+            f"[harness] 刚执行了撤销：{len(outcome.restored)} 项文件写入已被还原，"
+            + "磁盘内容已改变。"
+        )
+        for target in outcome.restored[:_NOTICE_PATH_LIMIT]:
+            if target.path is None:
+                continue
+            if target.existed:
+                lines.append(f"- {target.path} 已还原为那次写入之前的内容")
+            else:
+                lines.append(f"- {target.path} 是被撤销的那次写入新建的文件，现已删除")
+        if len(outcome.restored) > _NOTICE_PATH_LIMIT:
+            lines.append(f"- ……另有 {len(outcome.restored) - _NOTICE_PATH_LIMIT} 项，见撤销记录")
+    else:
+        lines.append("[harness] 刚执行了撤销，但没有文件被还原。")
+    kept = [target.path for target in outcome.conflicted if target.path is not None]
+    if kept:
+        lines.append(
+            f"- {len(kept)} 项没有还原（文件在写入之后被改动过，保持现状）："
+            + "、".join(str(path) for path in kept[:_NOTICE_PATH_LIMIT])
+        )
+    if kept:
+        lines.append(
+            "请以磁盘上的当前内容为准；需要时重新读取文件。"
+            + "没有还原的那些路径仍是写入后的内容（可能还叠加了之后的改动）。"
+        )
+    else:
+        lines.append("请以磁盘上的当前内容为准；需要时重新读取文件，不要假设此前的写入仍然有效。")
+    return "\n".join(lines)
 
 
 def describe_undo_outcome(outcome: UndoOutcome) -> str:
@@ -499,7 +582,7 @@ def describe_undo_outcome(outcome: UndoOutcome) -> str:
     for target in outcome.restored:
         display = target.path if target.path is not None else target.target
         lines.append(f"  还原 seq={target.seq} {target.tool_name} {display}")
-    for target in outcome.plan.skipped:
+    for target in (*outcome.plan.skipped, *outcome.conflicted):
         display = ""
         if target.path is not None:
             display = f" {target.path}"

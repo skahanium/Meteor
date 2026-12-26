@@ -217,6 +217,7 @@ class AgentHandle:
             restored=outcome.restored,
             skipped=outcome.skipped,
             failed=outcome.failed,
+            conflicted=outcome.conflicted,
             paths=outcome.paths,
             ran_by=outcome.ran_by,
             reason=why,

@@ -565,12 +565,14 @@ def _record_side_effect(
         return
     action = tool.access.action
     metadata = result.metadata or {}
+    sha256_after = ""  # 只有文件写操作有"写入后的内容指纹"
     if action == "write":
         kind = "file_edit" if tool.name == "edit_file" else "file_write"
         target_value = metadata.get("path", "")
         target = str(target_value) if target_value else next(
             (str(args[name]) for name in tool.access.path_args if name in args), ""
         )
+        sha256_after = _sha256_after_from_metadata(metadata)
         snapshot = _snapshot_from_metadata(metadata, ctx.snapshot_store)
         if snapshot is not None:
             path, ref, existed, bytes_before = snapshot
@@ -593,6 +595,7 @@ def _record_side_effect(
                     target=target,
                     reversible=True,
                     snapshot_ref=ref,
+                    sha256_after=sha256_after,
                 )
             )
             return
@@ -609,8 +612,19 @@ def _record_side_effect(
             kind=kind,  # type: ignore[arg-type]
             target=target,
             reversible=False,
+            sha256_after=sha256_after,
         )
     )
+
+
+def _sha256_after_from_metadata(metadata: dict[str, Any]) -> str:
+    """取工具自述的"写入后内容指纹"；不是 64 位十六进制就当没有（不采信自述）。"""
+    value = metadata.get("sha256_after")
+    if not isinstance(value, str) or len(value) != 64:
+        return ""
+    if any(ch not in "0123456789abcdef" for ch in value):
+        return ""
+    return value
 
 
 def _snapshot_from_metadata(

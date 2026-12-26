@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import os
 import tempfile
 from pathlib import Path
@@ -153,7 +154,8 @@ async def _execute(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
     raw_path = str(args["path"])
     content = str(args["content"])
 
-    encoded_bytes = len(content.encode("utf-8"))
+    encoded = content.encode("utf-8")
+    encoded_bytes = len(encoded)
     if encoded_bytes > MAX_WRITE_BYTES:
         return ToolResult(
             content=(
@@ -210,6 +212,8 @@ async def _execute(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
         "bytes_before": before,
         "bytes_after": after,
         "created": created,
+        # 写进去的内容指纹：撤销前比对"文件还是不是这次写入的结果"。
+        "sha256_after": hashlib.sha256(encoded).hexdigest(),
     }
     if snapshot is not None:
         metadata["snapshot_ref"] = snapshot.ref

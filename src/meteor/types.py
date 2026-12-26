@@ -572,6 +572,10 @@ class SideEffectEvent(BaseEvent):
     M5 起，只有确实存了写前快照（``snapshot_ref`` 非空）的写才记 ``reversible=True``；
     ``bash`` 的 ``process_spawn`` 没有路径、无法做单文件快照，仍然如实记 ``False``。
 
+    ``sha256_after`` 是这次写入**写进文件的内容**的 SHA-256（十六进制）。撤销前先比对
+    文件现在的内容：还是这份内容才还原，否则说明有人在写入之后改过它——不还原、
+    不覆盖。旧日志没有这个字段，解码为空串（撤销时不做比对）。
+
     本事件**不投影进模型上下文**——审计数据不是上下文。
     """
 
@@ -583,6 +587,7 @@ class SideEffectEvent(BaseEvent):
     target: str
     reversible: bool = False
     snapshot_ref: str | None = None
+    sha256_after: str = ""
 
     def __post_init__(self) -> None:
         if self.reversible and not self.snapshot_ref:
@@ -1119,6 +1124,15 @@ def event_from_dict(row: Any) -> LogEvent:
                 + f"实际为 {type(snapshot_ref).__name__}"
             )
         kwargs["snapshot_ref"] = snapshot_ref
+        sha256_after = row.get("sha256_after", "")
+        if not isinstance(sha256_after, str) or (
+            sha256_after and not _is_sha256_hex(sha256_after)
+        ):
+            raise ValueError(
+                f"事件 {raw_type!r} 的字段 'sha256_after' 必须是 64 位小写十六进制或空串，"
+                + f"实际为 {sha256_after!r}"
+            )
+        kwargs["sha256_after"] = sha256_after
     elif cls is ContextMarkedEvent:
         kwargs["target_seq"] = _require_int(row, "target_seq", raw_type)
         kwargs["kind"] = _require_choice(
@@ -1229,6 +1243,11 @@ def _require(row: dict[str, Any], name: str, raw_type: str) -> Any:
     if name not in row:
         raise ValueError(f"事件 {raw_type!r} 缺少必填字段 {name!r}")
     return row[name]
+
+
+def _is_sha256_hex(value: str) -> bool:
+    """是否是 SHA-256 的十六进制形式（64 位小写）。"""
+    return len(value) == 64 and all(ch in "0123456789abcdef" for ch in value)
 
 
 def _require_str(row: dict[str, Any], name: str, where: str) -> str:
