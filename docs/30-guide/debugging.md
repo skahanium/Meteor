@@ -61,8 +61,10 @@ pdm run python -m meteor.testing.capture /tmp/captures.jsonl
 |---|---|
 | 一次调用变慢、像是重试了 | `model_attempt` 的 `attempt` / `delay_ms` / `error_kind` / `status_code`：第几次尝试、退避等了多久、上次失败是什么 |
 | 换成了别的模型回答 | `model_degraded` 的 `from_model` / `to_model` / `reason` / `attempts`：降级目标、原因与主模型尝试次数 |
-| 401/403/404 立刻失败，没有重试 | 预期行为：不在 `retry_on_status` 的状态码不重试；检查 `Config.retry_max_attempts`（默认 3，1 即关闭） |
-| 429 没有按 `Retry-After` 等待 | 检查错误对象的 `header("Retry-After")`（大小写不敏感）；`respect_retry_after` 默认开启 |
+| 401/403/404 立刻失败，没有重试 | 预期行为：不在 `retry_on_status` 的状态码不重试；检查 `Config.retry_max_attempts`（默认 3，1 即关闭）。配置了备用模型时仍会**降级试一次**（备用端点可以是别的 Key / 端点） |
+| 5xx 的某个码没有重试 | 预期不会发生：默认清单是 408、429 与**全部** 5xx；自定义 `RetryPolicy.retry_on_status` 只在 Python 层可配 |
+| 429 没有按 `Retry-After` 等待 | 检查错误对象的 `header("Retry-After")`（大小写不敏感）；`respect_retry_after` 默认开启。服务端给的值超过 `max_delay`（默认 30 秒）时按 `max_delay` 等待；`inf` / `nan` 这类非法值按"没有这个头"处理 |
+| 降级之后分不清哪次尝试是哪个模型 | 看 `model_attempt.model`：每次尝试带**实际请求**的模型名（旧日志没有这个字段，解码为空串） |
 | 已流出一段文本后断流，没有重试 | 预期行为：**零事件才重试**——已产出 delta 后重试会让前端看到重复文本 |
 | 取消后没有重试/降级 | 预期行为：`CancelError` / `asyncio.CancelledError` 原样透传，不消耗尝试次数 |
 | 想关掉重试 | `--retry-max-attempts 1`（或 `retry_max_attempts = 1`） |
@@ -161,9 +163,11 @@ DefaultContextAssembler()                          # 压缩后的请求
 | 现象 | 看哪里 / 配置 |
 |---|---|
 | 突然停下且 `finish_reason` 是 `max_steps` / `max_tokens` / `max_cost` / `consecutive_truncations` | `budget_exhausted` 的 `limit` / `used` / `limit_value`：哪个维度、用了多少、上限多少 |
-| 成本上限不生效 | 是否配了完整 `[pricing]`（`input` / `cached` / `cache_creation` / `output`，单位每百万 token）；缺任一档 `cost_of` 返回 `None`，`max_cost` 不触发（不报错） |
+| 成本上限不生效 | 是否配了完整 `[pricing]`（`input` / `cached` / `cache_creation` / `output`，单位每百万 token）；缺任一档 `cost_of` 返回 `None`，`max_cost` 不触发。设置了 `--max-cost` 却没有价目表时，启动会在 stderr 提示"成本上限不会生效" |
+| `--resume` 之后预算上限不见了 | 预期行为：预算不在 `session.json` 里，恢复会话以**本次启动的配置**为准；要保留上限就再次带上 `--max-tokens` / `--max-cost` |
 | 预算停止后 `RunResult.text` 不是空串 | 预期行为：保留本轮最后一条助手回复的正文（M5-6）；文本也仍在 `assistant_message` 事件里 |
-| 超限那一步的工具没执行，但日志里每个 `tool_call_id` 都有结果 | 预期行为：按原序配对的错误 `tool_result`（"预算耗尽"），保持零悬空；不会真的调用工具 |
+| `max_tokens` / `max_cost` 超限那一步的工具没执行，但日志里每个 `tool_call_id` 都有结果 | 预期行为：单步跨线即停，按原序配对的错误 `tool_result`（"预算耗尽"），保持零悬空；不会真的调用工具 |
+| `max_steps` 超限那一步的工具却执行了 | 预期行为：`max_steps` 是"步"的上限——超限那一步的工具会执行完，然后在下一次模型调用之前停下 |
 | `max_tokens` 为什么首轮没到上限、续写却停了 | `max_tokens` 是**会话累计**（从日志 `Usage` 重算）；`max_steps` 仍是**每轮** |
 | 连续截断为什么熔断 | 连续 3 次 `finish_reason="length"`（**拍的，待实测调整**）；中间任意一次成功会清零；新的一轮重新计数 |
 | 想调大/关闭预算 | `--max-steps` / `--max-tokens` / `--max-cost` 或 `config.toml` 对应项；`max_tokens`/`max_cost` 缺省不启用 |
@@ -177,7 +181,9 @@ DefaultContextAssembler()                          # 压缩后的请求
 | 取消后日志里 `agent_cancelled.reason` 是"SIGTERM" | 容器/服务停止信号，协作取消 |
 | 会话关闭后完整输出文件没了 | 预期行为：`SessionStartup.close()` 清空 `tmp/<session_id>/` 里的文件；中途取消不清 |
 | 恢复旧会话时多了一条 warnings | 旧 `<session>/tmp` 文件已迁移到 `<state_dir>/tmp/<session_id>/`；同名冲突或子目录/符号链接会保留旧文件并警告 |
-| `danger-full-access` 下读写会话日志/快照仍被拒 | 预期行为：它们通过 `constitutional_extra` 进入宪法层（`sessions/<id>/`、`snapshots/<id>/`） |
+| `danger-full-access` 下读写会话日志/快照仍被拒 | 预期行为：它们通过 `constitutional_extra` 进入宪法层（`sessions/<id>/`、`snapshots/<id>/`）。macOS 上换成大小写变体的路径（`SESSIONS/<id>/…`）同样被拒：包含判定按文件系统语义做大小写折叠 |
+| `bash` 里 `cat` 会话日志没有被拦 | 已知局限：`bash` 没有路径声明时是黑盒，宪法层看不到它要碰哪个文件；对 `bash` 的硬约束要靠 M6 的操作系统沙箱 |
+| 写文件报"目标文件超过写前快照上限"且目标未变 | 预期行为（M5 收尾）：被覆盖的旧文件超过 64 MiB（**拍的**）时不做前像、也拒绝写入；大文件请用 `bash`（不可逆）或先精简 |
 | 完整输出读不到但截断提示里有路径 | 路径应在 `<state_dir>/tmp/<session_id>/`（M5-8 起）；旧会话恢复时才在 `<session>/tmp`（迁移后移除） |
 | 纯文本回复被截断后没有结束本轮 | 预期行为：`finish_reason="length"`（即使无工具调用）不当作正常结束，继续下一步直至续写完成或连续截断熔断（3 次） |
 | 写文件报"无法创建写前快照"且目标未变 | 预期行为（M5-9 快照失败拒绝写）：检查 `<state_dir>/snapshots/<session_id>/` 是否存在/可写、是否被文件占用；此时不会记 `SnapshotEvent` / `SideEffectEvent` |
@@ -202,7 +208,10 @@ pdm run meteor --undo-last 2 --json             # 只输出一行 UndoEvent（�
 | 撤销报"快照元数据缺失/不一致" | 检查 `SideEffectEvent.snapshot_ref` 与 `SnapshotEvent.ref` 是否匹配；日志被手工改过时 `plan_undo` 会跳过而不是乱还原 |
 | 撤销报"日志尾部不完整"且源文件哈希不变 | 预期行为：离线撤销只走 `read_events_readonly`，不修尾部半行；先恢复会话或修复日志再撤销 |
 | 重复执行 `/undo` 或 `--undo-last` 没有效果 | 预期行为：已有 `UndoEvent` 记过的序号不再处理（幂等）；第二次只有一条"没有可撤销项"的 `UndoEvent` |
-| 撤销覆盖了这期间的新改动 | 已知局限：undo 是"按副作用逆序还原"，不是并发安全的事务回滚；提示里有目标路径 |
+| 撤销覆盖了这期间的新改动 | 已知局限：undo 是"按副作用逆序还原"，不是并发安全的事务回滚；提示里有目标路径（工具能识别的只有日志里的副作用，用户的手动改动会被前像覆盖） |
+| `--undo-to <seq>` 时某项进了 `skipped`，原因写着"更晚写入" | 预期行为：同一路径上还有不在撤销范围内的更晚的写，还原前像会把它覆盖掉，所以跳过并说明；想一起撤销就扩大范围或用 `--undo-last N` |
+| 撤销后下一条模型请求里多了一条 `[harness]` 消息 | 预期行为：撤销改了磁盘，harness 追加一条 `HarnessMessageEvent` 告诉模型哪些路径已还原；它追加在末尾，不打掉前缀缓存 |
+| 同一文件写了多次，撤销后内容不对 | M5 收尾已修：同一文件的前像按快照清单的**捕获链**逆序还原（`manifest.jsonl` 的 `prev_ref`），不再受并行调用记账顺序的影响 |
 | 想"回到第 N 步重新开始"对话 | 用 `--fork-at` / `ForkPoint.at_seq` + `fork_agent`（只读源日志前缀），不要改写历史 |
 
 ## 三、查会话恢复与分叉的问题

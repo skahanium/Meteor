@@ -29,7 +29,7 @@
 
 | 模块 | 职责 | 什么时候实现 |
 |---|---|---|
-| `types.py` | 词汇表：内容块、消息、模型请求、事件、智能体规格、边界、预算 | M1 |
+| `types.py` | 词汇表：内容块、消息、模型请求、事件、智能体规格、边界（`Boundary` / `SandboxMode`）、预算、价目表；纯数据、零行为，任何层都可依赖 | M1 起（M5 加事件、预算维度与价目表） |
 | `cancel.py` | 树形协作取消令牌（沿智能体树与工具任务向下传播） | M1 |
 | `config.py` | 配置加载：CLI > 环境变量 > TOML > 默认值（含预算与 `[pricing]` 价目表） | M1（M5 预算配置） |
 | `session.py` | 会话身份与目录约定（`SessionInfo`、`session.json`、`tmp/<id>` 临时目录与 `snapshots/<id>` 快照目录、旧路径迁移，工作区之外硬约束） | M2（临时目录 M4，M5-8 迁移与快照目录） |
@@ -42,10 +42,10 @@
 | `context/fork.py` | 分叉点解析（`ForkPoint`）与只读视图（`ForkView`）；`append()` 抛错——写视图等于改写历史 | M2 |
 | `model/` | `ModelProvider` 接口 + Chat Completions（DeepSeek）适配器；`retry.py` 重试/退避 + `fallback.py` 降级包装 | M1（M5 加固） |
 | `tools/` | 工具定义 + 执行管道：校验 → 权限 → 执行 → 截断 → 记录；内置最小原语；`snapshot.py` 提供写前快照存储（M5-9） | M1 起（M5 快照） |
-| `permission/` | 进程内判定器 + 规则集（allow / deny）+ 审批协议，失效即拒绝（**已落地**） | M3 |
-| `sandbox/` | 边界定义 + 沙箱提供者（三阶段）；M3 只做第 1 级收窄，第 2 级在 M6 | M3 起 |
+| `permission/` | 进程内判定器 + 规则集（allow / deny）+ 审批协议，失效即拒绝（**已落地**）；`paths.py` 的包含判定在 macOS 上按大小写不敏感比较 | M3 起（M5 修正路径比较） |
+| （第 1 级收窄）`tools/shell.py` | 轻层跨平台 Shell 提供者：窄模式只放行只读管道命令。操作系统级沙箱是第 2 级，M6 才做（ADR-0007）；目前**没有** `sandbox/` 目录 | M3 起 |
 | `agent/` | 智能体句柄、事件流、状态快照、核心循环、恢复（`restore_agent`）、分叉（`fork_agent`）、预算账本（`budget.py`）、中断清理（`cleanup.py`：登记簿 / spill 清理 / 未收尾 turn 兜底）、撤销（`undo.py`，M5-10）；M7 补齐树、委派、消息 | M1 起（M2 恢复/分叉，M5 预算/清理/快照与撤销，M7 完整） |
-| `app/` | CLI 入口、会话接线 `session_wiring.py`、JSON 模式、终端 REPL、共享取消辅助 `turn.py` | M1 起（M2 接线） |
+| `app/` | CLI 入口、会话接线 `session_wiring.py`（新建 / 恢复 / 分叉 / 离线撤销）、JSON 模式、终端 REPL（`banner.py` 横幅、`approver.py` 终端审批）、共享取消辅助 `turn.py`、`model_wiring.py`（模型栈：重试 / 降级包装并把尝试事件记到当前智能体）、`permissions.py`（宪法层接线：会话日志与快照目录） | M1 起（M2 接线，M3 审批，M5 模型栈与宪法层） |
 | `testing/` | 假模型服务器 + 抓包 + 重放；M4 的 2×2 压缩实验脚本（`compaction_experiment.py`，可复跑） | M0（M4 实验） |
 
 ## 三、三个关键接口
@@ -165,7 +165,7 @@ class AgentSpec:          # 一个智能体的"身份 + 能力"（静态声明�
     boundary: Boundary                # 它的能力边界（只能比父节点更窄）
     system_sections: tuple[SystemSection, ...]
     allowed_tools: tuple[str, ...] | None   # 可用工具名（None = 不收窄）
-    budget: Budget                    # 步数 / token 上限
+    budget: Budget                    # 每轮步数 / 会话累计 token / 会话累计成本（元）
     max_depth: int = 3
 
 @dataclass
@@ -247,7 +247,6 @@ src/meteor/
     rules.py         三维度规则集（只接受 allow / deny）
     engine.py        进程内判定器（宪法层硬编码）
     approval.py      审批协议与 DenyAllApprover
-  sandbox/          边界与沙箱提供者（M3 起）
   agent/            智能体
     handle.py       AgentHandle / RunResult（挂载清理登记簿）
     events.py       事件流与状态快照
@@ -259,11 +258,15 @@ src/meteor/
     recovery.py     从落盘日志重建句柄（restore_agent / RestoredAgent）
     fork.py         复制前缀建新分支（fork_agent / ForkedAgent）
   app/              前端
-    cli.py          命令行入口
-    session_wiring.py  新建 / 恢复 / 分叉的公开接线入口
+    cli.py          命令行入口（含 --undo-last / --undo-to 离线撤销）
+    session_wiring.py  新建 / 恢复 / 分叉 / 离线撤销的公开接线入口
     turn.py         共享的取消辅助：SIGINT/SIGTERM → 协作取消，二次 Ctrl-C 强制中断
     json_mode.py    JSON 模式消费者
-    repl.py         终端 REPL 消费者
+    repl.py         终端 REPL 消费者（/undo、/compact 等斜杠命令）
+    banner.py       REPL 启动横幅
+    approver.py     终端审批器
+    permissions.py  宪法层接线（会话日志与快照目录模型不可读写）
+    model_wiring.py 模型栈：重试 / 降级包装与 ModelAttemptEvent 记账
   testing/          假模型、抓包、重放（compaction_experiment.py 为 M4 实验脚本）
 tests/              测试
 docs/               文档

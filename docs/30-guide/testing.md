@@ -59,17 +59,17 @@ with FakeModel(script) as fake:              # 端口由操作系统分配
 
 用来测 harness 的容错。写作 `{"type": "fault", "fault": "<名字>"}`：
 
-| 故障 | 模拟什么 | 哪个阶段用 |
+| 故障 | 模拟什么 | 用来验证什么（M5 已落地） |
 |---|---|---|
-| `timeout` | 挂住不回，调用方必须自己超时放弃（`seconds` 可配） | M5 重试与超时 |
-| `http_error` | 返回指定状态码（`status`）、响应体（`body`）与响应头（`headers`） | M5 重试与退避 |
-| `empty_reply` | 200 但内容为空、也没有工具调用 | M5 空回复重试 |
-| `truncated` | `finish_reason=length` 且工具参数是残缺 JSON（`tool_name` / `arguments_raw` 可配） | M5 截断保护 |
-| `malformed_stream` | SSE 流里混入非 JSON 的垃圾行；`stream=False` 时返回 200 的非 JSON 响应体 | M5 流式解析容错 |
-| `stream_cut` | 流提前结束：先产出一个文本分片，然后不发 `finish_reason` 也不发 `[DONE]` 就关流 | M5 断流重试 / 已产出 delta 不重试 |
-| `empty_stream` | 空流：200 的 SSE 响应零 chunk 就关流 | M5 空流处理 |
-| `connection_reset` | 发完响应头与首个分片后连接被截断（`Content-Length` 不匹配） | M5 连接中断重试 |
-| `retry_after` | 429 + `Retry-After` 响应头（`status` / `headers` / `body` 可配，默认 `Retry-After: 1`） | M5 退避读取响应头 |
+| `timeout` | 挂住不回，调用方必须自己超时放弃（`seconds` 可配） | 超时后重试、重试耗尽后如实失败 |
+| `http_error` | 返回指定状态码（`status`）、响应体（`body`）与响应头（`headers`） | 5xx / 429 重试，401 / 404 不重试 |
+| `empty_reply` | 200 但内容为空、也没有工具调用 | 零事件的空回复按可重试处理 |
+| `truncated` | `finish_reason=length` 且工具参数是残缺 JSON（`tool_name` / `arguments_raw` 可配） | 整批工具不执行；连续截断熔断 |
+| `malformed_stream` | SSE 流里混入非 JSON 的垃圾行；`stream=False` 时返回 200 的非 JSON 响应体 | 流式解析错误在零事件时可重试 |
+| `stream_cut` | 流提前结束：先产出一个文本分片，然后不发 `finish_reason` 也不发 `[DONE]` 就关流 | 已产出 delta 后失败**不重试**（不出现重复文本） |
+| `empty_stream` | 空流：200 的 SSE 响应零 chunk 就关流 | 零事件失败按可重试处理 |
+| `connection_reset` | 发完响应头与首个分片后连接被截断（`Content-Length` 不匹配） | 连接中断后重试 |
+| `retry_after` | 429 + `Retry-After` 响应头（`status` / `headers` / `body` 可配，默认 `Retry-After: 1`） | 按 `Retry-After` 等待（夹到 `max_delay`） |
 
 `empty_reply` / `truncated` / `malformed_stream` 会遵循请求的 `stream` 标志
 （`stream=True` 时走真实 SSE 分片返回），可直接测试流式循环的空回复重试与截断保护。
@@ -161,7 +161,8 @@ pdm run python -m meteor.testing.capture /tmp/captures.jsonl
 | 假模型集成测试 | 模型适配器、核心循环 `run_agent`、双前端（JSON / REPL） | 假模型 |
 | 真实模型冒烟测试 | `tests/test_deepseek_smoke.py`（`deepseek-chat` / `deepseek-reasoner`） | 需要 `DEEPSEEK_API_KEY`，**默认跳过** |
 
-写测试时优先考虑纯函数层与假模型集成层——它们在 5 秒内全量跑完且零成本。
+写测试时优先考虑纯函数层与假模型集成层——它们零成本、可离线复跑；
+M5 收尾时全套（1594 条）在本机约 18 秒跑完，其中大部分是假模型集成测试。
 
 ## 复跑 M4 的 2×2 压缩实验
 
@@ -190,6 +191,9 @@ pdm run python -m meteor.testing.compaction_experiment --cell C --task T3 --json
 | `tests/test_snapshot.py` | M5-9 写前快照：逐字节前像、`existed=False`、失败/取消回滚与拒写、管道 `SnapshotEvent`/`reversible` 记账、宪法层不可读写、真实循环端到端 |
 | `tests/test_undo.py` | M5-10 撤销核心：`plan_undo` 逆序/窗口/幂等/配对、`apply_undo` 还原与失败隔离、只追加 `UndoEvent`、确定性守卫 |
 | `tests/test_undo_end_to_end.py` | M5-10 撤销端到端：多步写逐字节还原、不可逆跳过、日志前缀不变、CLI/REPL、缺失快照与脏日志、分叉回归 |
+| `tests/test_m5_fault_injection.py` | M5-11 故障注入矩阵：重试耗尽、已产出增量后失败不重试、取消与重试竞争、全部降级目标失败、三种预算触顶、连续截断熔断、快照失败拒写、缺失快照撤销、恢复/分叉保留配置、预算与撤销的确定性守卫 |
+| `tests/test_m5_review_fixes.py` | M5 收尾审视的回归用例：快照引用唯一、前像大小上限、同路径按捕获链逆序还原、`until_seq` 遮蔽跳过、管线核对快照引用、撤销提示；`Retry-After` 上限与有限性、全部 5xx 可重试、非有限配置值拒绝、尝试事件带模型名、成本上限缺价目表提示 |
+| `tests/test_m5_review_hardening.py` | M5 收尾审视的回归用例：macOS 大小写变体路径被宪法层拒绝、`session_id` 与目录一致、`sessions/` 容器权限、悬空符号链接、spill 根目录是符号链接时不跟随、清理回调反注册、`abort_unfinished_turn` 如实返回、分叉失败不删孤儿目录 |
 
 ## 前端监听器崩溃不会影响核心
 

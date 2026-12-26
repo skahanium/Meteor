@@ -19,16 +19,17 @@
 
 ## 当前内容
 
-M5 施工计划（进行中）：
-
-- [`m5-plan.md`](m5-plan.md) —— M5 总计划：目标、验收标准、开工前现状、明确不做、待拍板决定、分步表、已知的坑；
-- [`m5/`](m5/) —— M5-1 ~ M5-11 十一份分步施工单。
-  生命周期：M5 阶段结束时删除，结论回写 `docs/`（**ADR-0019 / 0020 定稿**、ADR-0018 修订、原理 06、
-  调试指南、事件字典与路线图）。
+暂无。下一阶段（M6）开工前，在这里写它的施工计划与分步施工单，并在每篇开头写明生命周期。
 
 ## 已结项
 
-M2、M3、M4 的短期文档均已删除，结论见 `docs/` 与 git 历史：
-M4 → [原理 02](../docs/10-concepts/02-context-assembly.md)、
-[ADR-0014](../docs/20-design/decisions/0014-context-edit-scheduling.md)、
-[路线图](../docs/90-roadmap.md)。
+M2、M3、M4、M5 的短期文档均已删除，结论见 `docs/` 与 git 历史：
+
+- M4 → [原理 02](../docs/10-concepts/02-context-assembly.md)、
+  [ADR-0014](../docs/20-design/decisions/0014-context-edit-scheduling.md)、
+  [路线图](../docs/90-roadmap.md)；
+- M5 → [原理 06](../docs/10-concepts/06-reliability.md)、
+  [ADR-0019](../docs/20-design/decisions/0019-retry-fallback-budget.md) /
+  [ADR-0020](../docs/20-design/decisions/0020-snapshot-and-undo.md)（已定稿）、
+  [ADR-0018](../docs/20-design/decisions/0018-permission-and-approval.md)（修订留痕）、
+  [路线图的 M5 一节](../docs/90-roadmap.md)（交付、复盘修复表、局限与验证记录）。

@@ -3,7 +3,10 @@
 > 状态：已定稿
 > 日期：2026-12-22（2026-12-24 修订：`SideEffectEvent` 增 `snapshot_ref` 字段，`reversible` 语义随 M5 快照/undo 更新；
 > 2026-12-25 修订：M5-8 把会话临时目录迁回 `$XDG_STATE_HOME/meteor/tmp/<session_id>/`、
-> 新增 `snapshots/<session_id>/`，并把会话日志目录与快照目录接入 `constitutional_extra`）
+> 新增 `snapshots/<session_id>/`，并把会话日志目录与快照目录接入 `constitutional_extra`；
+> 2026-12-26 修订：M5 收尾审视——路径包含判定在 macOS 上按大小写不敏感比较、
+> `sessions/` 容器新建时收紧为 `0o700`、`session.json` 的 `session_id` 必须与目录一致；
+> 写明 `bash` 对宪法层的局限）
 
 ## 背景
 
@@ -210,6 +213,17 @@ M7 多智能体需要按智能体配规则时，加 `agent` 维度。
   `PermissionEngine(..., constitutional_extra=((session.path, "会话日志"), (session.snapshot_dir, "写前快照")))`
   接入宪法层：判定顺序在档位与规则之前，`danger-full-access` 与规则 `allow` 都救不回；
   `app/permissions.py` 的 `wire_permissions(..., session=...)` 负责装配（CLI 与 REPL 分叉都传）；
+- **大小写按文件系统语义比较**（2026-12-26）：宪法层靠"路径是否落在会话目录里"拦模型，而
+  macOS 的 APFS / HFS+ 默认大小写不敏感——`SESSIONS/<id>/EVENTS.jsonl` 与真实日志是同一个
+  文件，`os.path.normcase` 在 POSIX 上却什么都不做，一次大小写变形就能绕过。现在
+  `permission/paths.py` 在 macOS 上比较前统一 `casefold`（并做 Unicode NFC 归一化；Windows 仍用
+  `normcase`；Linux 保持大小写敏感）。会话目录"不得落在工作区内"的检查走同一套比较。
+  Linux 上挂载的大小写不敏感文件系统（如容器绑定挂载的 macOS 目录）不在识别范围内；
+- **宪法层对 `bash` 只是尽力而为**：`bash` 没有路径声明时是黑盒，判定只看得到命令文本，
+  宪法层无从知道它会碰哪个文件。在 `danger-full-access`（本就不检查）与 `workspace-write`
+  （`bash` 可运行）下，模型可以用 `cat` / `rm` 触碰会话目录与快照目录。结构化工具
+  （`read_file` / `write_file` / `edit_file`）的路径是参数，宪法层对它们是硬约束；
+  对 `bash` 的硬约束要靠 M6 的操作系统沙箱（让这些目录对沙箱进程不可见）。
 - 三个目录都在 `new_session()` 里校验"在工作区之外"并创建（`0o700`）；
   已有容器目录（如用户把状态目录指到 `/` 撞上系统 `/tmp`）不改权限，只收紧会话自己的目录。
 

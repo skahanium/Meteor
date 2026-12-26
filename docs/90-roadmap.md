@@ -12,7 +12,7 @@
 | M2 | 事件日志 + 恢复 + 分叉 | **已完成** |
 | M3 | 工具管道 + 权限规则 + 审批 | **已完成** |
 | M4 | 上下文装配 + 压缩 | **已完成**（2026-12-23；2026-12-24 复盘收口） |
-| M5 | 可靠性：重试、预算、中断、截断保护、可逆性 | 进行中（M5-0～M5-10 已完成；收口待做） |
+| M5 | 可靠性：重试、预算、中断、截断保护、可逆性 | **已完成**（2026-12-26；收尾审视修复后收口） |
 | M6 | hooks → skills → MCP；拦截第 2 级（macOS Seatbelt + 降级验证） | 未开始 |
 | M7 | 多智能体完整；自造工具 L2；拦截第 3 级接口 | 未开始 |
 
@@ -272,7 +272,86 @@ append-only JSONL 落盘（`FileSessionLog`）、会话身份与目录约定、
 **做什么**：模型调用的重试/退避/降级、预算（轮数/token/成本）、中断清理、
 截断保护（整批工具不执行）、快照/undo。
 
-**学到**：为什么"99% 的代码在循环之外"。
+**学到**：为什么"99% 的代码在循环之外"（[原理 06](10-concepts/06-reliability.md)）。
+
+**交付**（2026-12-26 完成；收尾审视修复后收口）：
+
+- `model/retry.py` / `model/fallback.py` / `app/model_wiring.py`：**零事件才重试**的
+  `RetryingProvider`（指数退避 + 抖动，`Retry-After` 优先且夹到 `max_delay`；默认 408 / 429 /
+  全部 5xx 可重试；取消绝不重试），重试耗尽后切**显式配置**的备用模型的 `FallbackProvider`；
+  每次尝试记 `ModelAttemptEvent`（带实际请求的模型名）、每次切换记 `ModelDegradedEvent`；
+  `model/` 不导入 `agent` / `context`，记账靠注入回调（M5-1～M5-4）；
+- `agent/budget.py` + 配置 / CLI / 会话接线：三维度预算——`max_steps` 每轮，
+  `max_tokens` / `max_cost` **会话累计、从日志重算**；`[pricing]` 可配置价目表（每百万 token，
+  按缓存拆分四档计价）；超限记 `BudgetExhaustedEvent` 并保留已产出文本；`max_tokens` /
+  `max_cost` **单步跨线即停**（候选工具不执行、按原序配对错误结果）；连续 3 次截断熔断
+  （**拍的**）（M5-5 / M5-6）；
+- `agent/cleanup.py` + `app/turn.py` + 循环 `try/finally`：任何出口都补 `TurnFinishedEvent`、
+  配对未完成的工具调用、清 `active_tool_calls`；资源清理登记簿挂 `on_cancel`（LIFO、异常隔离、
+  可反注册）；会话关闭清空 spill 文件；SIGTERM 与二次 Ctrl-C 强制取消（M5-7）；
+- 目录与宪法层（M5-8）：spill 迁回 `<state_dir>/tmp/<session_id>/`，新增
+  `snapshots/<session_id>/`；会话日志目录与快照目录接入 `constitutional_extra`
+  （`danger-full-access` 与规则 allow 都救不回）；`sessions/` 容器 `0o700`；
+- `tools/snapshot.py` + `write_file` / `edit_file`：**写前快照**（引用唯一、单份前像上限
+  64 MiB、同路径捕获链），快照失败**拒绝写入**；只有存储里确实存在快照时才记
+  `SideEffectEvent.reversible=True`（M5-9）；
+- `agent/undo.py` + CLI `--undo-last N` / `--undo-to <seq>` + REPL `/undo [N]`：按副作用逆序
+  用前像还原，不可逆项跳过并如实报告，`--undo-to` 不静默覆盖更晚的写，**只追加**
+  `UndoEvent`（及一条告诉模型磁盘内容变了的 `HarnessMessageEvent`）；离线撤销只走只读日志
+  （M5-10）；
+- 1594 个自动化测试（+ 2 个默认跳过的 DeepSeek 冒烟；M4 收口时 1082），`basedpyright`
+  0 error / 0 warning，架构守卫 18 条全过，`loop.py` 271 行（红线 300）；
+- 长期文档：原理 06、ADR-0019 / ADR-0020 定稿、ADR-0018 修订留痕、事件类型字典、调试指南、
+  能力边界、设计总览、开发 / 测试指南、术语表。
+
+**M5 复盘修复**（2026-12-26 收尾审视，每条都有回归测试）：
+
+| 问题 | 修复 |
+|---|---|
+| **macOS 上大小写变体路径绕过宪法层**（高危）：APFS 默认大小写不敏感，`os.path.normcase` 在 POSIX 上却是恒等函数，把日志路径写成 `SESSIONS/<id>/EVENTS.jsonl` 就不再被认成会话目录之内 | `permission/paths.py` 在 macOS 上比较前统一 `casefold` 并做 Unicode NFC 归一化（Windows 仍用 `normcase`，Linux 保持敏感）；会话目录"不得落在工作区内"的检查走同一套比较；本机复现后补了真实 macOS 的端到端用例 |
+| **快照引用会互相覆盖**：引用只由 `tool_call_id + 路径` 决定，同一 id 再写同一文件时后一次捕获覆盖前一张前像，撤销会还原出错误的字节 | 同一组合再次捕获时分配新的 ref；清单记录同路径的 `prev_ref` |
+| **并行写同一文件时还原顺序错**：副作用按调用顺序记账，实际"捕获 + 替换"的顺序可能不同 | `apply_undo` 对同一路径的多个前像按**捕获链**逆序还原 |
+| **`--undo-to` 静默丢改动**：还原范围内某次写的前像，会覆盖同一路径上更晚的、不在范围内的写 | 这种目标跳过并在 `skipped` 里说明（给出更晚那条的 `seq`） |
+| **前像大小无上限**：用 10 个字节覆盖一个几 GB 的文件会整份复制；ADR 还误称"单文件上限 2MB" | 新增 `MAX_SNAPSHOT_BYTES`（64 MiB，**拍的**），超限拒绝快照也拒绝写入；ADR-0020 更正 |
+| **"可逆"只凭工具自述**：管线不核对 `snapshot_ref` 是否真的存在 | 管线向 `SnapshotStore` 核对后才记 `reversible=True` 与 `SnapshotEvent` |
+| **撤销后模型不知情**：文件已还原，模型上下文里仍是"已写入"的工具结果 | 确有还原时追加 `HarnessMessageEvent`，与活锁提示同款，不打掉前缀缓存（X 光片复验：缓存命中 94.1%） |
+| **`Retry-After` 未设上限也不校验**：`3600` 会让循环睡一小时，`inf` 永远不醒 | 拒绝非有限值；`Retry-After` 同样夹到 `max_delay` |
+| **"5xx 可重试"名不副实**：默认清单只有 500 / 502 / 503 / 504 | 默认清单改为 408、429 与全部 5xx |
+| **尝试事件不带模型名**：备用模型的"第 1 次尝试"与主模型的无法区分 | `ModelAttemptEvent.model`（旧日志解码为空串） |
+| **`nan` 能通过配置校验**：`nan < 0` 为假，随后每次退避都变成夹到的上限 | `RetryPolicy` 与 `timeout` / `retry_base_delay` 要求有限数值 |
+| **成本上限缺价目表时静默无效** | 设置了 `--max-cost` 而价目表不完整时，启动即向 stderr 提示 |
+| **会话目录加固**：`session.json` 的 `session_id` 未校验（可把临时 / 快照目录指到状态目录外）、`sessions/` 容器 0755、悬空符号链接抛裸的 `FileExistsError` | 元信息 ID 必须与目录一致；新建容器收紧为 `0o700`；统一抛 `SessionError` |
+| **清理与回滚的边角**：spill 根目录被换成符号链接后会跟着删目标里的文件；执行期间被反注册的清理回调仍会执行；`abort_unfinished_turn` 写失败仍返回"已补写"；分叉失败的清理会删掉事先存在的孤儿目录 | 不跟随符号链接根目录；反注册后跳过；写失败如实返回 `False`；只清理本次创建的目录 |
+
+**必须说清的局限**：
+
+- **真实后端没有实测**：退避参数、连续截断阈值（3 次）、前像上限（64 MiB）都是**拍的**；
+  测试全部走假模型与注入的 sleep；
+- **`bash` 对宪法层是黑盒**：没有路径声明时，判定只看得到命令文本，`cat` / `rm` 会话目录与
+  快照目录拦不住；结构化工具的路径是参数，宪法层对它们才是硬约束。对 `bash` 的硬约束
+  要靠 M6 的操作系统沙箱；
+- **只有 `write_file` / `edit_file` 可逆**：`bash` 写的文件、失败操作的部分副作用不在撤销范围内；
+  undo 不是并发安全的事务回滚，用户在这期间的手动改动会被前像覆盖；
+- **预算依赖服务端自报的 `usage`**：不返回 `usage` 的后端，`max_tokens` / `max_cost` 永远不触发；
+  预算不写进 `session.json`，恢复会话以本次启动的配置为准；
+- **降级只能换模型名**：`config.toml` / CLI 的 `fallback_models` 用同一端点与 Key，
+  换端点 / Key 只有 Python 层的 `FallbackTarget` 支持；
+- **大小写折叠只识别 macOS**：Linux 上挂载的大小写不敏感文件系统（如容器绑定挂载的
+  macOS 目录）不在识别范围内；
+- **快照目录没有自动清理**，占用随会话累计。
+
+**它验证了吗**：用假模型 + 真实 CLI + X 光片渲染器跑过三个场景
+（`python -m meteor.testing.fake_model --script … --out captures.jsonl`，再用
+`python -m meteor.testing.capture` 渲染）：
+
+- **重试 + 降级**：3 次请求——主模型 500、503，备用模型成功；
+  `model_attempt = [(1, deepseek-chat, 500), (2, deepseek-chat, 503), (1, backup-model, 成功)]`，
+  `model_degraded = (deepseek-chat → backup-model, attempts=2)`；
+- **预算超限**：`--max-tokens 100`，这一步用量 110 → `budget_exhausted(max_tokens, 110/100)`，
+  工具没有执行，`finish_reason = max_tokens`；
+- **撤销后恢复**：写入把文件改坏 → `--undo-last 1` 还原为原始内容 → 恢复会话的请求里，
+  前面的消息全部是"旧（前缀）"，追加了一条 `[harness]` 撤销提示，缓存命中 94.1%
+  （只追加、不打掉前缀）。
 
 ### M6 · 扩展与沙箱
 

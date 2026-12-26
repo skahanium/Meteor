@@ -110,7 +110,7 @@ Meteor 的循环遵循三条：
 3. **循环只调接口**：重试、压缩、权限、截断都在别的模块。
 
 M1 已实现；M5-6 把预算判定外提到 `agent/budget.py`，M5-7 补 `try/finally` 兜底并把
-工具结果落账外提到 `agent/tool_results.py`（`loop.py` 现 270 行），骨架如下：
+工具结果落账外提到 `agent/tool_results.py`（`loop.py` 现 271 行），骨架如下：
 
 ```python
 async def run_agent(agent: AgentHandle, *, turn_id: str | None = None) -> RunResult:

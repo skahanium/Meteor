@@ -128,7 +128,7 @@ Meteor/
 pdm run pytest -v tests/test_architecture_guard.py
 ```
 
-它目前有 **14 条**，检查这些事：各层只向下依赖（`types` / `cancel` 不导入任何内部模块，
+它目前有 **18 条**，检查这些事：各层只向下依赖（`types` / `cancel` 不导入任何内部模块，
 `model` / `tools` / `context` 互不越权，`agent` 不依赖 `app`）、
 **`context/` 与 `tools/` 互不依赖**（路径信息从事件 metadata 读，记账走 `ToolContext`）、
 **压缩逻辑不得出现在 `loop.py`**（标记 / 清扫 / 活锁只在装配器里）、
@@ -137,7 +137,10 @@ pdm run pytest -v tests/test_architecture_guard.py
 **`permission/` 只依赖 `types.py`**（判定器谁都不认识才能被单独测试）、
 **`context/` 不依赖 `permission`**（审计不该知道规则怎么写）、
 **`TerminalApprover` 必须在 `app/`**（权限层不认识终端）、
-**审批协议必须有第二个实现**（解耦地图 #7 的存在理由）。
+**审批协议必须有第二个实现**（解耦地图 #7 的存在理由）、
+**M5 的四个新模块只依赖该依赖的东西**（`SnapshotStore` 不依赖任何 `meteor` 模块；
+`agent/undo.py` 只依赖 `types` 与 `tools.snapshot`；`agent/budget.py` 只依赖 `types`；
+`model/retry.py` / `model/fallback.py` 不依赖 `agent` 或 `context`——记账靠注入回调）。
 
 ## 代码风格
 

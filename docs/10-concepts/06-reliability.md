@@ -1,6 +1,6 @@
 # 06 · 可靠性：99% 的代码在处理什么
 
-> 状态：草稿（M5 开工时写；M5 收尾定稿）
+> 状态：已写完（M5 开工时起草，2026-12-26 收尾审视后定稿）
 
 ## 先讲问题
 
@@ -19,7 +19,8 @@ M5 要做的，就是把这几类麻烦各给一个明确的处理位置，并�
 - **不是所有失败都该重试**：401/403/404 是配置或权限问题，重试只是浪费；
   429/5xx/超时/连接失败才值得；
 - **退避要有上限**：立刻重试会打爆限流；指数退避 + 抖动是标准做法，
-  `Retry-After` 响应头应优先；
+  `Retry-After` 响应头应优先——但**同样要有上限**：服务端说"等一小时"，
+  真睡一小时会让整个循环看起来卡死，所以它也被夹到 `max_delay`；
 - **已经流出的内容不能重来**：流式回复已经开始产出文本，再重试会让用户看到重复内容；
 - **取消不是失败**：用户按 Ctrl-C 不能被当成一次"可重试的网络错误"。
 
@@ -34,6 +35,10 @@ M5 要做的，就是把这几类麻烦各给一个明确的处理位置，并�
 
 **为什么重试放在 `model/` 的同层装饰器里**：`ModelProvider` 是唯一模型接缝，
 包装它不改循环（`loop.py` 一行不动），这也正是 `overview.md` 早已写的位置。
+
+每次尝试都记一条 `ModelAttemptEvent`，带**这次实际请求的模型名**：降级之后备用模型的
+"第 1 次尝试"与主模型的"第 1 次尝试"序号相同，不带模型名就分不清"重试了几次"与
+"换模型后又试了几次"。
 
 ## 二、预算：轮数、token、成本
 
@@ -55,6 +60,13 @@ M5 要做的，就是把这几类麻烦各给一个明确的处理位置，并�
 
 超限时**记一条 `BudgetExhaustedEvent`**，并且保留已经产出的文本——
 "因为预算停下来了"与"模型自己说完了"必须在日志里分得清。
+
+**三个维度的"停"不一样**（M5 收尾时用矩阵测试核实）：`max_steps` 是"步"的上限，
+超限那一步的**工具会执行完**，然后在下一次模型调用之前停下；`max_tokens` /
+`max_cost` 是**单步跨线即停**——这一步的用量落账后已经超限，候选工具调用不执行，
+按原序配对"预算耗尽"的错误结果。另外两点要知道：预算**不在 `session.json` 里**，
+恢复会话以本次启动的配置为准（`--resume` 时没带 `--max-cost`，这一轮就没有成本上限）；
+成本上限依赖 `[pricing]` 价目表，缺价目表时启动会提示"不会生效"。
 
 **成本口径**（M5-5 核实）：`Usage.uncached_tokens` 是 `prompt_tokens - cached_tokens`，
 包含 `cache_creation_tokens`；四档分别计价时要把缓存创建从 `uncached_tokens` 里扣出，
@@ -135,14 +147,18 @@ M5 要做的，就是把这几类麻烦各给一个明确的处理位置，并�
 
 - **快照存储**：`SnapshotStore(root)` 位于 `<state_dir>/snapshots/<session_id>/`（`0o700`）；
   `capture(target, tool_call_id)` 逐字节复制前像，目标不存在记 `existed=False`；
-  文件名由 `tool_call_id + 路径哈希` 生成（长 id/净化撞名也由哈希区分），
-  `manifest.jsonl` 记录 ref → 原路径映射；
+  文件名以 `tool_call_id + 路径哈希` 为基础，同一组合再次捕获时分配新的 ref
+  （后一次捕获绝不覆盖前一张前像）；`manifest.jsonl` 记录 ref → 原路径映射，
+  以及同一路径上一次捕获的 `prev_ref`（捕获链）；
+- **前像有上限**：目标文件超过 `MAX_SNAPSHOT_BYTES`（64 MiB，**拍的**）时拒绝捕获，
+  写原语因此拒绝写入——写入内容有 2MB 上限，被覆盖的旧文件却可能大得多；
 - **失败即拒写**：快照失败（目录不可用、目标非法等）时写原语**拒绝写**，
   目标一个字节不变；写入失败或取消时把已拍快照 `discard` 掉，不留半截/孤儿文件；
   目标存在但是空文件按"覆盖"处理（`created=False`），不会误判成新建；
 - **有快照才可逆**：管道只在 metadata 含完整快照信息（`snapshot_ref` / `path: Path` /
   `existed` / `bytes_before`）时先追加 `SnapshotEvent` 再记
-  `SideEffectEvent(reversible=True, snapshot_ref=...)`；`bash` 的 `process_spawn`
+  `SideEffectEvent(reversible=True, snapshot_ref=...)`——并且会向 `SnapshotStore` 核对
+  这个 ref 确实存在，"可逆"不能只凭工具自述；`bash` 的 `process_spawn`
   与未注入 `SnapshotStore` 的写仍如实记 `False`；
 - **快照不进模型上下文**：`SnapshotEvent` / `UndoEvent` 与 `SideEffectEvent` 都是审计事件。
 
@@ -152,12 +168,18 @@ M5 要做的，就是把这几类麻烦各给一个明确的处理位置，并�
   （不看时间/随机数）；按时间顺序为每个副作用配对**它之前**最近的 `SnapshotEvent`
   （同一 `tool_call_id` 复用也不误配），算出逆序 `restorable` / `skipped` / `paths`；
   已有 `UndoEvent` 记录的 `restored` / `skipped` 序号不再处理（重复 undo 幂等）；
+  `--undo-to <seq>` 遇到同一路径上更晚的、不在范围内的写时**跳过并说明**——
+  还原前像会把那次写覆盖掉，这种事不能替用户静默决定；
 - **还原如实**：`apply_undo` 逐项 `store.restore(ref)`；`existed=False` 的新建文件直接删除；
+  同一路径的多个前像按**捕获链逆序**还原（并行写同一文件时，记账顺序可能与实际写入顺序
+  不同，按记账顺序逆序会还原出错误的字节）；
   快照缺失、路径与清单不一致、无快照存储等逐项失败并进入 `skipped`（带原因），
   不中断其余项；`UndoOutcome` 记录 `restored` / `skipped` / `failed` / `paths`；
 - **日志只追加**：`AgentHandle.undo()` 与离线 `undo_session()` 只追加一条 `UndoEvent`
   （`restored`/`skipped`/`paths`/`reason`），原前缀逐字节不变；离线读源日志**只走
   `read_events_readonly`**（不打开 `FileSessionLog`，不修尾），尾部半行/校验问题直接拒绝；
+  确有文件被还原时再追加一条 `HarnessMessageEvent` **告诉模型磁盘内容变了**——
+  它的上下文里还留着"我写过这个文件"的工具结果，不告诉它就会基于已不存在的内容继续工作；
 - **入口**：CLI `--undo-last N` / `--undo-to <seq>`（离线执行、不调模型，缺省取最近会话，
   `--json` 输出一行 `UndoEvent`），REPL `/undo [N]`；`UndoEvent` 落盘时 `FileSessionLog`
   会 `fsync` 一次（已改真实文件，语义边界）；
@@ -204,3 +226,8 @@ pdm run python -m meteor.testing.capture /tmp/captures.jsonl
 - [原理 05 · 权限与审批](05-permissions.md)
 - [ADR-0019 · 重试、降级与预算](../20-design/decisions/0019-retry-fallback-budget.md)
 - [ADR-0020 · 写前快照与撤销](../20-design/decisions/0020-snapshot-and-undo.md)
+- [ADR-0018 · 权限判定与审批接缝](../20-design/decisions/0018-permission-and-approval.md)（宪法层与路径比较）
+
+M5 收尾审视的回归用例在 `tests/test_m5_fault_injection.py`（故障注入矩阵）、
+`tests/test_m5_review_fixes.py`（快照/撤销、重试/降级/预算的修复）与
+`tests/test_m5_review_hardening.py`（路径比较、会话目录、清理）。
