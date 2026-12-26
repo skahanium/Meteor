@@ -223,6 +223,7 @@ class TestSnapshotStore:
             "path": str(target),
             "existed": True,
             "bytes_before": 1,
+            "prev_ref": None,
         }
         assert store.original_path(ref.ref) == target
 

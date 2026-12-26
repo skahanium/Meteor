@@ -25,6 +25,7 @@ from meteor.cancel import CancelError
 from meteor.permission import AccessRequest, Decision
 from meteor.permission.approval import ApprovalRequest, ApprovalResponse
 from meteor.tools.base import Tool, ToolContext, ToolRegistry, ToolResult
+from meteor.tools.snapshot import SnapshotError, SnapshotStore
 from meteor.tools.truncate import OutputKind, max_chars_for, truncate_output
 from meteor.tools.validate import validate_args
 from meteor.types import (
@@ -570,7 +571,7 @@ def _record_side_effect(
         target = str(target_value) if target_value else next(
             (str(args[name]) for name in tool.access.path_args if name in args), ""
         )
-        snapshot = _snapshot_from_metadata(metadata)
+        snapshot = _snapshot_from_metadata(metadata, ctx.snapshot_store)
         if snapshot is not None:
             path, ref, existed, bytes_before = snapshot
             ctx.record(
@@ -614,8 +615,13 @@ def _record_side_effect(
 
 def _snapshot_from_metadata(
     metadata: dict[str, Any],
-) -> tuple[Any, str, bool, int] | None:
-    """从工具 metadata 取写前快照信息；字段不全或类型不对时返回 ``None``。"""
+    store: SnapshotStore | None,
+) -> tuple[Path, str, bool, int] | None:
+    """从工具 metadata 取写前快照信息；字段不全、类型不对或存储里查不到时返回 ``None``。
+
+    "可逆"是审计与 undo 的依据，不能只凭工具的**自述**：管线会向 ``SnapshotStore``
+    核对这个 ref 确实存在（没有注入存储、或清单损坏读不出来，一律按无快照处理）。
+    """
     ref = metadata.get("snapshot_ref")
     path = metadata.get("path")
     existed = metadata.get("existed")
@@ -627,6 +633,13 @@ def _snapshot_from_metadata(
     if not isinstance(existed, bool):
         return None
     if not isinstance(bytes_before, int) or isinstance(bytes_before, bool):
+        return None
+    if store is None:
+        return None
+    try:
+        if not store.exists(ref):
+            return None
+    except SnapshotError:
         return None
     return path, ref, existed, bytes_before
 

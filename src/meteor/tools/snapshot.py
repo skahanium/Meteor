@@ -3,11 +3,19 @@
 只做**单文件写前快照**：结构化写原语（``write_file`` / ``edit_file``）在原子替换前
 把目标文件的当前字节复制进快照目录，目标不存在则记 ``existed=False``（无需前像）。
 
-三条纪律：
+五条纪律：
 
 * **原子落盘**：快照先写同目录临时文件再 ``os.replace``，失败不留半截文件；
-* **映射可查**：文件名由 ``tool_call_id + 路径哈希`` 生成，``manifest.jsonl``
+* **映射可查**：文件名以 ``tool_call_id + 路径哈希`` 为基础，``manifest.jsonl``
   记录 ref → 原路径的映射，``restore(ref)`` 据此把前像原子写回原路径；
+* **引用唯一**：同一个 ``tool_call_id`` 再次写同一个文件（模型复用 id、同一批里
+  重复 id）时分配新的 ref——绝不让后一次捕获覆盖前一张前像，否则 undo 会还原出
+  错误的字节；
+* **前像有上限**：目标文件超过 ``MAX_SNAPSHOT_BYTES`` 时拒绝捕获（写原语因此拒绝写），
+  不会为了 10 个字节的覆盖去复制一个几 GB 的文件；
+* **同路径有链**：每条清单记录记下同一路径上一次捕获的 ``prev_ref``。工具结果的
+  记账顺序是调用顺序，而并行写同一文件时实际写入顺序可能不同——undo 还原同一路径
+  的多个前像时按这条捕获链逆序，才能回到最早那张前像；
 * **目录私有**：快照目录按约定是宪法层（``<state_dir>/snapshots/<session_id>/``，
   ``0o700``），模型不可读写；本模块只由 harness 调用，**不在内部二次解析目标路径**
   （调用方必须传入判定过的规范化路径，防 TOCTOU）。
@@ -25,10 +33,21 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-__all__ = ["MANIFEST_NAME", "SnapshotError", "SnapshotRef", "SnapshotStore"]
+__all__ = [
+    "MANIFEST_NAME",
+    "MAX_SNAPSHOT_BYTES",
+    "SnapshotError",
+    "SnapshotRef",
+    "SnapshotStore",
+]
 
 #: 快照清单文件名（位于快照根目录下）。
 MANIFEST_NAME = "manifest.jsonl"
+
+#: 单个前像的大小上限（字节，**拍的，待实测调整**）。超过即拒绝捕获——写原语随之
+#: 拒绝写入。``MAX_WRITE_BYTES``（2MB）限制的是**写入内容**，被覆盖的旧文件可能大得多；
+#: 没有这个上限，一次很小的覆盖就可能复制几 GB。
+MAX_SNAPSHOT_BYTES = 64 * 1024 * 1024
 
 
 class SnapshotError(Exception):
@@ -51,6 +70,8 @@ class _ManifestEntry:
     path: Path
     existed: bool
     bytes_before: int
+    #: 同一路径上一次捕获的 ref（没有则为 ``None``）；undo 按它逆序还原同一文件。
+    prev_ref: str | None = None
 
 
 class SnapshotStore:
@@ -77,28 +98,35 @@ class SnapshotStore:
         target_path = Path(target)
         if target_path.is_symlink():
             raise SnapshotError(f"不支持对符号链接创建写前快照：{target_path}")
+        data: bytes | None = None
+        existed = False
+        bytes_before = 0
         if target_path.exists():
             if not target_path.is_file():
                 raise SnapshotError(f"写前快照目标不是普通文件：{target_path}")
             try:
-                data: bytes | None = target_path.read_bytes()
+                # 多读 1 个字节来判断是否超限：超限的大文件不会被整个读进内存。
+                with target_path.open("rb") as fh:
+                    data = fh.read(MAX_SNAPSHOT_BYTES + 1)
             except OSError as exc:
                 raise SnapshotError(f"无法读取写前快照目标 {target_path}：{exc}") from exc
+            if len(data) > MAX_SNAPSHOT_BYTES:
+                raise SnapshotError(
+                    f"目标文件超过写前快照上限 {MAX_SNAPSHOT_BYTES} 字节，拒绝写入"
+                    + "（这次写入将无法撤销）。大文件请改用 bash 写入，或先精简文件。"
+                )
             existed = True
             bytes_before = len(data)
-        else:
-            data = None
-            existed = False
-            bytes_before = 0
 
-        ref = _make_ref(tool_call_id, target_path)
         with self._lock:
             self._ensure_root()
-            snapshot_path = self.root / ref
+            entries = self._load_manifest()
+            ref = self._unique_ref(_make_ref(tool_call_id, target_path), entries)
+            prev_ref = _latest_ref_for_path(entries, target_path)
+            snapshot_path: Path | None = None
             if data is not None:
+                snapshot_path = self.root / ref
                 self._write_snapshot_file(snapshot_path, data)
-            else:
-                snapshot_path = None
             try:
                 self._append_manifest(
                     _ManifestEntry(
@@ -107,6 +135,7 @@ class SnapshotStore:
                         path=target_path,
                         existed=existed,
                         bytes_before=bytes_before,
+                        prev_ref=prev_ref,
                     )
                 )
             except BaseException:
@@ -115,6 +144,18 @@ class SnapshotStore:
                     snapshot_path.unlink(missing_ok=True)
                 raise
         return SnapshotRef(ref=ref, existed=existed, bytes_before=bytes_before)
+
+    def _unique_ref(self, base: str, entries: dict[str, _ManifestEntry]) -> str:
+        """给同一 ``(tool_call_id, 路径)`` 的再次捕获分配不冲突的 ref。"""
+        if base not in entries and not (self.root / base).exists():
+            return base
+        stem = base[: -len(".snap")]
+        index = 1
+        while True:
+            candidate = f"{stem}-{index}.snap"
+            if candidate not in entries and not (self.root / candidate).exists():
+                return candidate
+            index += 1
 
     def restore(self, ref: str) -> SnapshotRef:
         """把 ``ref`` 的前像原子写回它原来的目标路径。
@@ -157,6 +198,20 @@ class SnapshotStore:
         """返回 ``ref`` 对应快照记录的原目标路径（不存在则抛 ``SnapshotError``）。"""
         with self._lock:
             return self._lookup(ref).path
+
+    def predecessor(self, ref: str) -> str | None:
+        """同一路径上一次捕获的 ref（没有或清单不可读时返回 ``None``）。
+
+        undo 用它确定同一文件多个前像的还原顺序：**按捕获链逆序**，而不是按
+        副作用事件的记账顺序（并行写同一文件时两者可能不同）。
+        """
+        if not _is_safe_ref(ref):
+            return None
+        with self._lock:
+            try:
+                return self._load_manifest()[ref].prev_ref
+            except (KeyError, SnapshotError):
+                return None
 
     def discard(self, ref: str) -> bool:
         """丢弃一条尚未真正生效的快照（写入失败/取消后的清理）。
@@ -232,16 +287,7 @@ class SnapshotStore:
                 tmp_path.unlink(missing_ok=True)
 
     def _append_manifest(self, entry: _ManifestEntry) -> None:
-        line = json.dumps(
-            {
-                "ref": entry.ref,
-                "tool_call_id": entry.tool_call_id,
-                "path": str(entry.path),
-                "existed": entry.existed,
-                "bytes_before": entry.bytes_before,
-            },
-            ensure_ascii=False,
-        )
+        line = _manifest_line(entry)
         try:
             with self.manifest_path.open("a", encoding="utf-8", newline="\n") as fh:
                 fh.write(line + "\n")
@@ -254,19 +300,7 @@ class SnapshotStore:
         if not entries:
             self.manifest_path.unlink(missing_ok=True)
             return
-        lines = [
-            json.dumps(
-                {
-                    "ref": item.ref,
-                    "tool_call_id": item.tool_call_id,
-                    "path": str(item.path),
-                    "existed": item.existed,
-                    "bytes_before": item.bytes_before,
-                },
-                ensure_ascii=False,
-            )
-            for item in entries.values()
-        ]
+        lines = [_manifest_line(item) for item in entries.values()]
         fd, tmp_name = tempfile.mkstemp(
             prefix=f".{MANIFEST_NAME}.", suffix=".tmp", dir=str(self.root)
         )
@@ -356,10 +390,38 @@ def _parse_manifest_line(line: str, number: int, path: Path) -> _ManifestEntry:
         raise SnapshotError(f"快照清单第 {number} 行的 existed 必须是布尔值")
     if not isinstance(bytes_before, int) or isinstance(bytes_before, bool):
         raise SnapshotError(f"快照清单第 {number} 行的 bytes_before 必须是整数")
+    prev_ref = row.get("prev_ref")
+    if prev_ref is not None and (not isinstance(prev_ref, str) or not _is_safe_ref(prev_ref)):
+        raise SnapshotError(f"快照清单第 {number} 行的 prev_ref 非法：{prev_ref!r}")
     return _ManifestEntry(
         ref=ref,
         tool_call_id=tool_call_id,
         path=Path(target),
         existed=existed,
         bytes_before=bytes_before,
+        prev_ref=prev_ref,
     )
+
+
+def _manifest_line(entry: _ManifestEntry) -> str:
+    return json.dumps(
+        {
+            "ref": entry.ref,
+            "tool_call_id": entry.tool_call_id,
+            "path": str(entry.path),
+            "existed": entry.existed,
+            "bytes_before": entry.bytes_before,
+            "prev_ref": entry.prev_ref,
+        },
+        ensure_ascii=False,
+    )
+
+
+def _latest_ref_for_path(
+    entries: dict[str, _ManifestEntry], path: Path
+) -> str | None:
+    """清单里同一路径最近一次捕获的 ref（清单按追加顺序，取最后一个）。"""
+    for entry in reversed(tuple(entries.values())):
+        if entry.path == path:
+            return entry.ref
+    return None
