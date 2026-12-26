@@ -602,8 +602,9 @@ def main() -> None:
     args = parser.parse_args()
 
     with FakeModel(load_script(args.script)) as fake:
-        print(f"假模型已启动：{fake.base_url}")
-        print("按 Ctrl-C 停止。")
+        # flush：被脚本以管道方式拉起时 stdout 是块缓冲，不刷会让读 URL 的调用方一直等。
+        print(f"假模型已启动：{fake.base_url}", flush=True)
+        print("按 Ctrl-C 停止。", flush=True)
         try:
             while True:
                 time.sleep(0.2)

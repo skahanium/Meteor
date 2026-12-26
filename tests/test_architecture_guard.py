@@ -213,3 +213,55 @@ def test_approval_protocol_has_second_implementation() -> None:
 
     assert isinstance(DenyAllApprover(), Approver)
     assert isinstance(TerminalApprover(console=None), Approver)
+
+
+def _meteor_imports(path: Path) -> set[str]:
+    """一个文件导入的全部 ``meteor.*`` 模块名（用于"只依赖某某"的白名单守卫）。"""
+    found: set[str] = set()
+    for mod in _imports_in_file(path):
+        if mod == "meteor" or mod.startswith("meteor."):
+            found.add(mod)
+    return found
+
+
+def test_snapshot_store_has_no_meteor_dependencies() -> None:
+    """M5-9：写前快照存储是纯存储——不认识事件、日志、权限或智能体。
+
+    它一旦导入 ``context/`` 或 ``agent/``，"快照在宪法层、只是 harness 的存储"
+    就会变成循环依赖；保持零内部依赖也让它可以被单独测试、单独替换。
+    """
+    assert _meteor_imports(Path("src/meteor/tools/snapshot.py")) == set()
+
+
+def test_undo_only_depends_on_types_and_snapshot_store() -> None:
+    """M5-10：撤销规划/还原只依赖词汇表与快照存储。
+
+    ``agent/undo.py`` 若导入 ``context/``（为了读日志）或 ``permission/``，
+    "undo 是 harness 行为、只看日志内容"的边界就被打破；读源日志的只读入口
+    由调用方（``AgentHandle.undo`` / ``session_wiring.undo_session``）提供。
+    """
+    assert _meteor_imports(Path("src/meteor/agent/undo.py")) <= {
+        "meteor.types",
+        "meteor.tools.snapshot",
+    }
+
+
+def test_budget_ledger_only_depends_on_types() -> None:
+    """M5-5：预算账本是纯函数——只依赖 ``types.py``，不导入 context / tools / model / app。"""
+    assert _meteor_imports(Path("src/meteor/agent/budget.py")) == {"meteor.types"}
+
+
+def test_model_wrappers_do_not_import_agent_or_context() -> None:
+    """M5-3/M5-4：重试与降级包装只通过回调上报，``model/`` 不认识句柄与日志。
+
+    记账由 ``app/model_wiring.py`` 把回调绑定到句柄；包装器一旦直接导入
+    ``agent/`` 或 ``context/``，就不能被别的循环复用。
+    """
+    for rel in ("src/meteor/model/retry.py", "src/meteor/model/fallback.py"):
+        imports = _meteor_imports(Path(rel))
+        assert all(
+            mod == "meteor.cancel"
+            or mod == "meteor.types"
+            or mod.startswith("meteor.model")
+            for mod in imports
+        ), f"{rel} 导入了约定之外的内部模块：{sorted(imports)}"
