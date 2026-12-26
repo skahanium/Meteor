@@ -31,6 +31,8 @@ from meteor.context.log import FileSessionLog, read_events_readonly
 from meteor.context.recovery import validate_log
 from meteor.model.base import ModelProvider
 from meteor.session import (
+    SessionBudget,
+    save_session_budget,
     SessionInfo,
     SessionNotFoundError,
     list_sessions,
@@ -85,6 +87,8 @@ class SessionStartup:
     problems: tuple[str, ...] = ()
     #: 打开的日志；调用方负责关闭（新建与分叉落盘时非空）。
     log_owner: object | None = None
+    #: 生效预算的来源说明（沿用会话记录 / 本次指定并更新 / 新会话已记录）；没有钉住上限时为空。
+    budget_note: str = ""
     _closed: bool = field(default=False, init=False, repr=False, compare=False)
 
     def close(self) -> None:
@@ -115,6 +119,101 @@ def _bind_provider(provider: ModelProvider, agent: AgentHandle) -> None:
         bind(agent)
 
 
+def _pins_from_spec(budget: Budget) -> SessionBudget:
+    """传入完整 ``spec`` 时，其中与默认值不同的维度视同显式指定。
+
+    ``max_steps`` 永远有值，分不清"用户要的 30"与"默认的 30"；等于默认值时不钉住——
+    恢复时它跟随当次配置，结果相同，除非用户之后改了全局配置（那正是期望的行为）。
+    """
+    defaults = Budget()
+    return SessionBudget(
+        max_steps=budget.max_steps if budget.max_steps != defaults.max_steps else None,
+        max_tokens=budget.max_tokens,
+        max_cost=budget.max_cost,
+    )
+
+
+def _merge_budget(
+    recorded: SessionBudget,
+    spec: AgentSpec | None,
+    *,
+    max_steps: int | None,
+    max_tokens: int | None,
+    max_cost: float | None,
+    fallback: Budget | None = None,
+    pins: SessionBudget | None = None,
+) -> tuple[Budget, SessionBudget]:
+    """算出本次生效的预算，以及应当随会话保存的预算记录。
+
+    优先级与 model / workspace 是同一条规则：**显式指定 > 会话里记录的 > 本次启动的
+    其余配置**（``fallback``：环境变量 / ``config.toml`` / 默认值）。
+
+    * 显式指定：``pins``（CLI 新建会话时只有命令行给过的维度）、传入的 ``spec`` 里
+      非默认的维度，或 ``max_*`` 参数；
+    * 会话里记录的：``recorded``。``max_tokens`` / ``max_cost`` 是会话累计上限，
+      不沿用的话重启一次就清零——重启就能绕过上限。
+
+    ``spec`` 给出时它本身就是本次生效的规格。
+    """
+    if pins is not None:
+        explicit = pins
+    elif spec is not None:
+        explicit = _pins_from_spec(spec.budget)
+    else:
+        explicit = SessionBudget(
+            max_steps=max_steps, max_tokens=max_tokens, max_cost=max_cost
+        )
+    merged = SessionBudget(
+        max_steps=explicit.max_steps if explicit.max_steps is not None else recorded.max_steps,
+        max_tokens=(
+            explicit.max_tokens if explicit.max_tokens is not None else recorded.max_tokens
+        ),
+        max_cost=explicit.max_cost if explicit.max_cost is not None else recorded.max_cost,
+    )
+    if spec is not None:
+        return spec.budget, merged
+    defaults = fallback if fallback is not None else Budget()
+    return (
+        Budget(
+            max_steps=(
+                merged.max_steps if merged.max_steps is not None else defaults.max_steps
+            ),
+            max_tokens=(
+                merged.max_tokens if merged.max_tokens is not None else defaults.max_tokens
+            ),
+            max_cost=merged.max_cost if merged.max_cost is not None else defaults.max_cost,
+        ),
+        merged,
+    )
+
+
+def _budget_note(
+    kind: str, before: SessionBudget, after: SessionBudget
+) -> str:
+    """把生效预算的来源说成一句人话；没有钉住任何上限时为空。"""
+    if after.is_empty:
+        return ""
+    if kind == "new":
+        head = "预算上限已记录到会话"
+    elif after != before:
+        head = "预算上限已更新会话记录"
+    else:
+        head = "预算上限沿用会话记录"
+    return f"{head}：{'、'.join(_budget_parts(after))}"
+
+
+def _budget_parts(budget: SessionBudget) -> list[str]:
+    """把钉住的维度渲染成 ``name=value``（没有钉住的维度不出现）。"""
+    parts: list[str] = []
+    for name in ("max_steps", "max_tokens", "max_cost"):
+        value = getattr(budget, name)
+        if value is None:
+            continue
+        shown = f"{value:g}" if isinstance(value, float) else str(value)
+        parts.append(f"{name}={shown}")
+    return parts
+
+
 def _resolve_spec(
     info: SessionInfo,
     spec: AgentSpec | None,
@@ -122,35 +221,21 @@ def _resolve_spec(
     *,
     model_override: str | None = None,
     workspace_override: Path | None = None,
-    max_steps: int | None = None,
-    max_tokens: int | None = None,
-    max_cost: float | None = None,
+    budget: Budget | None = None,
 ) -> AgentSpec:
-    """合并会话元信息与显式覆盖：CLI 参数 > ``session.json`` > 默认值。
+    """合并会话元信息与显式覆盖：命令行参数 > ``session.json`` > 本次启动的其余配置。
 
-    预算三维度随显式参数透传（每次启动/恢复/分叉都从当前配置重建，M5-6）——
-    漏传任一维度会让恢复后的会话静默失去预算上限（M4 的 ``max_output_chars`` 教训）。
+    ``spec`` 给出时直接采用；``budget`` 是 ``_merge_budget`` 算出的本次生效预算。
     """
     if spec is not None:
         return spec
-    budget = Budget()
-    if (
-        max_steps is not None
-        or max_tokens is not None
-        or max_cost is not None
-    ):
-        budget = Budget(
-            max_steps=budget.max_steps if max_steps is None else max_steps,
-            max_tokens=max_tokens,
-            max_cost=max_cost,
-        )
     return AgentSpec(
         name=agent_id,
         model=model_override if model_override is not None else info.model,
         boundary=Boundary(
             workspace=workspace_override if workspace_override is not None else info.workspace
         ),
-        budget=budget,
+        budget=budget if budget is not None else Budget(),
     )
 
 
@@ -169,26 +254,34 @@ def start_new_session(
     max_tokens: int | None = None,
     max_cost: float | None = None,
     pricing: PriceTable | None = None,
+    budget_pins: SessionBudget | None = None,
 ) -> SessionStartup:
     """新建会话并返回可对话的句柄（后续事件落盘）。
 
     日志用 ``FileSessionLog`` 打开——**从第一轮就落盘**，
     这样"建会话 → 中断 → 恢复"才成立（M2 的验收场景）。
+
+    显式指定的预算上限（``max_*`` 参数，或 ``budget_pins``）会记进 ``session.json``，
+    之后恢复会话时沿用。``budget_pins`` 用于"生效预算"与"需要跟着会话走的上限"
+    不是同一份的场合：CLI 新建会话时 ``spec`` 里是解析过的全部配置，但只有命令行
+    显式给过的维度才应该被记录（``config.toml`` 里的值仍作为每次启动的默认值）。
     """
+    budget, pins = _merge_budget(
+        SessionBudget(),
+        spec,
+        max_steps=max_steps,
+        max_tokens=max_tokens,
+        max_cost=max_cost,
+        pins=budget_pins,
+    )
     info = new_session(
         model=model,
         workspace=workspace,
         state_dir=state_dir,
         session_id=session_id,
+        budget=pins,
     )
-    resolved = _resolve_spec(
-        info,
-        spec,
-        agent_id,
-        max_steps=max_steps,
-        max_tokens=max_tokens,
-        max_cost=max_cost,
-    )
+    resolved = _resolve_spec(info, spec, agent_id, budget=budget)
     log = FileSessionLog(info.events_path)
     handle = AgentHandle(
         id=agent_id,
@@ -202,7 +295,13 @@ def start_new_session(
         snapshot_store=SnapshotStore(info.snapshot_dir),
     )
     _bind_provider(provider, handle)
-    return SessionStartup(agent=handle, info=info, kind="new", log_owner=log)
+    return SessionStartup(
+        agent=handle,
+        info=info,
+        kind="new",
+        log_owner=log,
+        budget_note=_budget_note("new", SessionBudget(), pins),
+    )
 
 
 def resume_session(
@@ -222,12 +321,25 @@ def resume_session(
     pricing: PriceTable | None = None,
     strict: bool = True,
     allow_truncated_tail: bool = True,
+    fallback_budget: Budget | None = None,
 ) -> SessionStartup:
-    """按 ID 恢复会话（``--session <id>``）。"""
+    """按 ID 恢复会话（``--session <id>``）。
+
+    预算上限的优先级：本次显式指定（``max_*`` / ``spec``）> 会话里记录的 >
+    ``fallback_budget``（本次启动的其余配置）。显式指定的新上限会写回会话。
+    """
     try:
         info = load_session(session_id, state_dir=state_dir)
     except SessionNotFoundError as exc:
         raise SessionWiringError(str(exc)) from exc
+    budget, pins = _merge_budget(
+        info.budget,
+        spec,
+        max_steps=max_steps,
+        max_tokens=max_tokens,
+        max_cost=max_cost,
+        fallback=fallback_budget,
+    )
     return _restore(
         info,
         provider=provider,
@@ -238,15 +350,15 @@ def resume_session(
             agent_id,
             model_override=model_override,
             workspace_override=workspace_override,
-            max_steps=max_steps,
-            max_tokens=max_tokens,
-            max_cost=max_cost,
+            budget=budget,
         ),
         agent_id=agent_id,
         max_output_chars=max_output_chars,
         pricing=pricing,
         strict=strict,
         allow_truncated_tail=allow_truncated_tail,
+        pins=pins,
+        budget_note=_budget_note("restored", info.budget, pins),
     )
 
 
@@ -267,8 +379,12 @@ def resume_latest_session(
     pricing: PriceTable | None = None,
     strict: bool = True,
     allow_truncated_tail: bool = True,
+    fallback_budget: Budget | None = None,
 ) -> SessionStartup:
-    """恢复最近一个会话（``--resume``）；没有会话时报清晰错误。"""
+    """恢复最近一个会话（``--resume``）；没有会话时报清晰错误。
+
+    预算上限的规则与 ``resume_session`` 相同。
+    """
     sessions = list_sessions(state_dir=state_dir, workspace=workspace)
     if not sessions:
         raise SessionWiringError(
@@ -277,6 +393,14 @@ def resume_latest_session(
             + "。先用不带 --resume 的方式跑一次，或用 --session <id> 指定。"
         )
     info = sessions[0]
+    budget, pins = _merge_budget(
+        info.budget,
+        spec,
+        max_steps=max_steps,
+        max_tokens=max_tokens,
+        max_cost=max_cost,
+        fallback=fallback_budget,
+    )
     return _restore(
         info,
         provider=provider,
@@ -287,15 +411,15 @@ def resume_latest_session(
             agent_id,
             model_override=model_override,
             workspace_override=workspace_override,
-            max_steps=max_steps,
-            max_tokens=max_tokens,
-            max_cost=max_cost,
+            budget=budget,
         ),
         agent_id=agent_id,
         max_output_chars=max_output_chars,
         pricing=pricing,
         strict=strict,
         allow_truncated_tail=allow_truncated_tail,
+        pins=pins,
+        budget_note=_budget_note("restored", info.budget, pins),
     )
 
 
@@ -310,6 +434,8 @@ def _restore(
     strict: bool,
     allow_truncated_tail: bool,
     pricing: PriceTable | None = None,
+    pins: SessionBudget | None = None,
+    budget_note: str = "",
 ) -> SessionStartup:
     restored: RestoredAgent = restore_agent(
         info,
@@ -323,14 +449,19 @@ def _restore(
         allow_truncated_tail=allow_truncated_tail,
     )
     _bind_provider(provider, restored.agent)
+    current = info
+    if pins is not None and pins != info.budget:
+        # 本次显式指定了新的上限：写回会话，下次恢复不带参数也沿用。
+        current = save_session_budget(info, pins)
     return SessionStartup(
         agent=restored.agent,
-        info=info,
+        info=current,
         kind="restored",
         restored_events=len(restored.agent.log.all_events()),
         warnings=restored.warnings,
         problems=restored.problems,
         log_owner=restored,
+        budget_note=budget_note,
     )
 
 
@@ -351,17 +482,28 @@ def fork_session(
     max_tokens: int | None = None,
     max_cost: float | None = None,
     pricing: PriceTable | None = None,
+    fallback_budget: Budget | None = None,
 ) -> SessionStartup:
-    """从 ``base`` 分叉出一条新会话（``--fork-at <N>``）。"""
+    """从 ``base`` 分叉出一条新会话（``--fork-at <N>``）。
+
+    预算上限的优先级：本次显式指定 > ``base`` 会话里记录的 > ``fallback_budget``。
+    新会话继承 ``base`` 的预算记录（分叉复制了前缀，累计用量也包含前缀的那部分）。
+    """
+    budget, pins = _merge_budget(
+        base.budget,
+        spec,
+        max_steps=max_steps,
+        max_tokens=max_tokens,
+        max_cost=max_cost,
+        fallback=fallback_budget,
+    )
     resolved = _resolve_spec(
         base,
         spec,
         agent_id,
         model_override=model_override,
         workspace_override=workspace_override,
-        max_steps=max_steps,
-        max_tokens=max_tokens,
-        max_cost=max_cost,
+        budget=budget,
     )
     forked: ForkedAgent = fork_agent(
         base,
@@ -374,6 +516,7 @@ def fork_session(
         prices=pricing,
         state_dir=state_dir,
         session_id=session_id,
+        session_budget=pins,
     )
     assert forked.session is not None  # new_session=True 时必然有
     _bind_provider(provider, forked.agent)
@@ -386,22 +529,27 @@ def fork_session(
         base_session_id=forked.base_session_id,
         warnings=forked.warnings,
         log_owner=forked,
+        budget_note=_budget_note("forked", base.budget, pins),
     )
 
 
 def describe_sessions(*, state_dir: Path | None = None, workspace: Path | None = None) -> str:
     """把会话列表渲染成**可解析**的文本（``--list-sessions``）。
 
-    每行一个会话，制表符分隔：``<created>\t<session_id>\t<model>\t<events>``。
+    每行一个会话，制表符分隔：``<created>\t<session_id>\t<model>\t<events>\t<budget>``。
     按创建时间倒序（最近的在前）。输出可被 ``cut`` / ``awk`` 直接处理。
+    ``budget`` 是会话里记录的预算上限（恢复 / 分叉时不带参数也会沿用的那些），
+    形如 ``max_tokens=500,max_cost=2.5``；没有记录时为 ``-``。
     """
     sessions = list_sessions(state_dir=state_dir, workspace=workspace)
     if not sessions:
         return "（没有会话）\n"
-    lines = ["# created\tsession_id\tmodel\tevents"]
+    lines = ["# created\tsession_id\tmodel\tevents\tbudget"]
     for info in sessions:
+        budget = ",".join(_budget_parts(info.budget)) or "-"
         lines.append(
             f"{info.created}\t{info.session_id}\t{info.model}\t{_count_events(info)}"
+            + f"\t{budget}"
         )
     return "\n".join(lines) + "\n"
 

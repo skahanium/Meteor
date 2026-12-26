@@ -40,6 +40,7 @@ from meteor.model.base import ModelProvider
 from meteor.session import (
     SNAPSHOT_DIR_NAME,
     TEMP_DIR_NAME,
+    SessionBudget,
     SessionInfo,
     new_session,
     session_path,
@@ -108,6 +109,7 @@ def fork_agent(
     new_session: bool = True,
     state_dir: Path | None = None,
     session_id: str | None = None,
+    session_budget: SessionBudget | None = None,
 ) -> ForkedAgent:
     """从 ``base`` 会话分叉出一条新路径。
 
@@ -182,7 +184,13 @@ def fork_agent(
     preexisting = _preexisting_sibling_dirs(
         base, state_dir=state_dir, session_id=session_id
     )
-    info = _create_fork_session(base, resolved_spec, state_dir=state_dir, session_id=session_id)
+    info = _create_fork_session(
+        base,
+        resolved_spec,
+        state_dir=state_dir,
+        session_id=session_id,
+        budget=session_budget,
+    )
     log: FileSessionLog | None = None
     try:
         log = FileSessionLog(info.events_path)
@@ -269,6 +277,7 @@ def _create_fork_session(
     *,
     state_dir: Path | None,
     session_id: str | None,
+    budget: SessionBudget | None = None,
 ) -> SessionInfo:
     """为分叉建一个新会话目录（默认与源会话同属一个状态目录）。"""
     resolved_state = state_dir if state_dir is not None else base.state_dir
@@ -277,6 +286,7 @@ def _create_fork_session(
         workspace=spec.boundary.workspace,
         state_dir=resolved_state,
         session_id=session_id,
+        budget=budget,
     )
 
 

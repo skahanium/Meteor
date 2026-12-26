@@ -44,6 +44,7 @@ from meteor.app.model_wiring import build_model_stack
 from meteor.model.base import ModelError, ModelProvider
 from meteor.model.chat_completions import is_loopback_url
 from meteor.session import (
+    SessionBudget,
     SessionError,
     SessionInfo,
     SessionNotFoundError,
@@ -51,7 +52,7 @@ from meteor.session import (
     load_session,
 )
 from meteor.tools import create_builtin_registry
-from meteor.types import AgentSpec, Boundary, Budget
+from meteor.types import AgentSpec, Boundary, Budget, PriceTable
 
 __all__ = ["build_parser", "create_agent", "async_main", "main"]
 
@@ -72,18 +73,28 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--base-url", help="模型端点 URL（默认 https://api.deepseek.com/v1）")
     parser.add_argument("--api-key", help="API Key（推荐通过环境变量 DEEPSEEK_API_KEY 设置）")
     parser.add_argument("--workspace", help="工作区目录（默认当前目录）")
-    parser.add_argument("--max-steps", type=int, help="单轮最大步数上限（默认 30）")
+    parser.add_argument(
+        "--max-steps",
+        type=int,
+        help="单轮最大步数上限（默认 30）；恢复/分叉会话时显式传入会覆盖会话里的记录",
+    )
     parser.add_argument(
         "--max-tokens",
         type=int,
         dest="max_tokens",
-        help="会话累计 token 上限（默认不启用）",
+        help=(
+            "会话累计 token 上限（默认不启用）；显式传入的上限会记进会话，"
+            "恢复/分叉时不带这个参数也沿用"
+        ),
     )
     parser.add_argument(
         "--max-cost",
         type=float,
         dest="max_cost",
-        help="会话累计成本上限（元，默认不启用；需在 config.toml 配 [pricing] 每百万 token）",
+        help=(
+            "会话累计成本上限（元，默认不启用；需在 config.toml 配 [pricing] 每百万 token）；"
+            "显式传入的上限会记进会话，恢复/分叉时不带这个参数也沿用"
+        ),
     )
     parser.add_argument("--timeout", type=float, help="单次模型请求超时秒数（默认 60）")
     parser.add_argument(
@@ -210,7 +221,15 @@ def _session_meta_line(startup: SessionStartup) -> dict[str, object]:
         "restored_events": startup.restored_events,
         "model": startup.agent.spec.model,
         "workspace": str(startup.agent.spec.boundary.workspace),
+        # 本次生效的预算（含沿用会话记录的部分），让脚本知道上限从哪来。
+        "budget": {
+            "max_steps": startup.agent.spec.budget.max_steps,
+            "max_tokens": startup.agent.spec.budget.max_tokens,
+            "max_cost": startup.agent.spec.budget.max_cost,
+        },
     }
+    if startup.budget_note:
+        payload["budget_note"] = startup.budget_note
     if startup.fork_point is not None:
         payload["fork_point"] = startup.fork_point
     if startup.base_session_id is not None:
@@ -230,6 +249,10 @@ def _startup_for(
     三种来源互斥：``--fork-at`` 优先于 ``--session``，``--session`` 优先于 ``--resume``。
     恢复与分叉默认保留 ``session.json`` 记录的 ``model`` / ``workspace``，
     只有用户在命令行显式传入 ``--model`` / ``--workspace`` 时才覆盖。
+    预算上限是同一条规则：命令行显式传入的 ``--max-*`` > 会话里记录的上限 >
+    环境变量 / ``config.toml`` / 默认值。所以恢复与分叉只把**命令行给过的**上限
+    当作显式指定（``args.max_*``，没给就是 ``None``），其余交给接线层按会话记录补齐；
+    新建会话则用解析后的全部配置生效，但只把命令行给过的上限记进会话。
     """
     tools = create_builtin_registry()
     state_dir = args.state_dir
@@ -246,9 +269,10 @@ def _startup_for(
             state_dir=state_dir,
             model_override=model_override,
             workspace_override=workspace_override,
-            max_steps=config.max_steps,
-            max_tokens=config.max_tokens,
-            max_cost=config.max_cost,
+            max_steps=args.max_steps,
+            max_tokens=args.max_tokens,
+            max_cost=args.max_cost,
+            fallback_budget=_spec_for(config).budget,
             pricing=config.pricing,
             max_output_chars=config.max_output_chars,
         )
@@ -260,9 +284,10 @@ def _startup_for(
             state_dir=state_dir,
             model_override=model_override,
             workspace_override=workspace_override,
-            max_steps=config.max_steps,
-            max_tokens=config.max_tokens,
-            max_cost=config.max_cost,
+            max_steps=args.max_steps,
+            max_tokens=args.max_tokens,
+            max_cost=args.max_cost,
+            fallback_budget=_spec_for(config).budget,
             pricing=config.pricing,
             max_output_chars=config.max_output_chars,
         )
@@ -274,9 +299,10 @@ def _startup_for(
             workspace=config.workspace,
             model_override=model_override,
             workspace_override=workspace_override,
-            max_steps=config.max_steps,
-            max_tokens=config.max_tokens,
-            max_cost=config.max_cost,
+            max_steps=args.max_steps,
+            max_tokens=args.max_tokens,
+            max_cost=args.max_cost,
+            fallback_budget=_spec_for(config).budget,
             pricing=config.pricing,
             max_output_chars=config.max_output_chars,
         )
@@ -288,9 +314,30 @@ def _startup_for(
         spec=_spec_for(config),
         state_dir=state_dir,
         max_output_chars=config.max_output_chars,
-        max_tokens=config.max_tokens,
-        max_cost=config.max_cost,
         pricing=config.pricing,
+        budget_pins=SessionBudget(
+            max_steps=args.max_steps,
+            max_tokens=args.max_tokens,
+            max_cost=args.max_cost,
+        ),
+    )
+
+
+def _warn_if_cost_limit_inactive(
+    budget: Budget, pricing: PriceTable, err_stream: TextIO
+) -> None:
+    """成本上限靠价目表算钱；没有价目表它永远不会触发——必须说出来，不能让用户
+    以为"上限已经设了"。
+
+    看的是**生效的**预算：恢复 / 分叉会话时上限可能沿用会话里的记录，
+    而不是本次启动的参数。
+    """
+    if budget.max_cost is None or pricing.is_complete:
+        return
+    err_stream.write(
+        f"注意：成本上限（max_cost={budget.max_cost:g}）已设置，"
+        + "但 [pricing] 价目表缺失或不完整，成本上限不会生效"
+        + "（步数与 token 上限不受影响）。\n"
     )
 
 
@@ -417,14 +464,6 @@ async def async_main(
     if args.undo_last is not None or args.undo_to is not None:
         return _run_undo_mode(args, config, out_stream, err_stream)
 
-    if config.max_cost is not None and not config.pricing.is_complete:
-        # 成本上限靠价目表算钱；没有价目表它永远不会触发——必须说出来，不能让用户
-        # 以为"上限已经设了"。
-        err_stream.write(
-            "注意：已设置 --max-cost，但 [pricing] 价目表缺失或不完整，"
-            + "成本上限不会生效（步数与 token 上限不受影响）。\n"
-        )
-
     if not config.workspace.is_dir():
         err_stream.write(f"配置错误：工作区目录不存在或不是目录：{config.workspace}\n")
         return 2
@@ -461,6 +500,7 @@ async def async_main(
             err_stream.write(f"会话错误：{exc}\n")
             return 2
 
+        _warn_if_cost_limit_inactive(startup.agent.spec.budget, config.pricing, err_stream)
         try:
             return await _run_with_session(startup, args, prompt, out_stream)
         finally:
@@ -519,6 +559,8 @@ async def _run_with_session(
     )
     for warning in startup.warnings:
         console.print(f"[yellow]注意：{escape_markup(warning)}[/yellow]", highlight=False)
+    if startup.budget_note:
+        console.print(f"[dim]{escape_markup(startup.budget_note)}[/dim]", highlight=False)
     if prompt is not None:
         renderer = ReplRenderer(console)
         unsubscribe = agent.events.add_listener(renderer)

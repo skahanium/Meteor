@@ -3,7 +3,7 @@
 每个会话一个日志目录，位于**工作区之外**；临时目录与快照目录是同状态目录下的兄弟目录（M5-8 / ADR-0018）::
 
     $XDG_STATE_HOME/meteor/sessions/<session_id>/
-        session.json     会话元信息（model / workspace / created / log_version）
+        session.json     会话元信息（model / workspace / created / log_version / budget）
         events.jsonl     事件日志（由 FileSessionLog 写）
     $XDG_STATE_HOME/meteor/tmp/<session_id>/        会话私有临时目录（边界内、模型可读）
     $XDG_STATE_HOME/meteor/snapshots/<session_id>/  写前快照目录（宪法层、模型不可读写）
@@ -25,12 +25,14 @@ Windows 的 ACL 语义不同，只留接口并如实说明降级，不假装等�
 from __future__ import annotations
 
 import json
+import math
 import os
 import secrets
 import shutil
 import sys
+import tempfile
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -50,6 +52,7 @@ __all__ = [
     "ensure_snapshot_dir",
     "migrate_legacy_temp_dir",
     "SessionInfo",
+    "SessionBudget",
     "SessionError",
     "SessionNotFoundError",
     "SessionLocationError",
@@ -59,6 +62,7 @@ __all__ = [
     "session_path",
     "new_session",
     "load_session",
+    "save_session_budget",
     "list_sessions",
 ]
 
@@ -98,6 +102,77 @@ class SessionMetaError(SessionError):
 
 
 @dataclass(frozen=True)
+class SessionBudget:
+    """会话里**钉住**的预算上限：只有用户显式指定的维度才有值。
+
+    ``max_tokens`` / ``max_cost`` 是会话累计的上限——如果每次启动都以当次参数为准，
+    重启一次就清零，等于重启就能绕过上限。所以显式指定过的上限要跟着会话走：
+    恢复或分叉时，命令行没有再次指定的维度沿用这里的值。
+
+    ``None`` 表示"这个维度没有钉住"，恢复时它跟随本次启动的其余配置
+    （环境变量 / ``config.toml`` / 默认值）——**不是**"不限制"。
+    ``max_cost`` 以元为单位，需要完整的价目表才会生效；价目表本身不在这里，
+    它是每次启动的配置。
+    """
+
+    max_steps: int | None = None
+    max_tokens: int | None = None
+    max_cost: float | None = None
+
+    @property
+    def is_empty(self) -> bool:
+        """三个维度都没有钉住。"""
+        return self.max_steps is None and self.max_tokens is None and self.max_cost is None
+
+    def to_dict(self) -> dict[str, Any]:
+        """只写出钉住的维度（没有钉任何维度时调用方不写 ``budget`` 键）。"""
+        data: dict[str, Any] = {}
+        for name in ("max_steps", "max_tokens", "max_cost"):
+            value = getattr(self, name)
+            if value is not None:
+                data[name] = value
+        return data
+
+    @classmethod
+    def from_dict(cls, raw: Any) -> SessionBudget:
+        """严格解析 ``session.json`` 的 ``budget``；``None``（旧文件没有这个键）视为空。
+
+        Raises:
+            SessionMetaError: 类型不对、不是正数，或含有未知的维度。
+        """
+        if raw is None:
+            return cls()
+        if not isinstance(raw, dict):
+            raise SessionMetaError(f"session.json 的 budget 必须是对象，实际为 {type(raw).__name__}")
+        unknown = sorted(set(raw) - {"max_steps", "max_tokens", "max_cost"})
+        if unknown:
+            raise SessionMetaError(f"session.json 的 budget 含未知字段：{', '.join(unknown)}")
+        values: dict[str, Any] = {}
+        for name in ("max_steps", "max_tokens", "max_cost"):
+            value = raw.get(name)
+            if value is None:
+                continue
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise SessionMetaError(
+                    f"session.json 的 budget.{name} 必须是正数或 null，实际为 {value!r}"
+                )
+            if name == "max_cost":
+                number = float(value)
+            else:
+                if not isinstance(value, int):
+                    raise SessionMetaError(
+                        f"session.json 的 budget.{name} 必须是正整数或 null，实际为 {value!r}"
+                    )
+                number = value
+            if not math.isfinite(number) or number <= 0:
+                raise SessionMetaError(
+                    f"session.json 的 budget.{name} 必须是正数，实际为 {value!r}"
+                )
+            values[name] = number
+        return cls(**values)
+
+
+@dataclass(frozen=True)
 class SessionInfo:
     """一个会话的身份与元信息。"""
 
@@ -107,6 +182,8 @@ class SessionInfo:
     model: str
     workspace: Path
     log_version: int = LOG_FORMAT_VERSION
+    #: 显式指定过、需要跟着会话走的预算上限（旧会话没有记录时为空）。
+    budget: SessionBudget = field(default_factory=SessionBudget)
 
     @property
     def events_path(self) -> Path:
@@ -143,14 +220,17 @@ class SessionInfo:
         return self.path / SESSION_TEMP_DIR_NAME
 
     def to_dict(self) -> dict[str, Any]:
-        """序列化为可写入 ``session.json`` 的字典。"""
-        return {
+        """序列化为可写入 ``session.json`` 的字典（没有钉住预算时不写 ``budget`` 键）。"""
+        data: dict[str, Any] = {
             "session_id": self.session_id,
             "created": self.created,
             "model": self.model,
             "workspace": str(self.workspace),
             "log_version": self.log_version,
         }
+        if not self.budget.is_empty:
+            data["budget"] = self.budget.to_dict()
+        return data
 
 
 def default_state_dir(
@@ -285,8 +365,12 @@ def new_session(
     session_id: str | None = None,
     now: datetime | None = None,
     id_factory: Callable[[], str] | None = None,
+    budget: SessionBudget | None = None,
 ) -> SessionInfo:
     """创建一个新会话目录并写入 ``session.json``。
+
+    Args:
+        budget: 需要跟着会话走的预算上限（显式指定过的维度）；``None`` 表示不记录。
 
     Raises:
         SessionLocationError: 会话目录落在工作区之内（宪法层硬约束）。
@@ -332,6 +416,7 @@ def new_session(
             created=moment.isoformat(timespec="seconds"),
             model=model,
             workspace=resolved_workspace,
+            budget=budget if budget is not None else SessionBudget(),
         )
         path.joinpath(SESSION_META_NAME).write_text(
             json.dumps(info.to_dict(), ensure_ascii=False, indent=2) + "\n",
@@ -486,6 +571,10 @@ def load_session(
             f"会话 {session_id!r} 的元信息必须是 JSON 对象，实际为 {type(raw).__name__}"
         )
 
+    try:
+        budget = SessionBudget.from_dict(raw.get("budget"))
+    except SessionMetaError as exc:
+        raise SessionMetaError(f"会话 {session_id!r} 的元信息有误：{exc}") from exc
     # 元信息里的 ID 决定临时/快照目录的位置：它必须与正在载入的目录一致，
     # 否则一个被改过的 session.json 就能把目录指到状态目录之外。
     recorded_id = str(raw.get("session_id", ""))
@@ -501,9 +590,43 @@ def load_session(
             model=str(raw["model"]),
             workspace=Path(str(raw["workspace"])),
             log_version=int(raw.get("log_version", LOG_FORMAT_VERSION)),
+            budget=budget,
         )
     except (KeyError, TypeError, ValueError) as exc:
         raise SessionMetaError(f"会话 {session_id!r} 的元信息字段缺失或类型不对：{exc}") from exc
+
+
+def save_session_budget(info: SessionInfo, budget: SessionBudget) -> SessionInfo:
+    """把预算记录写回 ``session.json``（原子替换），返回更新后的 ``SessionInfo``。
+
+    只改 ``budget`` 键，其余内容（包括将来版本可能添加的未知字段）原样保留。
+    """
+    meta_path = info.meta_path
+    try:
+        raw = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise SessionMetaError(f"会话 {info.session_id!r} 的元信息无法读取：{exc}") from exc
+    if not isinstance(raw, dict):
+        raise SessionMetaError(
+            f"会话 {info.session_id!r} 的元信息必须是 JSON 对象，实际为 {type(raw).__name__}"
+        )
+    if budget.is_empty:
+        raw.pop("budget", None)
+    else:
+        raw["budget"] = budget.to_dict()
+    payload = json.dumps(raw, ensure_ascii=False, indent=2) + "\n"
+    fd, tmp_name = tempfile.mkstemp(prefix=".session.", suffix=".tmp", dir=str(info.path))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, meta_path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    return replace(info, budget=budget)
 
 
 def list_sessions(

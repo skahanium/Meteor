@@ -244,13 +244,14 @@ class TestListSessions:
         )
         assert code == 0
         lines = [line for line in out.getvalue().splitlines() if line.strip()]
-        assert lines[0].startswith("# created\tsession_id\tmodel\tevents")
+        assert lines[0].startswith("# created\tsession_id\tmodel\tevents\tbudget")
 
         rows = [line.split("\t") for line in lines[1:]]
         assert len(rows) == 2
-        for created, session_id, model, events in rows:
+        for created, session_id, model, events, budget in rows:
             assert created and session_id and model
             assert int(events) >= 1
+            assert budget == "-", "没有记录预算上限的会话显示 -"
         # 按创建时间倒序。
         assert rows[0][0] >= rows[1][0]
 
