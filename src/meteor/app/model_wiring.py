@@ -11,8 +11,8 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
-from dataclasses import dataclass, field
+from collections.abc import AsyncIterator, Callable
+from dataclasses import dataclass, field, replace
 
 from meteor.agent.handle import AgentHandle
 from meteor.cancel import CancelToken
@@ -28,7 +28,7 @@ from meteor.types import (
     ModelStreamEvent,
 )
 
-__all__ = ["ModelEventRecorder", "ModelStack", "build_model_stack"]
+__all__ = ["ModelEventRecorder", "ModelStack", "build_model_stack", "with_model_label"]
 
 
 @dataclass
@@ -53,6 +53,7 @@ class ModelEventRecorder:
                 delay_ms=attempt.delay_ms,
                 error_kind=attempt.error_kind,
                 status_code=attempt.status_code,
+                model=attempt.model,
             )
         )
 
@@ -120,7 +121,7 @@ def build_model_stack(config: Config) -> ModelStack:
     )
     owners.append(primary_owner)
     primary: ModelProvider = RetryingProvider(
-        primary_owner, policy, on_attempt=recorder.on_attempt
+        primary_owner, policy, on_attempt=with_model_label(recorder, config.model)
     )
 
     endpoints: list[FallbackEndpoint] = []
@@ -132,7 +133,7 @@ def build_model_stack(config: Config) -> ModelStack:
             FallbackEndpoint(
                 model=target.model,
                 provider=RetryingProvider(
-                    fallback_owner, policy, on_attempt=recorder.on_attempt
+                    fallback_owner, policy, on_attempt=with_model_label(recorder, target.model)
                 ),
             )
         )
@@ -148,6 +149,17 @@ def build_model_stack(config: Config) -> ModelStack:
         else primary
     )
     return ModelStack(provider=provider, recorder=recorder, owners=tuple(owners))
+
+
+def with_model_label(
+    recorder: ModelEventRecorder, default_model: str
+) -> Callable[[RetryAttempt], None]:
+    """给尝试回调补上模型名：请求没写模型时，用这个端点的默认模型。"""
+
+    def on_attempt(attempt: RetryAttempt) -> None:
+        recorder.on_attempt(replace(attempt, model=attempt.model or default_model))
+
+    return on_attempt
 
 
 def _provider_for(target: FallbackTarget, config: Config) -> ChatCompletionsProvider:

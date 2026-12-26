@@ -161,8 +161,8 @@ def load_config(
             default=DEFAULT_TIMEOUT,
         )
     )
-    if timeout <= 0:
-        raise ValueError(f"timeout 必须大于 0，实际为 {timeout}")
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError(f"timeout 必须是大于 0 的有限秒数，实际为 {timeout}")
 
     harness_role = _pick_harness_role(
         _first(
@@ -205,8 +205,8 @@ def load_config(
             default=0.5,
         )
     )
-    if retry_base_delay < 0:
-        raise ValueError(f"retry_base_delay 不能为负，实际为 {retry_base_delay}")
+    if not math.isfinite(retry_base_delay) or retry_base_delay < 0:
+        raise ValueError(f"retry_base_delay 必须是非负的有限秒数，实际为 {retry_base_delay}")
 
     fallback_models = _parse_fallback_models(
         cli.get("fallback_models"),

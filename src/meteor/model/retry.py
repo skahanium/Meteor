@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import random
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
@@ -43,8 +44,10 @@ __all__ = [
     "parse_retry_after",
 ]
 
-#: 默认可重试的 HTTP 状态码：408 请求超时、429 限流、5xx 服务端错误。
-DEFAULT_RETRY_ON_STATUS: tuple[int, ...] = (408, 429, 500, 502, 503, 504)
+#: 默认可重试的 HTTP 状态码：408 请求超时、429 限流、**全部** 5xx 服务端错误。
+#: 服务端错误一律视为"值得再试"（与主流 SDK 一致）；个别必然失败的码（如 501）
+#: 最多多浪费 ``max_attempts - 1`` 次请求，换来的是不必维护一张容易漏项的清单。
+DEFAULT_RETRY_ON_STATUS: tuple[int, ...] = (408, 429, *range(500, 600))
 
 
 @dataclass(frozen=True)
@@ -54,7 +57,9 @@ class RetryPolicy:
     Attributes:
         max_attempts: 最大尝试次数（含第一次）；``1`` 表示关闭重试。
         base_delay: 第一次重试前等待的基础秒数。
-        max_delay: 指数退避的上限秒数（``Retry-After`` 按服务端值原样采用）。
+        max_delay: 单次等待的上限秒数——指数退避与 ``Retry-After`` 都夹到这里。
+            服务端要求等一小时时，按 ``max_delay`` 等再试，好过让整个循环看起来卡死；
+            需要更长等待就调大它。
         jitter: 抖动比例（0–1）：在 ``[1-jitter, 1+jitter]`` 之间乘性扰动。
         retry_on_status: 可重试的 HTTP 状态码集合。
         respect_retry_after: 为真且响应带 ``Retry-After`` 时，优先采用它作为延迟。
@@ -74,6 +79,13 @@ class RetryPolicy:
             or self.max_attempts < 1
         ):
             raise ValueError(f"max_attempts 必须是大于 0 的整数，实际为 {self.max_attempts!r}")
+        # NaN 的所有比较都是假，只写 ``< 0`` 会让它悄悄通过，随后每次等待都变成夹到的上限。
+        for name in ("base_delay", "max_delay", "jitter"):
+            value = getattr(self, name)
+            if not isinstance(value, (int, float)) or isinstance(value, bool) or not math.isfinite(
+                value
+            ):
+                raise ValueError(f"{name} 必须是有限数值，实际为 {value!r}")
         if self.base_delay < 0:
             raise ValueError(f"base_delay 不能为负，实际为 {self.base_delay!r}")
         if self.max_delay < 0:
@@ -90,7 +102,9 @@ class RetryAttempt:
     """一次尝试的上报信息（由 ``on_attempt`` 回调接收）。
 
     ``delay_ms`` 是**这次尝试之前**等待的退避（第一次为 0）；
-    ``error_kind`` / ``status_code`` 描述**这次尝试的失败**（成功时为空 / ``None``）。
+    ``error_kind`` / ``status_code`` 描述**这次尝试的失败**（成功时为空 / ``None``）；
+    ``model`` 是这次尝试请求的模型名（``ModelRequest.model``，未指定时为空串，由接线
+    处补上端点的默认模型）。
     """
 
     attempt: int
@@ -98,6 +112,7 @@ class RetryAttempt:
     delay_ms: int = 0
     error_kind: str = ""
     status_code: int | None = None
+    model: str = ""
 
 
 def should_retry(exc: BaseException, policy: RetryPolicy) -> bool:
@@ -128,7 +143,8 @@ def parse_retry_after(value: str | None) -> float | None:
         seconds = float(value.strip())
     except (TypeError, ValueError):
         return None
-    if seconds < 0:
+    # NaN / inf 不是"等待多久"的合法答案：``inf`` 会让 ``asyncio.sleep`` 永远不醒。
+    if not math.isfinite(seconds) or seconds < 0:
         return None
     return seconds
 
@@ -150,14 +166,20 @@ def retry_delay(
             测试可注入固定值以消除抖动带来的不确定性。
 
     Rules:
-        * ``respect_retry_after`` 且 ``retry_after >= 0`` 时**直接采用它**；
+        * ``respect_retry_after`` 且 ``retry_after >= 0`` 时采用它，
+          但同样夹到 ``max_delay``（调用方给的非有限值按"没有"处理）；
         * 否则指数退避 ``base_delay * 2^(attempt-1)``，再乘抖动因子
           ``1 + jitter * (2*rng() - 1)``，最后夹到 ``[0, max_delay]``。
     """
     if not isinstance(attempt, int) or isinstance(attempt, bool) or attempt < 1:
         raise ValueError(f"attempt 必须是从 1 起的整数，实际为 {attempt!r}")
-    if policy.respect_retry_after and retry_after is not None and retry_after >= 0:
-        return float(retry_after)
+    if (
+        policy.respect_retry_after
+        and retry_after is not None
+        and math.isfinite(retry_after)
+        and retry_after >= 0
+    ):
+        return min(float(retry_after), policy.max_delay)
 
     exponent = min(attempt - 1, 60)  # 防溢出；远超 max_delay 后无意义
     delay = policy.base_delay * (2.0**exponent)
@@ -198,6 +220,7 @@ class RetryingProvider:
         delay: float,
         error_kind: str,
         status_code: int | None,
+        model: str = "",
     ) -> None:
         callback = self.on_attempt
         if callback is None:
@@ -209,6 +232,7 @@ class RetryingProvider:
                 delay_ms=max(0, int(round(delay * 1000))),
                 error_kind=error_kind,
                 status_code=status_code,
+                model=model,
             )
         )
 
@@ -249,6 +273,7 @@ class RetryingProvider:
         attempt = 1
         delay_before = 0.0
         self.last_attempts = 1
+        model_label = request.model or ""
         while True:
             cancel.raise_if_cancelled()
             self.last_attempts = attempt
@@ -259,7 +284,9 @@ class RetryingProvider:
                     yield event
             except ModelError as exc:
                 status_code = exc.status_code if isinstance(exc, ModelHTTPError) else None
-                self._report(attempt, delay_before, type(exc).__name__, status_code)
+                self._report(
+                    attempt, delay_before, type(exc).__name__, status_code, model_label
+                )
                 if emitted:
                     # 已产出流式事件后失败：不能重试（会让前端看到重复文本）
                     raise
@@ -276,5 +303,5 @@ class RetryingProvider:
                 attempt += 1
                 continue
             else:
-                self._report(attempt, delay_before, "", None)
+                self._report(attempt, delay_before, "", None, model_label)
                 return

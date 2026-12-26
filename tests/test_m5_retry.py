@@ -73,7 +73,9 @@ class TestPolicy:
         assert policy.max_delay == 30.0
         assert policy.jitter == 0.2
         assert policy.respect_retry_after is True
-        assert policy.retry_on_status == (408, 429, 500, 502, 503, 504)
+        assert policy.retry_on_status[:2] == (408, 429)
+        assert all(status in policy.retry_on_status for status in range(500, 600)), "5xx 全部可重试"
+        assert 400 not in policy.retry_on_status and 502 in policy.retry_on_status
 
     @pytest.mark.parametrize(
         "kwargs",

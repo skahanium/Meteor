@@ -712,6 +712,10 @@ class ModelAttemptEvent(BaseEvent):
     ``delay_ms`` 是这次尝试**之前**等待的退避时长（第一次为 0），
     ``error_kind`` / ``status_code`` 描述**这次尝试的失败**（成功时为空/None）。
 
+    ``model`` 是这次尝试**实际请求**的模型名：降级之后备用模型的第 1 次尝试与主模型
+    的第 1 次尝试序号相同，没有它就无法从日志里分辨"重试了几次"与"换模型后又试了
+    几次"。旧日志没有这个字段，解码为空串。
+
     本事件**不投影进模型上下文**——审计/信号数据不是上下文。
     """
 
@@ -722,6 +726,7 @@ class ModelAttemptEvent(BaseEvent):
     delay_ms: int = 0
     error_kind: str = ""
     status_code: int | None = None
+    model: str = ""
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -1163,6 +1168,7 @@ def event_from_dict(row: Any) -> LogEvent:
                 + f"实际为 {status_code!r}"
             )
         kwargs["status_code"] = status_code
+        kwargs["model"] = _optional_str(row, "model", raw_type, "")
     elif cls is ModelDegradedEvent:
         kwargs["from_model"] = _require_str(row, "from_model", raw_type)
         kwargs["to_model"] = _require_str(row, "to_model", raw_type)

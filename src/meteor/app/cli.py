@@ -417,6 +417,14 @@ async def async_main(
     if args.undo_last is not None or args.undo_to is not None:
         return _run_undo_mode(args, config, out_stream, err_stream)
 
+    if config.max_cost is not None and not config.pricing.is_complete:
+        # 成本上限靠价目表算钱；没有价目表它永远不会触发——必须说出来，不能让用户
+        # 以为"上限已经设了"。
+        err_stream.write(
+            "注意：已设置 --max-cost，但 [pricing] 价目表缺失或不完整，"
+            + "成本上限不会生效（步数与 token 上限不受影响）。\n"
+        )
+
     if not config.workspace.is_dir():
         err_stream.write(f"配置错误：工作区目录不存在或不是目录：{config.workspace}\n")
         return 2
