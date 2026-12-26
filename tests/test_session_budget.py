@@ -11,6 +11,9 @@ from __future__ import annotations
 
 import io
 import json
+import os
+import stat
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -187,6 +190,17 @@ class TestSessionBudgetRecord:
 
         assert "budget" not in _meta(updated)
         assert not list(info.path.glob(".session.*.tmp")), "原子写入不留临时文件"
+
+    @pytest.mark.skipif(sys.platform.startswith("win"), reason="Windows 用 ACL，无 POSIX 权限位")
+    def test_save_keeps_the_metadata_file_mode(self, tmp_path: Path) -> None:
+        info = _session_with_one_turn(tmp_path, max_tokens=500)
+        os.chmod(info.meta_path, 0o640)
+
+        save_session_budget(info, SessionBudget(max_tokens=900))
+
+        assert stat.S_IMODE(os.stat(info.meta_path).st_mode) == 0o640, (
+            "原子写回不能悄悄改变 session.json 的权限位"
+        )
 
     def test_missing_metadata_file_is_a_meta_error(self, tmp_path: Path) -> None:
         info = _session_with_one_turn(tmp_path)
@@ -414,7 +428,7 @@ class TestForkInheritsBudget:
         try:
             assert forked.agent.spec.budget.max_tokens == 500
             assert forked.info.budget == SessionBudget(max_tokens=500)
-            assert forked.budget_note == "预算上限沿用会话记录：max_tokens=500"
+            assert forked.budget_note == "预算上限沿用源会话的记录：max_tokens=500"
         finally:
             forked.close()
 
@@ -425,6 +439,7 @@ class TestForkInheritsBudget:
         try:
             assert forked.agent.spec.budget.max_tokens == 700
             assert forked.info.budget == SessionBudget(max_tokens=700)
+            assert forked.budget_note == "预算上限已记录到分叉会话：max_tokens=700"
         finally:
             forked.close()
 

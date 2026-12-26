@@ -408,6 +408,9 @@ class Budget:
 
     ``max_steps`` 是**每轮**上限；``max_tokens`` / ``max_cost`` 是**会话累计**
     （从日志投影，M5-6）。``max_cost`` 以元为单位，需配置完整价目表才生效。
+
+    命令行显式给过的上限会记进 ``session.json``，恢复 / 分叉会话时沿用
+    （见 ``meteor.session.SessionBudget``）；这里只描述一次运行生效的预算。
     """
 
     max_steps: int = 30
@@ -797,7 +800,10 @@ class UndoEvent(BaseEvent):
 
     **撤销只追加、不改写历史**（原则 4 / ADR-0008）：它记录"还原了哪些副作用、
     跳过了哪些、涉及哪些路径、为什么"，原日志前缀逐字不变。
-    ``restored`` / ``skipped`` 是 ``SideEffectEvent`` 的序号。
+    ``restored`` / ``skipped`` 是 ``SideEffectEvent`` 的序号；``skip_reasons`` 与
+    ``skipped`` 一一对应，说明每一条为什么跳过（不可逆、被更晚的写遮蔽、文件在写入之后
+    被改动过、还原失败……）。没有它，事后看日志只知道"跳过了第 8 条"，不知道原因。
+    旧日志没有这个字段，解码为空元组。
 
     本事件**不投影进模型上下文**。
     """
@@ -808,6 +814,14 @@ class UndoEvent(BaseEvent):
     skipped: tuple[int, ...]
     paths: tuple[Path, ...]
     reason: str
+    skip_reasons: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.skip_reasons and len(self.skip_reasons) != len(self.skipped):
+            raise ValueError(
+                "UndoEvent 的 skip_reasons 必须与 skipped 一一对应："
+                + f"{len(self.skip_reasons)} 条原因对 {len(self.skipped)} 个序号"
+            )
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -1208,6 +1222,8 @@ def event_from_dict(row: Any) -> LogEvent:
         kwargs["skipped"] = _require_int_tuple(row, "skipped", raw_type)
         kwargs["paths"] = _require_path_tuple(row, "paths", raw_type)
         kwargs["reason"] = _require_str(row, "reason", raw_type)
+        if "skip_reasons" in row:
+            kwargs["skip_reasons"] = _require_str_tuple(row, "skip_reasons", raw_type)
 
     # 未知的多余字段直接报错：日志格式是严格契约，悄悄丢弃等于伪造历史。
     known_fields = {item.name for item in fields(cls)}

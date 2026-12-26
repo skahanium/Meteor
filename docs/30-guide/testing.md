@@ -162,7 +162,7 @@ pdm run python -m meteor.testing.capture /tmp/captures.jsonl
 | 真实模型冒烟测试 | `tests/test_deepseek_smoke.py`（`deepseek-chat` / `deepseek-reasoner`） | 需要 `DEEPSEEK_API_KEY`，**默认跳过** |
 
 写测试时优先考虑纯函数层与假模型集成层——它们零成本、可离线复跑；
-M5 收口后全套（1655 条）在本机约 18 秒跑完，其中大部分是假模型集成测试。
+M5 收口后全套（1663 条）在本机约 18 秒跑完，其中大部分是假模型集成测试。
 
 ## 复跑 M4 的 2×2 压缩实验
 
@@ -194,8 +194,8 @@ pdm run python -m meteor.testing.compaction_experiment --cell C --task T3 --json
 | `tests/test_m5_fault_injection.py` | M5-11 故障注入矩阵：重试耗尽、已产出增量后失败不重试、取消与重试竞争、全部降级目标失败、三种预算触顶、连续截断熔断、快照失败拒写、缺失快照撤销、恢复/分叉保留配置、预算与撤销的确定性守卫 |
 | `tests/test_m5_review_fixes.py` | M5 收尾审视的回归用例：快照引用唯一、前像大小上限、同路径按捕获链逆序还原、`until_seq` 遮蔽跳过、管线核对快照引用、撤销提示；`Retry-After` 上限与有限性、全部 5xx 可重试、非有限配置值拒绝、尝试事件带模型名、成本上限缺价目表提示 |
 | `tests/test_m5_review_hardening.py` | M5 收尾审视的回归用例：macOS 大小写变体路径被宪法层拒绝、`session_id` 与目录一致、`sessions/` 容器权限、悬空符号链接、spill 根目录是符号链接时不跟随、清理回调反注册、`abort_unfinished_turn` 如实返回、分叉失败不删孤儿目录 |
-| `tests/test_session_budget.py` | 会话预算记录：`session.json` 的 `budget` 往返与旧文件兼容、新建 / 恢复 / 分叉的继承规则（命令行 > 会话记录 > 其余配置）、显式覆盖并更新记录、真实 CLI 下重启不再清零累计 token 上限 |
-| `tests/test_undo_conflicts.py` | 撤销不覆盖之后的改动：写入后的内容指纹、文件被改 / 被删 / 变成符号链接或目录时不还原并报告、新建文件被编辑后不删除、旧日志无指纹时保持原行为、真实 CLI 的 `--undo-last` |
+| `tests/test_session_budget.py` | 会话预算记录：`session.json` 的 `budget` 往返与旧文件兼容、新建 / 恢复 / 分叉的继承规则（命令行 > 会话记录 > 其余配置）、显式覆盖并更新记录、写回保持权限位、真实 CLI 下重启不再清零累计 token 上限 |
+| `tests/test_undo_conflicts.py` | 撤销不覆盖之后的改动：写入后的内容指纹、文件被改 / 被删 / 变成符号链接或目录时不还原并报告、新建文件被编辑后不删除、旧日志无指纹时保持原行为、跳过原因进 `UndoEvent.skip_reasons`、真实 CLI 的 `--undo-last` |
 
 ## 前端监听器崩溃不会影响核心
 

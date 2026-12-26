@@ -137,6 +137,11 @@ class UndoOutcome:
     def skipped_seqs(self) -> tuple[int, ...]:
         return tuple(target.seq for target in self.skipped)
 
+    @property
+    def skip_reasons(self) -> tuple[str, ...]:
+        """与 ``skipped_seqs`` 一一对应的跳过原因（写进 ``UndoEvent.skip_reasons``）。"""
+        return tuple(target.reason or "不可逆" for target in self.skipped)
+
     def describe(self) -> str:
         """人可读结果摘要。"""
         return describe_undo_outcome(self)

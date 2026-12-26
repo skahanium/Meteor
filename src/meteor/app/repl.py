@@ -329,4 +329,6 @@ def _handle_fork(
         f"[green]已分叉[/green] 到会话 {escape_markup(forked.info.session_id)}"
         + f"（{forked.restored_events} 条事件，源 {escape_markup(str(forked.base_session_id))}）"
     )
+    if forked.budget_note:
+        out.print(f"[dim]{escape_markup(forked.budget_note)}[/dim]", highlight=False)
     return forked

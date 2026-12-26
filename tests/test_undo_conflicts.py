@@ -39,6 +39,7 @@ from meteor.types import (
     SnapshotEvent,
     TextBlock,
     ToolCallBlock,
+    UndoEvent,
     event_from_dict,
 )
 
@@ -408,6 +409,70 @@ class TestUndoDoesNotOverwriteLaterChanges:
         assert target.read_text(encoding="utf-8") == "v0\n"
 
 
+class TestUndoEventRecordsSkipReasons:
+    def test_reasons_round_trip_with_their_sequences(self) -> None:
+        event = UndoEvent(
+            agent_id="root",
+            restored=(3,),
+            skipped=(8, 15),
+            paths=(),
+            reason="撤销",
+            skip_reasons=("文件在写入之后被改动过", "不可逆：进程执行没有可快照的文件路径"),
+        )
+
+        restored = event_from_dict(event.to_dict())
+
+        assert restored == event
+
+    def test_old_rows_decode_without_reasons(self) -> None:
+        event = event_from_dict(
+            {
+                "type": "undo",
+                "agent_id": "root",
+                "seq": 9,
+                "restored": [],
+                "skipped": [8],
+                "paths": [],
+                "reason": "撤销最近 1 条可逆副作用",
+            }
+        )
+
+        assert isinstance(event, UndoEvent)
+        assert event.skip_reasons == ()
+
+    @pytest.mark.parametrize(
+        "skip_reasons", ["被改过", ["对不上数量"], [1, 2], ["a", "b", "c"]]
+    )
+    def test_reasons_must_match_the_skipped_sequences(self, skip_reasons: Any) -> None:
+        row = {
+            "type": "undo",
+            "agent_id": "root",
+            "seq": 9,
+            "restored": [],
+            "skipped": [8, 15],
+            "paths": [],
+            "reason": "撤销",
+            "skip_reasons": skip_reasons,
+        }
+        with pytest.raises(ValueError):
+            event_from_dict(row)
+
+    def test_reasons_are_optional_per_sequence_in_the_outcome(self) -> None:
+        """没有写原因的跳过项统一记为"不可逆"，与文本描述一致。"""
+        from meteor.agent.undo import UndoOutcome, UndoTarget
+
+        target = UndoTarget(
+            seq=8, agent_id="root", tool_call_id="c1", tool_name="bash",
+            kind="process_spawn", target="rm -rf x",
+        )
+        outcome = UndoOutcome(
+            plan=plan_undo([]), restored=(), skipped=(target,), failed=(), paths=(),
+            ran_by="root", reason="x",
+        )
+
+        assert outcome.skip_reasons == ("不可逆",)
+
+
 class _NullModel:
     def stream(self, request: ModelRequest, cancel: Any) -> Any:
         raise AssertionError("不应调用模型")
@@ -450,6 +515,8 @@ class TestAgentUndoRecordsConflicts:
         assert outcome.event is not None
         assert outcome.event.restored == ()
         assert outcome.event.skipped == (effect.seq,)
+        assert len(outcome.event.skip_reasons) == 1
+        assert "被改动过" in outcome.event.skip_reasons[0], "跳过的原因要进日志，供事后审计"
         notice = agent.log.all_events()[-1]
         assert isinstance(notice, HarnessMessageEvent)
         notice_text = "".join(
@@ -518,4 +585,5 @@ class TestCliUndoKeepsUserEdits:
         assert undo["type"] == "undo"
         assert undo["restored"] == []
         assert len(undo["skipped"]) == 1
+        assert "被改动过" in undo["skip_reasons"][0], "JSON 模式也要看得到跳过的原因"
         assert notes.read_text(encoding="utf-8") == "用户在编辑器里改过了\n", "撤销不覆盖用户的改动"

@@ -195,6 +195,10 @@ def _budget_note(
         return ""
     if kind == "new":
         head = "预算上限已记录到会话"
+    elif kind == "forked":
+        head = (
+            "预算上限已记录到分叉会话" if after != before else "预算上限沿用源会话的记录"
+        )
     elif after != before:
         head = "预算上限已更新会话记录"
     else:
@@ -613,6 +617,7 @@ def undo_session(
         skipped=outcome.skipped_seqs,
         paths=outcome.paths,
         reason=why,
+        skip_reasons=outcome.skip_reasons,
     )
     notice = undo_notice(outcome)
     if notice is None:

@@ -200,6 +200,7 @@ class AgentHandle:
                 restored=outcome.restored_seqs,
                 skipped=outcome.skipped_seqs,
                 paths=outcome.paths,
+                skip_reasons=outcome.skip_reasons,
                 reason=why,
             )
         )

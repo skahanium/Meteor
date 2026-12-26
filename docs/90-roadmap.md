@@ -329,6 +329,7 @@ append-only JSONL 落盘（`FileSessionLog`）、会话身份与目录约定、
 |---|---|
 | **重启就能绕过累计上限**：`max_tokens` / `max_cost` 按会话累计，恢复会话却以本次启动的参数为准，不带参数重启一次上限就没了 | 命令行显式给过的上限记进 `session.json` 的 `budget`，恢复 / 分叉时沿用（命令行 > 会话记录 > 其余配置）；显式传入新上限则更新记录；`--list-sessions` 与 `session_restored` 事件都能看到生效的上限 |
 | **撤销会覆盖用户之后的改动**：还原前像时不看文件在写入之后有没有被改过 | 写入时记下写进文件的内容指纹（`SideEffectEvent.sha256_after`），还原前比对；不一致就不动它并报告，撤销提示里也告诉模型哪些路径没有还原 |
+| **撤销跳过的原因不进日志**：`UndoEvent.skipped` 只有序号，JSON 模式与事后审计都看不到"为什么跳过" | `UndoEvent.skip_reasons` 与 `skipped` 一一对应（旧日志解码为空元组） |
 
 **必须说清的局限**：
 

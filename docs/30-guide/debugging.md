@@ -171,7 +171,7 @@ DefaultContextAssembler()                          # 压缩后的请求
 | `max_steps` 超限那一步的工具却执行了 | 预期行为：`max_steps` 是"步"的上限——超限那一步的工具会执行完，然后在下一次模型调用之前停下 |
 | `max_tokens` 为什么首轮没到上限、续写却停了 | `max_tokens` 是**会话累计**（从日志 `Usage` 重算）；`max_steps` 仍是**每轮** |
 | 连续截断为什么熔断 | 连续 3 次 `finish_reason="length"`（**拍的，待实测调整**）；中间任意一次成功会清零；新的一轮重新计数 |
-| 想调大/关闭预算 | `--max-steps` / `--max-tokens` / `--max-cost` 或 `config.toml` 对应项；`max_tokens`/`max_cost` 缺省不启用 |
+| 想调大/关闭预算 | 新会话：`--max-steps` / `--max-tokens` / `--max-cost` 或 `config.toml` 对应项（`max_tokens`/`max_cost` 缺省不启用）。已记录上限的会话：`config.toml` 改不动它，要在恢复时显式传 `--max-*`；解除上限目前只能显式给一个更大的值 |
 
 ## 二·七、查中断清理与目录问题
 
@@ -249,6 +249,8 @@ pdm run meteor -p "继续" --json --resume | head -1
 里面有 `kind`（`restored` / `forked`）、`session_id`、`restored_events`、
 `fork_point`、`base_session_id`，以及 `warnings` / `problems`。
 脚本据此知道自己在哪条分支上；排查时先确认这四项符合预期。
+`budget` 是本次生效的预算（含沿用会话记录的部分），`budget_note` 用一句话说明上限从哪来
+（沿用会话记录 / 本次指定并更新 / 沿用源会话的记录）。
 
 另外注意：`-p/--prompt` 每次只跑**一轮**（自动落盘成会话）；需要多轮对话时，用 `--resume` 跨进程续写，或在交互式 REPL 里连续输入。
 

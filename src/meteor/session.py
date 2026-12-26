@@ -29,6 +29,7 @@ import math
 import os
 import secrets
 import shutil
+import stat
 import sys
 import tempfile
 from collections.abc import Callable, Mapping
@@ -618,6 +619,8 @@ def save_session_budget(info: SessionInfo, budget: SessionBudget) -> SessionInfo
     fd, tmp_name = tempfile.mkstemp(prefix=".session.", suffix=".tmp", dir=str(info.path))
     tmp_path = Path(tmp_name)
     try:
+        # 临时文件默认 0600；换上去之后保持 session.json 原有的权限位，不悄悄改权限。
+        os.chmod(fd, stat.S_IMODE(meta_path.stat().st_mode))
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(payload)
             fh.flush()
