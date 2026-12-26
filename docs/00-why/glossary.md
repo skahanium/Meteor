@@ -44,6 +44,7 @@ Meteor 的 ADR 放在 [`20-design/decisions/`](../20-design/decisions/)。
 一次运行允许消耗的上限。Meteor 有三个维度：`max_steps`（每轮最多问模型几次）、
 `max_tokens` 与 `max_cost`（**会话累计**，从日志重算）。token 与成本是两种东西：缓存命中与未命中
 的价格差一个量级，所以成本要按缓存拆分计价，且价目表由用户配置。
+命令行显式给过的上限会记进会话，恢复或分叉时不带参数也沿用——否则重启一次就能绕过累计上限。
 
 **Boundary（边界）**
 一个智能体被允许的能力范围：能读写哪些路径、能执行什么、能连哪里。
@@ -277,7 +278,9 @@ Meteor 的核心工具就是"让模型运行一条 shell 命令"——因为模�
 **撤销（undo）**
 按写前快照**逆序**还原已发生的写副作用（新建的删掉、改过的写回前像），不可逆项
 （`bash` 的 `process_spawn`、无快照写、快照缺失）**跳过并如实报告**；撤销只向日志
-追加一条 `UndoEvent`，不改写原前缀。入口：`AgentHandle.undo()`、CLI `--undo-last N` /
+追加一条 `UndoEvent`，不改写原前缀。还原之前会比对文件现在的内容与那次写入的结果，
+不一致（被改过、被删除）就不动它并报告，不覆盖之后的改动。
+入口：`AgentHandle.undo()`、CLI `--undo-last N` /
 `--undo-to <seq>`、REPL `/undo [N]`。对话维度的"回到第 N 步"复用 `ForkPoint` + `fork_agent`。
 
 **Session log（会话日志）**

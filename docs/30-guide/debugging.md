@@ -164,7 +164,8 @@ DefaultContextAssembler()                          # 压缩后的请求
 |---|---|
 | 突然停下且 `finish_reason` 是 `max_steps` / `max_tokens` / `max_cost` / `consecutive_truncations` | `budget_exhausted` 的 `limit` / `used` / `limit_value`：哪个维度、用了多少、上限多少 |
 | 成本上限不生效 | 是否配了完整 `[pricing]`（`input` / `cached` / `cache_creation` / `output`，单位每百万 token）；缺任一档 `cost_of` 返回 `None`，`max_cost` 不触发。设置了 `--max-cost` 却没有价目表时，启动会在 stderr 提示"成本上限不会生效" |
-| `--resume` 之后预算上限不见了 | 预期行为：预算不在 `session.json` 里，恢复会话以**本次启动的配置**为准；要保留上限就再次带上 `--max-tokens` / `--max-cost` |
+| `--resume` 之后想改上限 | 显式传入 `--max-steps` / `--max-tokens` / `--max-cost`：命令行指定优先，并会更新会话里的记录；不带参数则沿用会话记录的上限（启动时会打印"预算上限沿用会话记录：…"，JSON 模式见 `session_restored.budget_note`） |
+| `--resume` 之后上限"自己变了" | 上限的优先级是 命令行 > 会话里记录的（`session.json` 的 `budget`，`--list-sessions` 最后一列）> 环境变量 / `config.toml` / 默认值；只有命令行显式给过的上限才会被记录 |
 | 预算停止后 `RunResult.text` 不是空串 | 预期行为：保留本轮最后一条助手回复的正文（M5-6）；文本也仍在 `assistant_message` 事件里 |
 | `max_tokens` / `max_cost` 超限那一步的工具没执行，但日志里每个 `tool_call_id` 都有结果 | 预期行为：单步跨线即停，按原序配对的错误 `tool_result`（"预算耗尽"），保持零悬空；不会真的调用工具 |
 | `max_steps` 超限那一步的工具却执行了 | 预期行为：`max_steps` 是"步"的上限——超限那一步的工具会执行完，然后在下一次模型调用之前停下 |
@@ -208,7 +209,8 @@ pdm run meteor --undo-last 2 --json             # 只输出一行 UndoEvent（�
 | 撤销报"快照元数据缺失/不一致" | 检查 `SideEffectEvent.snapshot_ref` 与 `SnapshotEvent.ref` 是否匹配；日志被手工改过时 `plan_undo` 会跳过而不是乱还原 |
 | 撤销报"日志尾部不完整"且源文件哈希不变 | 预期行为：离线撤销只走 `read_events_readonly`，不修尾部半行；先恢复会话或修复日志再撤销 |
 | 重复执行 `/undo` 或 `--undo-last` 没有效果 | 预期行为：已有 `UndoEvent` 记过的序号不再处理（幂等）；第二次只有一条"没有可撤销项"的 `UndoEvent` |
-| 撤销覆盖了这期间的新改动 | 已知局限：undo 是"按副作用逆序还原"，不是并发安全的事务回滚；提示里有目标路径（工具能识别的只有日志里的副作用，用户的手动改动会被前像覆盖） |
+| 撤销时某项进了 `skipped`，原因写着"被改动过" | 预期行为：文件在这次写入之后被改过（或被删除、变成符号链接 / 目录），撤销不覆盖后来的改动，保持现状；确实想还原就先处理掉之后的改动，或直接手工恢复 |
+| 旧会话撤销时没有这层保护 | 旧日志的 `side_effect` 事件没有 `sha256_after`，无从比对，按原来的行为直接还原 |
 | `--undo-to <seq>` 时某项进了 `skipped`，原因写着"更晚写入" | 预期行为：同一路径上还有不在撤销范围内的更晚的写，还原前像会把它覆盖掉，所以跳过并说明；想一起撤销就扩大范围或用 `--undo-last N` |
 | 撤销后下一条模型请求里多了一条 `[harness]` 消息 | 预期行为：撤销改了磁盘，harness 追加一条 `HarnessMessageEvent` 告诉模型哪些路径已还原；它追加在末尾，不打掉前缀缓存 |
 | 同一文件写了多次，撤销后内容不对 | M5 收尾已修：同一文件的前像按快照清单的**捕获链**逆序还原（`manifest.jsonl` 的 `prev_ref`），不再受并行调用记账顺序的影响 |
@@ -261,7 +263,7 @@ pdm run meteor -p "继续" --json --resume | head -1
 ### 4. 会话列表与元信息
 
 ```bash
-pdm run meteor --list-sessions     # 制表符分隔、按时间倒序，可直接 cut/awk
+pdm run meteor --list-sessions     # 制表符分隔、按时间倒序，可直接 cut/awk；最后一列是会话记录的预算上限
 ```
 
 `session.json` 缺失或损坏的会话目录会被 `list_sessions()` **跳过**
