@@ -35,6 +35,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from meteor.permission.paths import is_within
 from meteor.types import LOG_FORMAT_VERSION
 
 __all__ = [
@@ -225,9 +226,10 @@ def _ensure_outside_workspace(path: Path, workspace: Path | None) -> None:
     """
     if workspace is None:
         return
-    resolved = path.resolve()
-    ws = workspace.resolve()
-    if resolved == ws or ws in resolved.parents:
+    # 与权限判定同一套比较（macOS 上大小写不敏感）：Proj 与 proj 是同一个目录。
+    if is_within(path, workspace):
+        resolved = path.expanduser().resolve()
+        ws = workspace.expanduser().resolve()
         raise SessionLocationError(
             f"会话目录 {resolved} 位于工作区 {ws} 之内——会话日志/临时/快照目录"
             + "属于宪法层与边界约定，必须放在工作区之外。"
@@ -309,8 +311,19 @@ def new_session(
 
     temp_existed = temp_dir.exists()
     snapshot_existed = snapshot_dir_path.exists()
-    path.mkdir(parents=True, exist_ok=False)
+    # 悬空符号链接：exists() 为假，但 mkdir 会抛裸的 FileExistsError。
+    if path.is_symlink():
+        raise SessionError(f"会话 {sid!r} 的位置被符号链接占用：{path}")
+    container = path.parent
+    container_existed = container.is_dir()
     try:
+        path.mkdir(parents=True, exist_ok=False)
+    except FileExistsError as exc:
+        raise SessionError(f"会话 {sid!r} 已存在：{path}") from exc
+    try:
+        if not container_existed:
+            # 会话 ID（含创建时间）不必让本机其他用户看到；只在本次新建容器时收紧。
+            _secure_directory(container)
         _secure_directory(path)
         moment = now if now is not None else datetime.now(timezone.utc)
         info = SessionInfo(
@@ -473,9 +486,16 @@ def load_session(
             f"会话 {session_id!r} 的元信息必须是 JSON 对象，实际为 {type(raw).__name__}"
         )
 
+    # 元信息里的 ID 决定临时/快照目录的位置：它必须与正在载入的目录一致，
+    # 否则一个被改过的 session.json 就能把目录指到状态目录之外。
+    recorded_id = str(raw.get("session_id", ""))
+    if recorded_id != session_id:
+        raise SessionMetaError(
+            f"会话 {session_id!r} 的元信息记录了另一个 ID {recorded_id!r}，拒绝载入"
+        )
     try:
         return SessionInfo(
-            session_id=str(raw["session_id"]),
+            session_id=recorded_id,
             path=path,
             created=str(raw["created"]),
             model=str(raw["model"]),

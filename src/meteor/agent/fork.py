@@ -37,7 +37,14 @@ from meteor.context.fork import ForkError, ForkPoint, ForkView
 from meteor.context.log import FileSessionLog, read_events_readonly
 from meteor.context.recovery import validate_log
 from meteor.model.base import ModelProvider
-from meteor.session import SessionInfo, new_session, session_temp_dir
+from meteor.session import (
+    SNAPSHOT_DIR_NAME,
+    TEMP_DIR_NAME,
+    SessionInfo,
+    new_session,
+    session_path,
+    session_temp_dir,
+)
 from meteor.tools.base import ToolRegistry
 from meteor.tools.snapshot import SnapshotStore
 from meteor.types import AgentSpec, AssistantMessageEvent, Boundary, LogEvent, PriceTable
@@ -172,6 +179,9 @@ def fork_agent(
             warnings=warnings,
         )
 
+    preexisting = _preexisting_sibling_dirs(
+        base, state_dir=state_dir, session_id=session_id
+    )
     info = _create_fork_session(base, resolved_spec, state_dir=state_dir, session_id=session_id)
     log: FileSessionLog | None = None
     try:
@@ -180,10 +190,12 @@ def fork_agent(
     except BaseException:
         # 建日志或复制前缀失败都不能留下半成品会话目录（含 M5-8 的 tmp/ 与 snapshots/）：
         # 那会被 list_sessions 当成有效会话，或留下无主的临时/快照目录。
+        # 分叉**之前就已存在**的孤儿目录不动——与 new_session 的失败回滚同一口径。
         if log is not None:
             log.close()
-        shutil.rmtree(info.temp_dir, ignore_errors=True)
-        shutil.rmtree(info.snapshot_dir, ignore_errors=True)
+        for directory in (info.temp_dir, info.snapshot_dir):
+            if directory not in preexisting:
+                shutil.rmtree(directory, ignore_errors=True)
         shutil.rmtree(info.path, ignore_errors=True)
         for container in (info.temp_dir.parent, info.snapshot_dir.parent):
             try:
@@ -230,6 +242,24 @@ def _reject_unclean_prefix(
         + f"截断出的前缀有 {len(problems)} 个问题，会留下悬空 tool_call_id 或半轮：\n"
         + "\n".join(f"  - {item}" for item in problems)
         + "\n请改用 turn 边界，例如 ForkPoint.before_user_message(N)。"
+    )
+
+
+def _preexisting_sibling_dirs(
+    base: SessionInfo, *, state_dir: Path | None, session_id: str | None
+) -> frozenset[Path]:
+    """分叉目标会话的 ``tmp/<id>`` 与 ``snapshots/<id>`` 里，事先就存在的那几个。"""
+    if session_id is None:
+        return frozenset()  # 随机 ID 不可能事先存在
+    resolved_state = state_dir if state_dir is not None else base.state_dir
+    state_root = session_path(session_id, state_dir=resolved_state).parent.parent
+    return frozenset(
+        directory
+        for directory in (
+            state_root / TEMP_DIR_NAME / session_id,
+            state_root / SNAPSHOT_DIR_NAME / session_id,
+        )
+        if directory.exists()
     )
 
 

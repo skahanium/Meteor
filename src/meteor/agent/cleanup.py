@@ -41,12 +41,18 @@ _ABORTED_TOOL_MESSAGE = "错误：本轮因未捕获异常中断，该工具调�
 
 
 @dataclass
+class _CleanupEntry:
+    label: str
+    callback: Callable[[str], None]
+    #: 反注册后置假；``run()`` 已取走快照时据此跳过。
+    active: bool = True
+
+
+@dataclass
 class CleanupRegistry:
     """资源清理回调登记簿（可按 LIFO 执行、可反注册、异常隔离）。"""
 
-    _entries: list[tuple[str, Callable[[str], None]]] = field(
-        default_factory=list, init=False, repr=False
-    )
+    _entries: list[_CleanupEntry] = field(default_factory=list, init=False, repr=False)
     #: 最近一次 ``run()`` 中失败的回调（不打断其余清理，供诊断读取）。
     errors: list[str] = field(default_factory=list, init=False)
 
@@ -58,10 +64,12 @@ class CleanupRegistry:
     ) -> Callable[[], None]:
         """登记一个清理回调（参数是触发原因）；返回反注册函数。"""
         label = name or f"cleanup-{len(self._entries) + 1}"
-        entry = (label, callback)
+        entry = _CleanupEntry(label=label, callback=callback)
         self._entries.append(entry)
 
         def unsubscribe() -> None:
+            # 即使 run() 已经取走快照、正要执行到它，反注册之后也不再执行。
+            entry.active = False
             try:
                 self._entries.remove(entry)
             except ValueError:
@@ -81,15 +89,17 @@ class CleanupRegistry:
         """按 LIFO 执行全部已登记回调；单个失败记入 ``errors`` 并继续。
 
         执行前先取走并清空登记（一次性），所以取消之后再关闭会话不会重复清理；
-        回调执行期间新登记的条目留给下一次 ``run()``。
+        回调执行期间新登记的条目留给下一次 ``run()``；执行期间被反注册的条目会跳过。
         """
         entries = list(self._entries)
         self._entries.clear()
-        for label, callback in reversed(entries):
+        for entry in reversed(entries):
+            if not entry.active:
+                continue
             try:
-                callback(reason)
+                entry.callback(reason)
             except Exception as exc:
-                self.errors.append(f"{label}: {type(exc).__name__}: {exc}")
+                self.errors.append(f"{entry.label}: {type(exc).__name__}: {exc}")
 
 
 def clear_spill_dir(directory: Path | None) -> int:
@@ -102,7 +112,8 @@ def clear_spill_dir(directory: Path | None) -> int:
     if directory is None:
         return 0
     root = Path(directory)
-    if not root.is_dir():
+    # 根目录本身是符号链接（模型用 bash 把 tmp/<id> 换成了链接）：不跟着走进去删别人的文件。
+    if root.is_symlink() or not root.is_dir():
         return 0
     try:
         entries = list(root.iterdir())
@@ -176,8 +187,12 @@ def abort_unfinished_turn(agent: _TurnAgent, turn_id: str, usage: Usage) -> bool
     只在日志里**确实没有**该 turn 的收尾事件时动作（幂等）：正常返回、取消、模型错误
     路径都已经写过自己的 ``TurnFinishedEvent``，这里不会再补第二条。
     若当前 turn 已记下助手工具调用却因异常没来得及配对，先尽量补齐错误结果，
-    保持“零悬空 ``tool_call_id``”不变量。
+    保持“零悬空 ``tool_call_id}``不变量。
     不吞调用方异常——它只是 ``finally`` 里的兜底，清理失败不覆盖原始异常。
+
+    Returns:
+        是否**确实补写**了 ``TurnFinishedEvent``：该 turn 已收尾、日志读不了，
+        或收尾事件本身写失败时为 ``False``（运行态复位仍会尽量完成）。
     """
     try:
         events = tuple(agent.log.events_for(agent.id))
@@ -214,6 +229,7 @@ def abort_unfinished_turn(agent: _TurnAgent, turn_id: str, usage: Usage) -> bool
             )
         )
     except Exception:
-        # 记账本身也坏了时，至少完成状态复位；原始异常由调用方继续向上抛。
-        pass
+        # 记账本身也坏了：状态复位已在上面完成，原始异常由调用方继续向上抛；
+        # 如实报告"没有补上"，不让调用方误以为日志已经自洽。
+        return False
     return True
