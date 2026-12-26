@@ -23,6 +23,8 @@ from meteor.tools import SnapshotStore
 from meteor.types import (
     AgentSpec,
     Boundary,
+    HarnessMessageEvent,
+    TextBlock,
     LogEvent,
     SideEffectEvent,
     SideEffectKind,
@@ -496,7 +498,7 @@ class TestAgentUndo:
             snapshot_store=store,
         )
 
-    async def test_undo_appends_only_undo_event_after_restore(self, tmp_path: Path) -> None:
+    async def test_undo_appends_undo_event_then_harness_notice(self, tmp_path: Path) -> None:
         agent = self._agent(tmp_path)
         target = tmp_path / "a.txt"
         target.write_text("start\n", encoding="utf-8")
@@ -531,9 +533,27 @@ class TestAgentUndo:
         assert [e.to_dict() for e in after[: len(before_prefix)]] == before_prefix, (
             "撤销不能改写日志前缀，只能追加"
         )
-        assert len(after) == len(before_prefix) + 1
-        assert isinstance(after[-1], UndoEvent)
+        # 撤销事件在前，给模型的提示在后；前缀一条不改。
+        assert len(after) == len(before_prefix) + 2
+        assert isinstance(after[-2], UndoEvent)
+        assert isinstance(after[-1], HarnessMessageEvent)
+        assert after[-1].message.role == "harness"
+        notice_text = "".join(
+            block.text for block in after[-1].message.content if isinstance(block, TextBlock)
+        )
+        assert str(target) in notice_text
         assert validate_log(after) == []
+
+    async def test_noop_undo_appends_undo_event_without_notice(self, tmp_path: Path) -> None:
+        agent = self._agent(tmp_path)
+        before = len(agent.log.all_events())
+
+        outcome = agent.undo(last_n=1)
+
+        assert outcome.restored == ()
+        after = agent.log.all_events()
+        assert len(after) == before + 1
+        assert isinstance(after[-1], UndoEvent), "磁盘没变，不需要提示模型"
 
     async def test_repeated_undo_is_noop(self, tmp_path: Path) -> None:
         agent = self._agent(tmp_path)

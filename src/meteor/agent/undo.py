@@ -1,13 +1,20 @@
 """撤销：按写前快照逆序还原，只追加 ``UndoEvent``（M5-10 / ADR-0020）。
 
-三条纪律：
+四条纪律：
 
 * **规划纯函数、确定性**：``plan_undo(events, ...)`` 只看日志内容（不看时间、
   随机数），从 ``SideEffectEvent`` 与 ``SnapshotEvent`` 算出逆序的还原目标；
 * **还原如实**：``apply_undo`` 逐项把前像写回（新建的文件删除），不可逆项、
   快照缺失或单项失败都跳过并报告，**不中断其余项**；
+* **不静默丢改动**：``until_seq`` 撤销时，如果同一路径上还有更晚的、不在撤销范围内
+  的写，还原前像会把那次写覆盖掉——这种目标**跳过并说明**，不替用户做决定；
 * **历史只追加**：撤销不改写日志前缀，调用方只追加一条 ``UndoEvent``；
   读源日志必须走 ``read_events_readonly``（``FileSessionLog`` 打开会修尾）。
+
+同一文件的多次写：并行工具调用时，副作用的**记账顺序是调用顺序**，而实际的
+"捕获 + 替换"顺序可能不同。``apply_undo`` 对同一路径的多个前像按快照清单里的
+**捕获链**（``SnapshotStore.predecessor``）逆序还原，保证最后落盘的是最早那张前像；
+清单里没有链信息时退回按 ``seq`` 逆序。
 
 撤销粒度：
 
@@ -44,7 +51,11 @@ __all__ = [
     "apply_undo",
     "default_undo_reason",
     "describe_undo_outcome",
+    "undo_notice",
 ]
+
+#: 撤销提示里最多逐条列出的路径数；更多时只给总数（**拍的**）。
+_NOTICE_PATH_LIMIT = 8
 
 
 class UndoError(ValueError):
@@ -267,20 +278,33 @@ def plan_undo(
     # 同一 tool_call_id 被复用时不会误配到更晚的快照。
     pending: list[tuple[SideEffectEvent, SnapshotEvent | None]] = []
     snapshots_by_call: dict[tuple[str, str], SnapshotEvent] = {}
+    # until_seq 模式下，范围之外（更晚）仍留在磁盘上的写：路径 → 最新序号。
+    later_writes: dict[Path, int] = {}
     for event in ordered:
         if isinstance(event, SnapshotEvent):
             snapshots_by_call[(event.agent_id, event.tool_call_id)] = event
         elif isinstance(event, SideEffectEvent) and event.seq not in accounted:
+            snapshot = snapshots_by_call.get((event.agent_id, event.tool_call_id))
             if until_seq is not None and event.seq > until_seq:
+                later_path = snapshot.path if snapshot is not None else _path_for_skipped(event)
+                if later_path is not None:
+                    later_writes[later_path] = event.seq
                 continue
-            pending.append(
-                (event, snapshots_by_call.get((event.agent_id, event.tool_call_id)))
-            )
+            pending.append((event, snapshot))
 
     selected: list[UndoTarget] = []
     restorable_seen = 0
     for effect, snapshot in reversed(pending):
         target = _classify(effect, snapshot)
+        if _is_restorable(target) and target.path in later_writes:
+            # 还原这张前像会把更晚的那次写覆盖掉：如实报告，不替用户决定。
+            target = replace(
+                target,
+                reason=(
+                    f"同一路径在 seq {later_writes[target.path]} 还有未撤销的更晚写入，"
+                    "现在还原会丢掉那次改动（请把撤销范围扩大到它，或改用 /undo N）"
+                ),
+            )
         selected.append(target)
         if _is_restorable(target):
             restorable_seen += 1
@@ -362,7 +386,7 @@ def apply_undo(
     failed: list[UndoFailure] = []
     skipped: list[UndoTarget] = list(plan.skipped)
 
-    for target in plan.restorable:
+    for target in _ordered_for_restore(store, plan.restorable):
         error = _restore_one(store, target)
         if error is None:
             restored.append(target)
@@ -386,6 +410,81 @@ def apply_undo(
         reason=default_undo_reason(
             plan.until_seq, plan.last_n, empty=plan.is_empty
         ),
+    )
+
+
+def _ordered_for_restore(
+    store: SnapshotStore | None, restorable: tuple[UndoTarget, ...]
+) -> list[UndoTarget]:
+    """保持计划的逆序；同一路径的多个前像改按**捕获链**逆序（最新捕获先还原）。
+
+    并行写同一文件时，记账顺序可能与实际写入顺序不同。快照清单为每次捕获记下同
+    路径的上一个 ref（``SnapshotStore.predecessor``）；同组里链最深的是最新捕获，
+    先还原它，最早捕获的前像最后落盘。拿不到链信息（旧清单 / 无存储）时组内
+    保持 ``seq`` 逆序。
+    """
+    if store is None:
+        return list(restorable)
+    groups: dict[Path, list[UndoTarget]] = {}
+    for target in restorable:
+        if target.path is not None:
+            groups.setdefault(target.path, []).append(target)
+    multi = {path: members for path, members in groups.items() if len(members) > 1}
+    if not multi:
+        return list(restorable)
+
+    def chain_depth(target: UndoTarget, members: list[UndoTarget]) -> int:
+        refs = {member.snapshot_ref for member in members}
+        steps = 0
+        current = target.snapshot_ref
+        seen: set[str | None] = set()
+        while current in refs and current not in seen:
+            seen.add(current)
+            current = store.predecessor(current) if current else None
+            steps += 1
+        return steps
+
+    ordered: dict[Path, list[UndoTarget]] = {
+        path: sorted(
+            members,
+            key=lambda member: (-chain_depth(member, members), -member.seq),
+        )
+        for path, members in multi.items()
+    }
+    result: list[UndoTarget] = []
+    emitted: set[Path] = set()
+    for target in restorable:
+        if target.path is None or target.path not in ordered:
+            result.append(target)
+        elif target.path not in emitted:
+            emitted.add(target.path)
+            result.extend(ordered[target.path])
+    return result
+
+
+def undo_notice(outcome: UndoOutcome) -> str | None:
+    """撤销之后给模型看的提示文本；没有实际改动（无可还原项）时返回 ``None``。
+
+    撤销改的是磁盘，而模型的上下文里还留着"我写过这个文件"的工具结果。不告诉
+    它，它就会基于已经不存在的文件内容继续工作。提示走 ``HarnessMessageEvent``
+    追加在末尾（与活锁提示同款，不打掉前缀缓存），由调用方负责落日志。
+    """
+    if not outcome.restored:
+        return None
+    lines: list[str] = []
+    for target in outcome.restored[:_NOTICE_PATH_LIMIT]:
+        if target.path is None:
+            continue
+        if target.existed:
+            lines.append(f"- {target.path} 已还原为那次写入之前的内容")
+        else:
+            lines.append(f"- {target.path} 是被撤销的那次写入新建的文件，现已删除")
+    if len(outcome.restored) > _NOTICE_PATH_LIMIT:
+        lines.append(f"- ……另有 {len(outcome.restored) - _NOTICE_PATH_LIMIT} 项，见撤销记录")
+    return (
+        f"[harness] 刚执行了撤销：{len(outcome.restored)} 项文件写入已被还原，磁盘内容已改变。\n"
+        + "\n".join(lines)
+        + "\n请以磁盘上的当前内容为准；需要时重新读取文件，不要假设此前的写入仍然有效。"
     )
 
 

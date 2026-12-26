@@ -18,6 +18,7 @@ from meteor.agent.undo import (
     UndoOutcome,
     apply_undo,
     plan_undo,
+    undo_notice,
 )
 from meteor.cancel import CancelToken
 from meteor.context.assembler import (
@@ -33,6 +34,7 @@ from meteor.types import (
     AgentSnapshot,
     AgentSpec,
     AgentStatus,
+    HarnessMessageEvent,
     LogEvent,
     Message,
     PriceTable,
@@ -176,10 +178,12 @@ class AgentHandle:
         last_n: int | None = None,
         reason: str | None = None,
     ) -> UndoOutcome:
-        """逆序撤销已发生的写副作用，并**只追加**一条 ``UndoEvent``（M5-10）。
+        """逆序撤销已发生的写副作用，**只追加**一条 ``UndoEvent``（M5-10）。
 
         规划只读本智能体的事件流（纯函数、确定性）；还原用 ``snapshot_store``
-        （``None`` 时所有可还原项记为失败）。历史前缀一条不改，只追加撤销事件。
+        （``None`` 时所有可还原项记为失败）。历史前缀一条不改。确有文件被还原时，
+        再追加一条 ``HarnessMessageEvent`` 告诉模型磁盘内容变了——它上下文里的
+        "已写入"工具结果不再成立。
         """
         events = self.log.events_for(self.id)
         plan = plan_undo(events, until_seq=until_seq, last_n=last_n)
@@ -199,6 +203,15 @@ class AgentHandle:
                 reason=why,
             )
         )
+        notice = undo_notice(outcome)
+        if notice is not None:
+            self.record(
+                HarnessMessageEvent(
+                    agent_id=self.id,
+                    parent_id=self.parent_id,
+                    message=Message.harness(notice),
+                )
+            )
         return UndoOutcome(
             plan=outcome.plan,
             restored=outcome.restored,

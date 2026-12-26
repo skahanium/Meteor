@@ -192,24 +192,44 @@ class TestMultiStepUndoRestoresByteExact:
             "更早的创建不在本次窗口内，不应被删除"
         )
 
-    async def test_undo_to_seq_stops_at_boundary(self, tmp_path: Path) -> None:
+    async def test_undo_to_seq_refuses_to_clobber_later_writes(self, tmp_path: Path) -> None:
         sid, _ = await _run_writes(tmp_path)
         ws = _ws(tmp_path)
         info = load_session(sid, state_dir=_state(tmp_path))
         events, _ = read_events_readonly(info.events_path)
         effects = [e for e in events if isinstance(e, SideEffectEvent)]
-        # 到第 2 个副作用（写 existing.txt = v1）为止
+        # 范围到第 2 个副作用（写 existing.txt = v1）为止：existing.txt 上还有更晚的
+        # v2 / v3 两次写不在范围内。还原 v1 的前像会把它们抹掉——必须跳过并说明。
         cutoff = effects[1].seq
         outcome = undo_session(info, until_seq=cutoff)
-        assert [t.seq for t in outcome.restored] == [effects[1].seq, effects[0].seq]
-        assert not (ws / "new.txt").exists()
-        assert (ws / "existing.txt").read_text(encoding="utf-8") == "ORIGINAL\n", (
-            "写 existing.txt = v1 的前像是 ORIGINAL，撤销写回前像"
+        assert [t.seq for t in outcome.restored] == [effects[0].seq], (
+            "new.txt 上没有更晚的写，创建照常撤销"
         )
+        assert not (ws / "new.txt").exists()
+        assert (ws / "existing.txt").read_text(encoding="utf-8") == "v3\n", (
+            "范围内更早的写不能静默覆盖范围外更晚的写"
+        )
+        shadowed = [t for t in outcome.skipped if t.seq == effects[1].seq]
+        assert len(shadowed) == 1
+        assert "未撤销的更晚写入" in shadowed[0].reason
         events_after, _ = read_events_readonly(info.events_path)
         undo_events = [e for e in events_after if isinstance(e, UndoEvent)]
         assert len(undo_events) == 1
-        assert undo_events[0].restored == (effects[1].seq, effects[0].seq)
+        assert undo_events[0].restored == (effects[0].seq,)
+        assert undo_events[0].skipped == (effects[1].seq,)
+
+    async def test_undo_to_seq_restores_everything_up_to_boundary(self, tmp_path: Path) -> None:
+        sid, original_digest = await _run_writes(tmp_path)
+        ws = _ws(tmp_path)
+        info = load_session(sid, state_dir=_state(tmp_path))
+        events, _ = read_events_readonly(info.events_path)
+        effects = [e for e in events if isinstance(e, SideEffectEvent)]
+        # 范围覆盖该路径上的全部写入：逐字节回到起点。
+        outcome = undo_session(info, until_seq=effects[-1].seq)
+        assert [t.seq for t in outcome.restored] == [e.seq for e in reversed(effects)]
+        assert outcome.skipped == ()
+        assert _digest(ws / "existing.txt") == original_digest
+        assert not (ws / "new.txt").exists()
 
     async def test_source_log_prefix_and_hash_unchanged_except_appended_event(
         self, tmp_path: Path
@@ -223,10 +243,13 @@ class TestMultiStepUndoRestoresByteExact:
         assert outcome.event is not None
         assert after_bytes.startswith(before_bytes), "原日志前缀必须逐字节不变"
         appended = after_bytes[len(before_bytes):]
-        appended_row = json.loads(appended.decode("utf-8").strip())
-        assert appended_row["type"] == "undo"
-        assert appended_row["seq"] == outcome.event.seq
-        assert _digest(info.events_path) != before_hash, "只追加了 UndoEvent 一行"
+        appended_rows = [
+            json.loads(line) for line in appended.decode("utf-8").splitlines() if line
+        ]
+        assert [row["type"] for row in appended_rows] == ["undo", "harness_message"]
+        assert appended_rows[0]["seq"] == outcome.event.seq
+        assert appended_rows[1]["seq"] == outcome.event.seq + 1, "提示紧跟撤销事件"
+        assert _digest(info.events_path) != before_hash, "只追加了撤销事件与提示"
         # 再读一次：validate_log 干净、无告警
         events, warnings = read_events_readonly(info.events_path)
         assert warnings == ()

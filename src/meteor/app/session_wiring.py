@@ -24,6 +24,7 @@ from meteor.agent.undo import (
     UndoOutcome,
     apply_undo,
     plan_undo,
+    undo_notice,
 )
 from meteor.context.fork import ForkPoint
 from meteor.context.log import FileSessionLog, read_events_readonly
@@ -38,7 +39,15 @@ from meteor.session import (
 )
 from meteor.tools.base import ToolRegistry
 from meteor.tools.snapshot import SnapshotStore
-from meteor.types import AgentSpec, Boundary, Budget, PriceTable, UndoEvent
+from meteor.types import (
+    AgentSpec,
+    Boundary,
+    Budget,
+    HarnessMessageEvent,
+    Message,
+    PriceTable,
+    UndoEvent,
+)
 
 __all__ = [
     "SessionStartup",
@@ -409,7 +418,8 @@ def undo_session(
 
     源日志**只走 ``read_events_readonly``**：不打开 ``FileSessionLog``（它会修尾部
     半行、改文件）。日志不干净（有尾部半行或校验问题）时拒绝执行并保持文件原样；
-    撤销完成后只追加一行 ``UndoEvent``，原前缀逐字节不变。
+    撤销完成后只追加 ``UndoEvent``（确有文件被还原时，再追加一条 ``HarnessMessageEvent``
+    告诉模型磁盘内容变了），原前缀逐字节不变。
 
     Raises:
         SessionWiringError: 日志缺失、尾部不完整/校验失败，或撤销参数非法。
@@ -456,7 +466,17 @@ def undo_session(
         paths=outcome.paths,
         reason=why,
     )
-    _append_event_line(info.events_path, event)
+    notice = undo_notice(outcome)
+    if notice is None:
+        _append_event_lines(info.events_path, (event,))
+    else:
+        harness = HarnessMessageEvent(
+            agent_id=agent_id,
+            parent_id=None,
+            seq=next_seq + 1,
+            message=Message.harness(notice),
+        )
+        _append_event_lines(info.events_path, (event, harness))
     return UndoOutcome(
         plan=outcome.plan,
         restored=outcome.restored,
@@ -469,13 +489,15 @@ def undo_session(
     )
 
 
-def _append_event_line(path: Path, event: UndoEvent) -> None:
-    """向已有日志**只追加**一行事件（不改动已有前缀字节）。"""
-    line = json.dumps(event.to_dict(), ensure_ascii=False)
+def _append_event_lines(path: Path, events: tuple[UndoEvent | HarnessMessageEvent, ...]) -> None:
+    """向已有日志**只追加**若干行事件（一次写入，不改动已有前缀字节）。"""
     raw = path.read_bytes()
     prefix = b"\n" if raw and not raw.endswith(b"\n") else b""
+    lines = "".join(
+        json.dumps(event.to_dict(), ensure_ascii=False) + "\n" for event in events
+    )
     with path.open("ab") as fh:
-        fh.write(prefix + (line + "\n").encode("utf-8"))
+        fh.write(prefix + lines.encode("utf-8"))
         fh.flush()
         os.fsync(fh.fileno())
 
