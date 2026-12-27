@@ -4,7 +4,7 @@ __pycache__/
 .pdm-python
 .pdm-build/        # 可编辑安装的产物
 .pytest_cache/
-.meteor/          # 会话日志与凭证：永远不进版本库
+.meteor/          # 子智能体的私有目录与 worktree（M7-7 / M7-8）：永远不进版本库
 .env
 
 # 本地工具目录（不属于仓库）

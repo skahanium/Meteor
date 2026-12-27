@@ -14,6 +14,7 @@ from __future__ import annotations
 from collections.abc import Iterable
 
 from meteor.agent.delegate import make_delegate_tool
+from meteor.agent.worktree_tool import make_merge_worktree_tool
 from meteor.tools import Tool, create_builtin_registry
 from meteor.tools.base import ToolRegistry
 from meteor.tools.shell import ShellProvider
@@ -30,10 +31,11 @@ def default_tool_registry(
     """应用默认工具表：内置原语 + ``delegate`` + 调用方追加的扩展工具。
 
     顺序固定：内置原语（``read_file`` / ``write_file`` / ``edit_file`` / ``bash`` /
-    ``mark_context`` / ``sweep_context``）→ ``delegate`` → ``extra_tools``。
+    ``mark_context`` / ``sweep_context``）→ ``delegate`` → ``merge_worktree`` →
+    ``extra_tools``。
     """
     return create_builtin_registry(
         shell=shell,
         context_control=context_control,
-        extra_tools=(make_delegate_tool(), *tuple(extra_tools)),
+        extra_tools=(make_delegate_tool(), make_merge_worktree_tool(), *tuple(extra_tools)),
     )

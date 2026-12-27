@@ -47,6 +47,7 @@ __all__ = [
     "TreeError",
     "DepthLimitError",
     "spawn_child",
+    "check_spawnable",
     "finish_child",
     "discard_subtree",
     "discard_children",
@@ -66,6 +67,30 @@ class TreeError(ValueError):
 
 class DepthLimitError(TreeError):
     """派生被深度上限拒绝——**可读原因**（不是静默截断）。"""
+
+
+def check_spawnable(parent: AgentHandle, child_id: str) -> None:
+    """只做派生前的合法性检查（深度上限、id 唯一性）——不建句柄、不记事件。
+
+    工程档需要在创建 worktree 之前就知道这次派生是否合法：否则脏工作区被拒绝
+    前可能已经建了 worktree，或留下了 ``AgentSpawnedEvent``。
+    """
+    if not child_id or not child_id.strip():
+        raise TreeError("子智能体 id 不能为空")
+    if child_id == parent.id:
+        raise TreeError("子智能体 id 不能与父节点相同")
+    tree_root = root_of(parent)
+    if child_id in subtree_ids(tree_root):
+        raise TreeError(
+            f"id {child_id!r} 已在当前树里（整棵树里 id 必须唯一）"
+        )
+    if parent.spec.max_depth <= 0:
+        raise DepthLimitError(
+            f"不能为 {parent.id!r} 再派生子智能体：它已到深度上限"
+            + f"（depth={parent.depth}，max_depth={parent.spec.max_depth}）。"
+            + "继续往下派会超出整棵树的最大深度——请在父节点或更高层完成这项工作；"
+            + "确实需要更深才把父规格的 max_depth 调大。"
+        )
 
 
 def spawn_child(
@@ -106,22 +131,7 @@ def spawn_child(
     """
     from meteor.agent.handle import AgentHandle as _AgentHandle
 
-    if not child_id or not child_id.strip():
-        raise TreeError("子智能体 id 不能为空")
-    if child_id == parent.id:
-        raise TreeError("子智能体 id 不能与父节点相同")
-    tree_root = root_of(parent)
-    if child_id in subtree_ids(tree_root):
-        raise TreeError(
-            f"id {child_id!r} 已在当前树里（整棵树里 id 必须唯一）"
-        )
-    if parent.spec.max_depth <= 0:
-        raise DepthLimitError(
-            f"不能为 {parent.id!r} 再派生子智能体：它已到深度上限"
-            + f"（depth={parent.depth}，max_depth={parent.spec.max_depth}）。"
-            + "继续往下派会超出整棵树的最大深度——请在父节点或更高层完成这项工作；"
-            + "确实需要更深才把父规格的 max_depth 调大。"
-        )
+    check_spawnable(parent, child_id)
 
     # 深度上限沿边递减：显式 spec 也不能把子节点的额度调得比「父 - 1」更大
     # （否则一条链可以绕过根的 max_depth 一路往下派）。
@@ -176,18 +186,49 @@ def finish_child(
     *,
     reason: str = "completed",
     record_event: bool = True,
+    discard_worktree: bool = False,
 ) -> None:
     """回收一个子智能体：从父的 ``children`` 摘掉，记 ``AgentFinishedEvent``（M7-3）。
 
     ``AgentFinishedEvent`` **记在子智能体自己的事件流上**（``agent_id=子``）——
     结束是它自己的事。重复回收幂等（子已摘掉就不再写事件）。
+
+    ``discard_worktree=True`` 只在父取消 / 父异常结束的整树回收路径传（M7-8）：
+    丢弃工程档子智能体的 worktree 不留孤儿；子智能体自己出错 / 正常结束时保留
+    worktree 给父智能体审查、合并或显式放弃。
     """
     if child in parent.children:
         parent.children.remove(child)
+        if discard_worktree:
+            _discard_child_worktree(parent, child)
         if record_event and reason:
             child.record(
                 AgentFinishedEvent(agent_id=child.id, parent_id=parent.id, reason=reason)
             )
+
+
+def _discard_child_worktree(parent: AgentHandle, child: AgentHandle) -> None:
+    """父取消 / 异常结束回收子树时，顺手清理它的工程档 worktree（不留孤儿）。
+
+    只在 ``discard_worktree=True`` 的整树回收路径（父取消 / 父异常结束 / 派生失败）
+    调用。子智能体**自己**正常完成、出错或被取消时 worktree **保留**给父智能体审查、
+    合并或显式放弃（父可能还在跑，产物对它有用）。清理失败不覆盖原始收尾流程。
+    """
+    boundary = child.spec.boundary
+    if boundary.write_isolation != "git-worktree":
+        return
+    root = root_of(parent)
+    root_ws = root.spec.boundary.workspace
+    try:
+        from meteor.agent.worktrees import discard_worktree, worktree_for
+
+        discard_worktree(root_ws, child.id)
+        target = worktree_for(root_ws, child.id)
+        worktrees = getattr(root, "worktrees", None)
+        if isinstance(worktrees, list):
+            worktrees[:] = [item for item in worktrees if item != target]
+    except Exception:  # noqa: BLE001 - 清理失败不能覆盖收尾
+        return
 
 
 def discard_subtree(parent: AgentHandle, child: AgentHandle, *, reason: str = "cancelled") -> None:
@@ -202,7 +243,7 @@ def discard_subtree(parent: AgentHandle, child: AgentHandle, *, reason: str = "c
         pass
     for grandchild in list(child.children):
         discard_subtree(child, grandchild, reason=reason)
-    finish_child(parent, child, reason=reason)
+    finish_child(parent, child, reason=reason, discard_worktree=True)
 
 
 def discard_children(agent: AgentHandle, *, reason: str = "cancelled") -> None:

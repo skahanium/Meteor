@@ -19,6 +19,8 @@ import os
 from meteor.agent.cleanup import clear_spill_dir
 from meteor.agent.fork import ForkedAgent, fork_agent
 from meteor.agent.handle import AgentHandle
+from meteor.agent.private_dirs import cleanup_private_dirs
+from meteor.agent.worktrees import cleanup_worktrees, recover_orphan_worktrees
 from meteor.app.inheritance import tree_cleanup
 from meteor.agent.recovery import RestoredAgent, restore_agent
 from meteor.agent.undo import (
@@ -95,8 +97,9 @@ class SessionStartup:
     def close(self) -> None:
         """执行清理并关闭自己打开的日志（重复调用安全）。
 
-        清理顺序（M5-7）：执行句柄登记簿的清理回调 → 清空 spill 目录里的文件
-        （不删目录本身，也不碰子目录）→ 关闭日志文件。无 spill 时无副作用。
+        清理顺序（M5-7 + M7-7）：执行句柄登记簿的清理回调 → 删除本会话创建的
+        私有写目录（``.meteor/agents/<id>/``，按会话保留、关闭时清理）→ 清空
+        spill 目录里的文件（不删目录本身，也不碰子目录）→ 关闭日志文件。
         """
         if self._closed:
             return
@@ -105,12 +108,18 @@ class SessionStartup:
             tree_cleanup(self.agent, "session_close")
         finally:
             try:
-                clear_spill_dir(self.agent.full_output_dir)
+                cleanup_private_dirs(self.agent, reason="session_close")
             finally:
-                owner = self.log_owner
-                close = getattr(owner, "close", None)
-                if callable(close):
-                    close()
+                try:
+                    cleanup_worktrees(self.agent, reason="session_close")
+                finally:
+                    try:
+                        clear_spill_dir(self.agent.full_output_dir)
+                    finally:
+                        owner = self.log_owner
+                        close = getattr(owner, "close", None)
+                        if callable(close):
+                            close()
 
 
 def _bind_provider(provider: ModelProvider, agent: AgentHandle) -> None:
@@ -287,6 +296,7 @@ def start_new_session(
         budget=pins,
     )
     resolved = _resolve_spec(info, spec, agent_id, budget=budget)
+    recover_orphan_worktrees(resolved.boundary.workspace)
     log = FileSessionLog(info.events_path)
     handle = AgentHandle(
         id=agent_id,
@@ -442,6 +452,7 @@ def _restore(
     pins: SessionBudget | None = None,
     budget_note: str = "",
 ) -> SessionStartup:
+    recover_orphan_worktrees(spec.boundary.workspace)
     restored: RestoredAgent = restore_agent(
         info,
         model=provider,
@@ -510,6 +521,7 @@ def fork_session(
         workspace_override=workspace_override,
         budget=budget,
     )
+    recover_orphan_worktrees(resolved.boundary.workspace)
     forked: ForkedAgent = fork_agent(
         base,
         point,

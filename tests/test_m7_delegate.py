@@ -379,7 +379,7 @@ class TestDelegateEndToEnd:
         provider = ScriptedProvider(
             {
                 "root": parse_replies(
-                    [_delegate_call("把结果写到 out.txt", boundary={"mode": "workspace-write"}), {"text": "父完成"}]
+                    [_delegate_call("把结果写到私有目录", boundary={"mode": "workspace-write"}), {"text": "父完成"}]
                 ),
                 "researcher": parse_replies(
                     [
@@ -388,11 +388,14 @@ class TestDelegateEndToEnd:
                                 {
                                     "id": "c-write",
                                     "name": "write_file",
-                                    "arguments": {"path": "out.txt", "content": "v = 42\n"},
+                                    "arguments": {
+                                        "path": ".meteor/agents/researcher/out.txt",
+                                        "content": "v = 42\n",
+                                    },
                                 }
                             ]
                         },
-                        {"text": "已写入 out.txt。"},
+                        {"text": "已写入私有目录的 out.txt。"},
                     ]
                 ),
             }
@@ -409,9 +412,12 @@ class TestDelegateEndToEnd:
         )
         assert not block.is_error
         assert block.metadata is not None
-        assert block.metadata["changes"] == ("out.txt",)
-        assert "- out.txt" in block.content
-        assert (tmp_path / "out.txt").read_text(encoding="utf-8") == "v = 42\n"
+        assert block.metadata["changes"] == (".meteor/agents/researcher/out.txt",)
+        assert "- .meteor/agents/researcher/out.txt" in block.content
+        assert not (tmp_path / "out.txt").exists(), "子智能体不能直接改主工作区"
+        assert (
+            tmp_path / ".meteor/agents/researcher/out.txt"
+        ).read_text(encoding="utf-8") == "v = 42\n"
 
     async def test_child_return_is_delivered_to_parent_inbox_without_duplicate_message(
         self, tmp_path: Path
@@ -527,8 +533,8 @@ class TestBoundaryAndDepth:
         assert block.is_error and "主机" in block.content
         assert root.children == []
 
-    async def test_default_child_boundary_is_read_only(self, tmp_path: Path) -> None:
-        """不显式给边界时子智能体默认只读 + 仅父工作区：写主工作区被拒绝。"""
+    async def test_default_child_boundary_is_write_isolated(self, tmp_path: Path) -> None:
+        """不显式给边界时子智能体默认写隔离：读父工作区、只写私有目录——写主工作区被拒绝。"""
         provider = ScriptedProvider(
             {
                 "root": parse_replies([_delegate_call("试着写个文件"), {"text": "父完成"}]),
@@ -543,7 +549,7 @@ class TestBoundaryAndDepth:
                                 }
                             ]
                         },
-                        {"text": "写不了，默认边界是只读。"},
+                        {"text": "写不了，主工作区不可写（写隔离）。"},
                     ]
                 ),
             }
@@ -553,13 +559,14 @@ class TestBoundaryAndDepth:
 
         await run_agent(root, turn_id="t-root")
 
-        assert not (tmp_path / "nope.txt").exists(), "默认只读的子智能体不能写主工作区"
+        assert not (tmp_path / "nope.txt").exists(), "默认写隔离的子智能体不能写主工作区"
         block = next(
             e.result for e in root.log.events_for("root") if isinstance(e, ToolResultEvent)
         )
         assert block.metadata is not None
         assert block.metadata["changes"] == ()
         assert "- （无改动）" in block.content
+        assert (tmp_path / ".meteor/agents/researcher").is_dir(), "私有目录应已创建"
 
     async def test_depth_limit_is_enforced_by_delegate(self, tmp_path: Path) -> None:
         provider = ScriptedProvider(
@@ -617,7 +624,10 @@ class TestNestedDelegation:
                                 {
                                     "id": "c-write",
                                     "name": "write_file",
-                                    "arguments": {"path": "mid.txt", "content": "mid\n"},
+                                    "arguments": {
+                                        "path": ".meteor/agents/writer/mid.txt",
+                                        "content": "mid\n",
+                                    },
                                 }
                             ]
                         },
@@ -636,8 +646,8 @@ class TestNestedDelegation:
         )
         assert not block.is_error
         assert block.metadata is not None
-        assert block.metadata["changes"] == ("mid.txt",)
-        assert "- mid.txt" in block.content
+        assert block.metadata["changes"] == (".meteor/agents/writer/mid.txt",)
+        assert "- .meteor/agents/writer/mid.txt" in block.content
 
 
 class TestParallelDelegation:
@@ -1026,7 +1036,8 @@ class TestCliWiring:
         config = Config(workspace=ws)
         agent = create_agent(config, provider=ScriptedProvider({}))  # type: ignore[arg-type]
         names = agent.tools.names()
-        assert names[-1] == "delegate"
+        assert names[-1] == "merge_worktree"
+        assert names[-2] == "delegate"
         assert names[:4] == ("read_file", "write_file", "edit_file", "bash")
 
     def test_default_tool_registry_appends_delegate_after_builtins(self) -> None:
@@ -1041,6 +1052,7 @@ class TestCliWiring:
             "mark_context",
             "sweep_context",
             "delegate",
+            "merge_worktree",
         )
 
 

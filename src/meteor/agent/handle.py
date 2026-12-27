@@ -135,6 +135,12 @@ class AgentHandle:
     #: 收件箱（M7-6）：用户的转向与子智能体的返回。非持久运行期队列——
     #: 循环在下一次装配前由 ``agent/steering.py::drain_steering`` 取出并落成日志事件。
     inbox: deque[InboxMessage] = field(default_factory=deque, repr=False, compare=False)
+    #: 本会话创建的私有写目录（M7-7，仅根句柄使用）：子智能体结束时目录保留
+    #: 供父智能体审查 / 合并，会话关闭时由 ``cleanup_private_dirs`` 统一清理。
+    private_dirs: list[Path] = field(default_factory=list, repr=False, compare=False)
+    #: 本会话创建的工程档 worktree（M7-8，仅根句柄使用）：父智能体合并 / 放弃或
+    #: 会话关闭时清理；异常中断后的孤儿在会话启动与下次创建前回收。
+    worktrees: list[Path] = field(default_factory=list, repr=False, compare=False)
 
     status: AgentStatus = field(default="idle", init=False)
     step: int = field(default=0, init=False)
