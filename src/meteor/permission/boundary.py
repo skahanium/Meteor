@@ -6,6 +6,9 @@ ADR-0004 的五条硬约束之一：**子边界 = 父边界 ∩ 子规格，永�
 * **更宽就拒绝**（``BoundaryWidenError``，理由可读），**不静默截断、不悄悄放宽**；
 * 三项有宽窄次序：工作区（子 ⊆ 父）、档位（read-only < workspace-write < danger-full-access）、
   主机白名单（子 ⊆ 父）；
+* ``write_root``（M7-7 写收窄）：父有写收窄时子必须也有一个写收窄，且落在父工作区之内、
+  不能是父工作区本身（不能退回"写整个工作区"）；父没有写收窄时，子可以加一个更窄的
+  写目录，但不能指向父工作区之外；
 * ``write_isolation`` 不是宽窄维度（私有目录 / worktree 是两种隔离方式，不是能力大小），
   原样保留子规格的值。
 
@@ -14,6 +17,8 @@ ADR-0004 的五条硬约束之一：**子边界 = 父边界 ∩ 子规格，永�
 """
 
 from __future__ import annotations
+
+from pathlib import Path
 
 from meteor.permission.paths import is_within, normalize
 from meteor.types import Boundary, SandboxMode
@@ -35,6 +40,16 @@ MODE_RANK: dict[SandboxMode, int] = {
 
 class BoundaryWidenError(ValueError):
     """试图创建一个边界比父更宽的子智能体（永远禁止）。"""
+
+
+def _is_private_dir_in(workspace: Path, candidate: Path) -> bool:
+    """``candidate`` 是否是 ``workspace`` 下的 ``.meteor/agents/<一段目录名>``。"""
+    try:
+        relative = normalize(candidate).relative_to(normalize(workspace))
+    except ValueError:
+        return False
+    parts = relative.parts
+    return len(parts) == 3 and parts[0] == ".meteor" and parts[1] == "agents"
 
 
 def narrow_boundary(parent: Boundary, child: Boundary) -> Boundary:
@@ -68,11 +83,47 @@ def narrow_boundary(parent: Boundary, child: Boundary) -> Boundary:
             + " 不在父边界的 allowed_hosts 白名单内——子边界不能比父更宽。"
         )
 
+    child_write_root = (
+        normalize(child.write_root) if child.write_root is not None else None
+    )
+    if parent.write_root is not None and child.mode != "read-only":
+        parent_root = normalize(parent.write_root)
+        parent_container = parent_root.parent
+        if child_write_root is None:
+            raise BoundaryWidenError(
+                "父边界有写收窄（write_root），子智能体却要求写整个工作区——"
+                + "子边界不能比父更宽（写目录只能收窄，不能丢掉）。"
+            )
+        # 默认档写隔离：每个子智能体拥有**自己的**私有目录，同属
+        # ``<工作区>/.meteor/agents/`` 容器（兄弟目录，不互相覆盖）；其余写收窄
+        # 只允许落在父写目录之内。容器本身不能当写目录（那等于共享所有子智能体的目录）。
+        is_private_sibling = (
+            child_write_root.parent == parent_container
+            and parent_container.name == "agents"
+            and parent_container.parent.name == ".meteor"
+        )
+        inside_parent = is_within(child_write_root, parent_root)
+        own_private_dir = _is_private_dir_in(child_ws, child_write_root)
+        if child_write_root == parent_container or not (
+            is_private_sibling or inside_parent or own_private_dir
+        ):
+            raise BoundaryWidenError(
+                f"子智能体的写目录 {child_write_root} 不在父写目录的私有容器之内——"
+                + "子边界不能比父更宽（写目录只能收窄，不能换到别处或更外层）。"
+            )
+    elif child_write_root is not None:
+        if child_write_root == parent_ws or not is_within(child_write_root, parent_ws):
+            raise BoundaryWidenError(
+                f"子智能体的写目录 {child_write_root} 不在父工作区 {parent_ws} 之内——"
+                + "写目录只能收窄到父工作区里的子目录，不能换到别处或更外层。"
+            )
+
     return Boundary(
         workspace=child_ws,
         mode=child.mode,
         write_isolation=child.write_isolation,
         allowed_hosts=child.allowed_hosts,
+        write_root=child_write_root,
     )
 
 

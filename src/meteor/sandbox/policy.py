@@ -83,7 +83,21 @@ def policy_for(
     inside_extra = tuple(normalize(root) for root in extra_roots)
 
     writable: list[Path] = []
-    if boundary.mode == "danger-full-access":
+    write_root = normalize(boundary.write_root) if boundary.write_root is not None else None
+    if boundary.mode == "read-only":
+        # read-only：可写根为空——"只读"由操作系统强制，不再靠判定兜底。
+        pass
+    elif write_root is not None:
+        # M7-7 默认档写隔离：只要给了写收窄，子进程**只能写私有目录**
+        # （与判定器的写收窄一致）——即使档位是 workspace-write 或 danger-full-access，
+        # 也不给工作区、会话临时目录与获批路径的可写根，`bash` 同样写不了主工作区。
+        writable.append(write_root)
+        # 用户临时根保留给解释器 / git 等进程自身的临时文件（与 M6-1 同因）。
+        # 但工作区恰好落在临时根里时（例如临时目录里的项目）不能放行它——
+        # 否则 `subpath /private/var/folders` 会把主工作区一并变成可写。
+        if not is_within(workspace, USER_TEMP_ROOT):
+            writable.append(USER_TEMP_ROOT)
+    elif boundary.mode == "danger-full-access":
         # 不限制工作区读写；宪法层仍然靠下面的 deny 兜住。
         writable.append(Path("/"))
     elif boundary.mode == "workspace-write":
@@ -99,9 +113,10 @@ def policy_for(
             if any(is_within(path, root) for root in denied):
                 continue
             writable.append(path)
-    # read-only：可写根为空——"只读"由操作系统强制，不再靠判定兜底。
 
     readable: list[Path] = [workspace, *inside_extra]
+    if write_root is not None:
+        readable.append(write_root)
     readable.extend(Path(item) for item in granted_paths)
 
     hosts = tuple(boundary.allowed_hosts) + tuple(granted_hosts)

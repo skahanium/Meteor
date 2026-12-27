@@ -57,15 +57,32 @@ _SANDBOX_HINT_READ_ONLY = (
     "只读由操作系统强制，写操作一律被拒绝。**申请授权也不会放行写**"
     "（只读档位不开放写的申请通道）；请改用只读的做法。"
 )
+_SANDBOX_HINT_WRITE_ISOLATED = (
+    "提示：本次命令在操作系统沙箱内执行（macOS Seatbelt），当前智能体启用了写隔离——"
+    "只能写自己的隔离目录（默认档 .meteor/agents/<agent_id>/，工程档 .meteor/worktrees/<agent_id>/），"
+    "主工作区与其余路径只读。这是写隔离的预期行为；产物由父智能体审查后合并。"
+)
 
 
-def _sandbox_denial_hint(text: str, exit_code: int, *, read_only: bool = False) -> str | None:
+def _sandbox_denial_hint(
+    text: str,
+    exit_code: int,
+    *,
+    read_only: bool = False,
+    write_isolated: bool = False,
+) -> str | None:
     """失败输出看起来像"被沙箱拒绝"时返回可读说明，否则 ``None``。
 
     只在**沙箱真的生效**时调用（第 1 级没有这回事，提示会是谎报）。
-    ``read_only`` 为真时用只读档位的文案——不说"可以申请授权"，因为申请了也没用。
+    ``read_only`` 为真时用只读档位的文案——不说"可以申请授权"，因为申请了也没用；
+    ``write_isolated`` 为真时说明写隔离档：只能写私有目录，主工作区只读。
     """
-    hint = _SANDBOX_HINT_READ_ONLY if read_only else _SANDBOX_HINT
+    if read_only:
+        hint = _SANDBOX_HINT_READ_ONLY
+    elif write_isolated:
+        hint = _SANDBOX_HINT_WRITE_ISOLATED
+    else:
+        hint = _SANDBOX_HINT
     if exit_code < 0:  # 被信号杀死——沙箱下常见于结构性违规
         return hint
     lowered = text.lower()
@@ -224,9 +241,15 @@ def make_bash_tool(
                 sep = "" if text.endswith("\n") else "\n"
                 text = f"{text}{sep}[退出码：{exit_code}]"
                 if sandboxed:
+                    boundary = ctx.boundary
                     hint = _sandbox_denial_hint(
                         text, exit_code,
-                        read_only=ctx.boundary is not None and ctx.boundary.mode == "read-only",
+                        read_only=boundary is not None and boundary.mode == "read-only",
+                        write_isolated=(
+                            boundary is not None
+                            and boundary.write_root is not None
+                            and boundary.mode != "read-only"
+                        ),
                     )
                     if hint is not None:
                         text = f"{text}\n{hint}"

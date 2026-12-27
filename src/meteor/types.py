@@ -38,6 +38,7 @@ __all__ = [
     "InboxMessage",
     "SandboxMode",
     "WriteIsolation",
+    "WorktreeAction",
     "AgentStatus",
     "utc_now",
     "TextBlock",
@@ -65,6 +66,7 @@ __all__ = [
     "TreeSnapshot",
     "AgentSpawnedEvent",
     "AgentFinishedEvent",
+    "WorktreeEvent",
     "BaseEvent",
     "TurnStartedEvent",
     "UserMessageEvent",
@@ -131,6 +133,10 @@ MarkSource = Literal["rule", "model"]
 InboxKind = Literal["steering", "child_return"]
 SandboxMode = Literal["read-only", "workspace-write", "danger-full-access"]
 WriteIsolation = Literal["private-dir", "git-worktree"]
+#: 工程档写隔离的记账动作（M7-8）。
+WorktreeAction = Literal[
+    "created", "degraded", "merged", "merge_failed", "cleaned"
+]
 #: 钩子点（M6-6，对齐 ``docs/20-design/loop.svg`` 预留的三处）：
 #: ``before_request`` 装配后、发模型前；``permission`` 工具管道判定之后、执行之前；
 #: ``after_turn`` 记账后。**只有三个**——"钩子只在明确的几个点"（解耦地图第 4 条）。
@@ -441,12 +447,18 @@ ModelStreamEvent = TextDelta | ReasoningDelta | ToolCallDelta | MessageDone
 
 @dataclass(frozen=True)
 class Boundary:
-    """一个智能体的能力边界声明。"""
+    """一个智能体的能力边界声明。
+
+    ``write_root`` 是**写收窄**（M7-7）：给定时该智能体只能写这个目录
+    （默认档写隔离下是 ``<工作区>/.meteor/agents/<agent_id>/``），读范围仍是
+    ``workspace``。``None`` 表示沿用档位对工作区的默认可写范围（根智能体）。
+    """
 
     workspace: Path
     mode: SandboxMode = "workspace-write"
     write_isolation: WriteIsolation = "private-dir"
     allowed_hosts: tuple[str, ...] = ()
+    write_root: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -1098,6 +1110,30 @@ class AgentFinishedEvent(BaseEvent):
 
 
 @dataclass(frozen=True, kw_only=True)
+class WorktreeEvent(BaseEvent):
+    """工程档（git worktree）写隔离的记账事件（M7-8 / ADR-0024）。
+
+    ``action`` 说明发生了什么：``created``（创建了 worktree）、``degraded``
+    （非 Git / 零 commit 自动降级为默认档私有目录并告知父智能体）、``merged``
+    （父显式合并成功）、``merge_failed``（合并冲突 / 失败，主工作区未改）、
+    ``cleaned``（清理 / 放弃）。
+    ``files`` 是合并的路径清单（相对工作区）；``reason`` 是可读说明。
+
+    本事件**不投影进模型上下文**——模型通过工具结果（delegate / merge_worktree）
+    知道发生了什么。
+    """
+
+    event_type: ClassVar[str] = "worktree"
+
+    action: WorktreeAction
+    child_id: str = ""
+    path: str = ""
+    branch: str = ""
+    files: tuple[str, ...] = ()
+    reason: str = ""
+
+
+@dataclass(frozen=True, kw_only=True)
 class TextDeltaEvent(BaseEvent):
     """前端实时渲染用的文本增量事件（不落持久化日志）。"""
 
@@ -1142,6 +1178,7 @@ LogEvent = (
     | UndoEvent
     | AgentSpawnedEvent
     | AgentFinishedEvent
+    | WorktreeEvent
 )
 
 #: 核心发往前端的全部事件联合类型（持久化事件 + 流式增量事件）。
@@ -1324,6 +1361,7 @@ EVENT_REGISTRY: dict[str, type[LogEvent]] = {
         UndoEvent,
         AgentSpawnedEvent,
         AgentFinishedEvent,
+        WorktreeEvent,
     )
 }
 
@@ -1559,6 +1597,18 @@ def event_from_dict(row: Any) -> LogEvent:
         kwargs["model"] = _optional_str(row, "model", raw_type, "")
     elif cls is AgentFinishedEvent:
         kwargs["reason"] = _optional_str(row, "reason", raw_type, "completed")
+    elif cls is WorktreeEvent:
+        kwargs["action"] = _require_choice(
+            row,
+            "action",
+            raw_type,
+            ("created", "degraded", "merged", "merge_failed", "cleaned"),
+        )
+        kwargs["child_id"] = _optional_str(row, "child_id", raw_type, "")
+        kwargs["path"] = _optional_str(row, "path", raw_type, "")
+        kwargs["branch"] = _optional_str(row, "branch", raw_type, "")
+        kwargs["files"] = _require_str_tuple(row, "files", raw_type) if "files" in row else ()
+        kwargs["reason"] = _optional_str(row, "reason", raw_type, "")
 
     # 未知的多余字段直接报错：日志格式是严格契约，悄悄丢弃等于伪造历史。
     known_fields = {item.name for item in fields(cls)}

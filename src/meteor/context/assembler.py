@@ -280,12 +280,21 @@ def _build_system_sections(base_prompt: str, spec: AgentSpec) -> tuple[SystemSec
     sections: list[SystemSection] = []
     if base_prompt:
         sections.append(SystemSection(name="identity", content=base_prompt))
-    sections.append(
-        SystemSection(
-            name="environment",
-            content=f"工作区目录：{spec.boundary.workspace}",
-        )
-    )
+    environment = f"工作区目录：{spec.boundary.workspace}"
+    if spec.boundary.write_root is not None:
+        if spec.boundary.write_isolation == "git-worktree":
+            environment += (
+                f"\n可写目录：{spec.boundary.write_root}"
+                "（工程档写隔离：这是基于 HEAD 的独立 worktree，可在其中改代码并自跑测试；"
+                "不要 git commit——只改文件，由父智能体用 merge_worktree 显式合并）"
+            )
+        else:
+            environment += (
+                f"\n可写目录：{spec.boundary.write_root}"
+                "（写隔离：只能写这个目录，工作区与其余路径只读；"
+                "产物由父智能体审查后合并）"
+            )
+    sections.append(SystemSection(name="environment", content=environment))
     sections.extend(spec.system_sections)
     return tuple(sections)
 

@@ -93,6 +93,7 @@ def wire_permissions(
             mode=mode,
             write_isolation=boundary.write_isolation,
             allowed_hosts=boundary.allowed_hosts,
+            write_root=boundary.write_root,
         )
         agent.spec = _replace_boundary(agent.spec, boundary)
 

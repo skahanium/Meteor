@@ -164,6 +164,26 @@ class PermissionEngine:
                     targets=(str(readonly_hit),),
                 )
 
+        # 1c. 写收窄（M7-7）：默认档写隔离下子智能体只能写自己的私有目录
+        #     （``Boundary.write_root``），读工作区照旧。主工作区在此引擎看来只读：
+        #     写原语与申请写主工作区的 grant 都 deny（不是 ask），规则文件与批准都救不回来。
+        if resolved.action == "write" and resolved.paths:
+            write_root = self._write_root()
+            if write_root is not None:
+                outside_write = tuple(
+                    path for path in resolved.paths if not is_within(path, write_root)
+                )
+                if outside_write:
+                    return Decision(
+                        verdict="deny",
+                        reason=(
+                            f"写隔离（{self._isolation_label()}）：当前智能体只能写 "
+                            f"{display_path(write_root, self.boundary.workspace)}；"
+                            "其余路径不可写（产物由父智能体审查后合并）。"
+                        ),
+                        targets=tuple(str(path) for path in outside_write),
+                    )
+
         # 2. read-only 档位（ADR-0018 决定一）：
         #    - 写原语（write）一律 deny，不开放申请通道——"只读"是这一档的人设；
         #    - exec（含 bash）：**只读由操作系统强制时 allow**（M6-5，兑现 ADR-0018 的
@@ -227,6 +247,23 @@ class PermissionEngine:
                             "（opaque，无法静态解析操作意图），不能凭“没申请越界资源”放行——"
                             "它可能读写任何路径。需要一次性批准；要免批请给它声明路径参数"
                             "（配置里映射 path_args）——没有路径声明的 opaque 工具，规则也够不着它。"
+                        ),
+                        targets=self._targets(resolved),
+                    )
+                if (
+                    self._write_root() is not None
+                    and self.mode != "read-only"
+                    and not self.readonly_enforced
+                ):
+                    # 写隔离（M7-7）：`bash` 是黑盒，没有生效的第 2 级沙箱时
+                    # 判定拦不住它写主工作区。降级不能放宽判定——退回逐条 ask，
+                    # 让人确认这条命令不会写主工作区（第 2 级生效时由操作系统强制）。
+                    return Decision(
+                        verdict="ask",
+                        reason=(
+                            "当前智能体启用了写隔离（只能写自己的隔离目录），但操作系统沙箱"
+                            "没有生效——`bash` 是黑盒，判定无法确认它不会写主工作区，"
+                            "每条命令都需要你确认（第 2 级沙箱生效时由操作系统强制只写隔离目录）。"
                         ),
                         targets=self._targets(resolved),
                     )
@@ -368,11 +405,26 @@ class PermissionEngine:
         return tuple(str(path) for path in resolved.paths) + resolved.hosts
 
     def _inside_roots(self) -> tuple[Path, ...]:
-        return (
-            (normalize(self.boundary.workspace),)
-            + tuple(normalize(root) for root in self.extra_roots)
-            + tuple(normalize(root) for root in self.readonly_roots)
-        )
+        roots = [
+            normalize(self.boundary.workspace),
+            *(normalize(root) for root in self.extra_roots),
+            *(normalize(root) for root in self.readonly_roots),
+        ]
+        write_root = self._write_root()
+        if write_root is not None:
+            roots.append(write_root)
+        return tuple(roots)
+
+    def _write_root(self) -> Path | None:
+        """当前的写收窄根（M7-7/M7-8）：``Boundary.write_root`` 规范化后的值。"""
+        if self.boundary.write_root is None:
+            return None
+        return normalize(self.boundary.write_root)
+
+    def _isolation_label(self) -> str:
+        if self.boundary.write_isolation == "git-worktree":
+            return "工程档 worktree"
+        return "默认档私有目录"
 
     def _first_readonly_root(self, resolved: _Resolved) -> Path | None:
         """本次操作有没有碰到只读根里的路径（写与申请授权去写都要 deny）。"""

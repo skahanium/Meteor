@@ -33,6 +33,7 @@ from meteor.types import (
     McpToolCallEvent,
     AgentSpawnedEvent,
     AgentFinishedEvent,
+    WorktreeEvent,
     SkillLoadedEvent,
     SnapshotEvent,
     UndoEvent,
@@ -238,6 +239,11 @@ def sample_events() -> list[BaseEvent]:
         AgentFinishedEvent(
             agent_id="child-a", parent_id="root", seq=27, ts="2026-12-21T10:00:26+00:00",
             reason="completed",
+        ),
+        WorktreeEvent(
+            agent_id="root", parent_id=None, seq=28, ts="2026-12-21T10:00:27+00:00",
+            action="created", child_id="child-a", path="/tmp/ws/.meteor/worktrees/child-a",
+            branch="meteor/child-a", reason="工程档",
         ),
     ]
 
