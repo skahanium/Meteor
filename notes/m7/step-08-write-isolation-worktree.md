@@ -2,8 +2,99 @@
 
 > 生命周期：M7 阶段结束时删除。结论回写 `docs/20-design/decisions/0024-write-isolation.md`（定稿依据）、`docs/20-design/boundary.md`、`docs/30-guide/debugging.md`（查 worktree 问题）。
 
-> **状态：** 探路已完成（M7-1），本施工单的二·五节按实测写死；下面状态块在实现时回填。
-> 落地：待填 | 新增测试：待填 | 与施工单不同的地方：待填 | 局限：待填
+> **状态：** 完成
+
+> **落地：**
+> - `src/meteor/agent/worktrees.py`（新建）：`create_worktree`（`git worktree add -b meteor/<id> <path> HEAD`、
+>   非 Git / 零 commit → `WorktreeUnavailable`、脏工作区按 D8 拒绝、目标残留先回收、`.meteor/`
+>   忽略 / 本地 `info/exclude`、容器与叶子符号链接拒绝）、`collect_worktree_changes`（`add -N` +
+>   `diff --no-renames --name-status HEAD`，排除 `.pytest_cache` / `__pycache__` 等）、`merge_worktree`
+>   （只对清单内文件生成 `git diff --binary` 补丁 → 主工作区 `git apply --binary`；冲突原子失败、
+>   保留 worktree；成功清理）、`discard_worktree`、`cleanup_worktrees`、`recover_orphan_worktrees`
+>   （`unlock` → `prune` → `branch -D`）、`worktree_diff_stat` / `worktree_head_info`；
+> - `src/meteor/agent/worktree_tool.py`（新建）：父智能体显式 `merge_worktree(child_id, action=merge|discard)`
+>   工具（校验直接父关系、记录 `WorktreeEvent`）；`app/tool_wiring.py::default_tool_registry()` 装配在
+>   `delegate` 之后；`tests/test_m7_delegate.py` 两格工具顺序断言同步更新；
+> - `src/meteor/types.py`：新增 `WorktreeAction` / `WorktreeEvent`（`created` / `degraded` / `merged` /
+>   `merge_failed` / `cleaned`；持久化事件、不投影进模型上下文、`LOG_FORMAT_VERSION` 仍为 1）；
+> - `src/meteor/agent/inheritance.py`：`spawn_inherited_child` 支持 `git-worktree` 档——创建前预检
+>   （深度 / id / 预算 / 边界收窄）、创建 worktree、把子边界收窄到 worktree（`workspace` 与
+>   `write_root` 都是 worktree）、非 Git / 零 commit 自动降级为默认档私有目录并记
+>   `WorktreeEvent(degraded)`；创建 / 继承失败回收 worktree 不留孤儿；
+> - `src/meteor/agent/tree.py`：`check_spawnable` 预检抽取；`finish_child(discard_worktree=…)` /
+>   `discard_subtree` 在父取消 / 异常结束时丢弃工程档 worktree；`agent/handle.py` 新增
+>   `AgentHandle.worktrees`；
+> - `src/meteor/agent/delegate.py`：`spec.boundary.write_isolation` 显式选择工程档（默认仍是私有目录；
+>   只读父拒绝工程档）；`changes` 为 diff 摘要条目（嵌套子树工程档 + 默认档私有目录一并汇总）；
+>   回传与 metadata 附 `write_isolation` / `worktree` / `branch` / `base_head` / `diff_stat`，
+>   降级时附 `[写隔离降级]` 原因与 `degraded_from`；
+> - `src/meteor/app/session_wiring.py`：`SessionStartup.close()` 增加 `cleanup_worktrees`；新建 / 恢复 /
+>   分叉启动时 `recover_orphan_worktrees`；
+> - `src/meteor/permission/engine.py` / `tools/bash.py` / `context/assembler.py`：写收窄拒绝理由区分
+>   工程档 / 默认档；沙箱提示与子智能体 environment 段写明 worktree 可写目录、"不要 git commit"、
+>   父用 `merge_worktree` 合并；
+> - `tests/test_m7_write_isolation_worktree.py`（新建，68 个用例，10 个测试类，真实 git 仓库；
+>   含回顾修复的 15 条回归用例与 Seatbelt 下的工程档端到端）；
+>   `tests/test_event_codec.py` 补 `WorktreeEvent` 样例；`tests/test_architecture_guard.py` 第 31 条守卫；
+>   `docs/30-guide/development.md` / `testing.md` / `debugging.md` / `boundary.md` / `overview.md` /
+>   `10-concepts/03-tools.md` / `09-multi-agent.md` / ADR-0018 / 0023 / 0024 回写。
+
+> **新增测试数与文件：** 68 个用例 / 1 个文件；零回归：**2395 passed / 3 skipped**
+> （2325 + 50）；`basedpyright` 0/0；守卫 **31 条**全过（元测试同步）；`loop.py` 仍 **289 行**（未动）；
+> `check_svg.py` 全过。
+
+> **与施工单不同需要说明的地方：**
+> 1. **合并入口是父工具 `merge_worktree`**：施工单写"父智能体审查后显式执行"，落成工具后父模型
+>    在收到 delegate 回传（含 worktree 路径 / 分支 / diff 摘要）后显式调用；工具只允许派生该子
+>    智能体的直接父调用；`action="discard"` 用于放弃；
+> 2. **`.meteor/` 忽略回退到 `.git/info/exclude`**：施工单要求 `.gitignore`；用户仓库没有写
+>    `.meteor/` 时不擅自改 `.gitignore`，改用仓库本地 `info/exclude`（同样是 git 忽略，不弄脏
+>    主工作区）；
+> 3. **子智能体不提交已落成检查**：系统提示写明"不要 git commit"；`merge_worktree` 若发现 worktree
+>    HEAD 不是主工作区 HEAD 的祖先（子提交过）会拒绝合并；
+> 4. **嵌套工程档会被收窄器拒绝**：工程档子边界是它的 worktree，再派工程档时 worktree 路径落在
+>    根工作区的 `.meteor/worktrees/` 下、不在父边界工作区内；这是边界"永不更宽"的正确结果，
+>    已在 debugging 文档写明；
+> 5. **父异常结束丢弃 worktree**：`discard_subtree` → `finish_child(discard_worktree=True)` 在取消 /
+>    错误路径清理；子自身出错 / 正常结束时**保留** worktree 给父审查（父可 merge 或 discard）；
+> 6. **写前快照路径语义（D18）**：子智能体在 worktree 内的写入照常走根会话 `SnapshotStore`，
+>    记录的是 worktree 里的实际路径（`.meteor/worktrees/<id>/...`），可被子智能体自己撤销；
+>    父合并只改主工作区文件，不动快照目录与 worktree 之外的会话状态目录。
+
+> **局限：**
+> - 工程档是完整检出（W15：每个子一份磁盘与检出时间，大仓库线性增长；不做复用 / 缓存）；
+> - 主工作区脏时拒绝创建（用户需先提交或暂存；不自动 stash）；
+> - 合并冲突由父显式处理（`git apply` 原子失败、不改主工作区），harness 不做语义合并；
+> - 子智能体不能提交，因此不能用 `cherry-pick`；
+> - 非 Git 仓库 / 零 commit 降级为默认档，只能在回传里告知 + 记事件；
+> - 第 1 级（无 OS 沙箱）下工程档 `bash` 与默认档同局限（逐条 ask）；
+> - 同一工作区并发多会话时孤儿回收可能清掉另一会话尚未合并的 worktree。
+
+## 〇、回顾修复（2026-12-27，M7-5～M7-8 复查一轮）
+
+带怀疑重读委派 / 收件箱 / 两档写隔离后，用探针确认并修了 8 处（全部有回归用例）：
+
+1. **混合档位被 D8 误拒**：仓库没忽略 `.meteor/`、同一会话先派默认档（目录里有文件）再派工程档时，
+   `git status` 报 `?? .meteor/` → 被当成用户的脏改动。脏检查现在排除 `.meteor/`；
+2. **工作区是仓库子目录时内容越界**：worktree 检出整个仓库，子智能体能读到工作区之外的文件。
+   现在按 `WorktreeUnavailable` 降级并告知，不创建 worktree；
+3. **子智能体名不能当分支名**：`fix: bug` 之类只有 git 原始报错；创建前 `check-ref-format` 预检；
+4. **大改动集命令行超长**：`add -N` 改走 stdin；补丁按 200 文件分块 `diff` 后拼接（`git apply` 仍原子）；
+   检出 / 应用补丁超时放宽到 300 秒；
+5. **派生后半段失败留半成品**：引擎派生抛异常时子节点留在树上、worktree 与登记项都没回收。
+   现在统一摘节点、记 `AgentFinishedEvent(error)`、丢弃 worktree、撤销登记；
+6. **`record_event=False` 仍记 `WorktreeEvent`**：与 `AgentSpawnedEvent` 同开关；
+7. **只读档位能借 `merge_worktree` 写主工作区**：工具声明为 `read`（路径不在参数里），
+   只读父现在被显式拒绝；
+8. **只读 + 工程档的请求**：直接拒绝（工程档需要写 worktree）。
+
+**与总计划的一处偏差**：计划把"worktree 宽限期"列为待拍板的数字；实现里会话启动的孤儿回收
+**没有宽限期**（立即回收）。这是有意的取舍——无主的 `meteor/*` 分支与未经审查的改动不可信——
+代价是父进程崩溃后未合并的工作会在下次启动时丢掉。已写进 ADR-0024 的局限，待实测后再决定
+是否加宽限期或"回收前导出补丁"。
+
+**写明但没改的设计边界**：工程档子智能体只能再派**只读**孙智能体（默认档孙子的私有目录在它的
+worktree 之外，收窄器拒绝）；合并并清理 worktree 后子再 `undo()` 不会回滚已合并到主工作区的改动。
 
 ## 一、目标
 

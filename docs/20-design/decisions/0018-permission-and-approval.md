@@ -14,7 +14,11 @@
 > 放行，其余 opaque 一律 ask（见"opaque 工具的边界内放行"一节）；
 > 2026-12-27 修订：M7-4 边界与判定沿树继承——边界收窄器 `permission/boundary.py`、
 > `PermissionEngine.derive_child`（子引擎继承父引擎、只收窄）、子边界永不更宽
-> （见"M7-4 修订：边界与判定沿树继承"一节））
+> （见"M7-4 修订：边界与判定沿树继承"一节）；
+> 2026-12-27 修订：M7-7 写收窄——`Boundary.write_root`（默认档子智能体只写私有目录，
+> 判定 deny + 沙箱收窄可写根，见"M7-7 修订：写收窄"一节）；
+> 2026-12-27 修订：M7-8 工程档写隔离——`write_root`/`workspace` 收窄到 `.meteor/worktrees/<id>/`
+> 并沿用同一写收窄判定（见"M7-7 修订：写收窄"末尾补充））
 
 ## 背景
 
@@ -319,6 +323,33 @@ ADR-0004 决定第 5 条里，有三件事归本 ADR 管：**子边界 = 父边�
 调用方必须走 `spawn_inherited_child`（**M7-5 的 `delegate` 工具已走它**，
 `tests/test_architecture_guard.py` 守着 `delegate.py` 不得直接调 `spawn_child`）。
 **降级不放宽**：`readonly_enforced=False` 的父引擎派生出的子引擎也不可能是 `True`。
+
+## M7-7 修订：写收窄（`Boundary.write_root`，2026-12-27）
+
+ADR-0004 的两档写隔离落默认档时，判定器多了一个宽窄维度：**写目录**（`Boundary.write_root`）。
+
+- **子智能体只写私有目录**：默认档子智能体的 `write_root = <工作区>/.meteor/agents/<agent_id>/`；
+  写原语 / 写 grant 落在 `write_root` 外一律 **deny**（规则文件 `allow`、人批准、
+  `danger-full-access` 档位都救不回来）；读工作区照旧 allow（边界内零打扰）；
+- **`narrow_boundary` 的第四条**：父有写收窄时子不能丢掉它、不能写整个工作区、不能换到
+  父私有目录容器之外；兄弟私有目录（各子智能体自己的目录）允许，容器本身不算写目录；
+  父没有写收窄时子可以加一个落在父工作区内的写目录；
+- **降级不放宽**：没有生效的第 2 级沙箱时，写隔离下的 `bash`（opaque + exec）退回逐条
+  **ask**——`bash` 是黑盒，判定无法确认它不会写主工作区；第 2 级生效时由沙箱强制
+  （`sandbox/policy.py` 的可写根只含 `write_root` + 用户临时根）；
+- **落点**：`permission/engine.py` 的 `decide()` 在只读根之后、档位检查之前做写收窄判定；
+  `_inside_roots()` 把 `write_root` 也算边界内（私有目录的读取零打扰）。
+  `agent/private_dirs.py` 负责目录创建 / 权限 / 清理 / 扫描（只依赖 `permission.paths`，
+  有架构守卫）。
+
+**M7-8 工程档（2026-12-27）**：`write_isolation="git-worktree"` 的子智能体 `workspace`
+与 `write_root` 都收窄到 `.meteor/worktrees/<agent_id>/`——判定器的写收窄路径完全复用
+（写 worktree 内 allow、写主工作区 deny），`narrow_boundary` 把它当工作区 / 写目录
+两级收窄校验，写收窄下的 `bash` 降级语义（无第 2 级沙箱时逐条 ask）不变；父智能体的
+显式合并走独立的 `merge_worktree` 工具，不经过子智能体边界，只校验父子关系。
+
+**局限**：第 1 级（无操作系统沙箱）下 `bash` 仍能写主工作区（逐条 ask 让人判断，
+但 `rm` 拦不住）；这是写隔离档在降级路径上的已知局限，横幅会如实说明沙箱级别。
 
 ## 记账事件（M3-1 的字段依据）
 

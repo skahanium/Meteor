@@ -71,9 +71,13 @@ async def run_agent(agent):      # agent 是参数，不是特例
 
 - **私有目录**：每个智能体写自己的目录（`.meteor/agents/<id>/`），父智能体审查后合并。
   零成本，但**改代码并自跑测试**的场景不成立——改动落在私有目录里，
-  测试跑在主工作区上，根本测不到它的改动；
-- **Git worktree**：基于 `HEAD` 创建独立副本，边界收窄到该副本，能独立跑测试。
-  成熟基础设施，复杂度远低于自研合并算法。
+  测试跑在主工作区上，根本测不到它的改动。M7-7 已落地默认档（`Boundary.write_root` 写收窄、
+  判定 + 沙箱双保险、目录扫描产物清单、按会话保留 / 关闭清理）；
+- **Git worktree**：基于 `HEAD` 创建独立副本（`.meteor/worktrees/<id>/`），边界收窄到该副本，
+  能独立跑测试；子智能体不提交，父智能体审查后用 `merge_worktree` 显式合并
+  （`git add -N` → `git diff --binary HEAD` → 主工作区 `git apply`；冲突不静默覆盖）；
+  非 Git 仓库 / 零 commit 自动降级为默认档并明确告知；主工作区有未提交改动时按 D8 拒绝创建
+  （不自动 stash）。M7-8 已落地。
 
 无论哪条路，**父智能体仍是唯一能写主工作区的角色**——"谁改了什么"始终有单一责任链。
 代价是父智能体要多一步合并，这是**有意的摩擦**。
@@ -116,8 +120,10 @@ async def run_agent(agent):      # agent 是参数，不是特例
 |---|---|
 | `agent/loop.py` | 循环只做编排；`run_agent(agent)` 已经是"每个智能体一个循环"的形状 |
 | `agent/tree.py` | 树结构、派生与回收、深度上限（`AgentSpec.max_depth`）、树级快照（`TreeSnapshot`） |
-| `agent/delegate.py` | `delegate(spec, task)` 工具（M7-5 已落地）；回传 = 结果 + 关键依据 + 改动清单；默认最小边界为只读 + 仅工作区 |
+| `agent/delegate.py` | `delegate(spec, task)` 工具（M7-5 已落地）；回传 = 结果 + 关键依据 + 改动清单；默认写隔离档：读工作区、只写私有目录（M7-7） |
 | `agent/steering.py` | inbox（转向消息 / 子返回）与压缩检查，**外提**（M7-6 已落地；循环只留一次 `drain_steering` 调用） |
+| `agent/private_dirs.py` | 默认档写隔离的私有目录：创建 / 权限 / 残留处理 / 产物扫描 / 会话关闭清理（M7-7 已落地） |
+| `agent/worktrees.py` / `agent/worktree_tool.py` | 工程档写隔离：worktree 创建 / 改动清单 / 显式合并（`add -N` + `diff --binary` + `apply`）/ 清理与孤儿回收；父工具 `merge_worktree`（M7-8 已落地） |
 | `agent/budget.py` | 树级预算投影（继续只依赖 `types.py`） |
 | `app/tui/` | 智能体树、可折叠子智能体面板、待批准队列、预算仪表 |
 | `permission/approval.py` | 审批接缝保持异步（`ask` 协议）；TUI 用队列式实现 |
@@ -150,7 +156,9 @@ pdm run python -m meteor.testing.delegation_experiment --all  # 交接税与上�
 - **委派的收益依赖模型**：较新较强的模型上，多智能体常常打平或输给优化过的单智能体。
   Meteor 的立场是"提供能力 + 劝阻滥用"，不是"委派一定更好"；
 - **默认档写隔离共享读视图**：子智能体可能读到父智能体正在修改的中间状态；
-- **工程档基于 `HEAD`**：不含主工作区未提交的脏改动（需要显式处理或要求先提交）；
+- **工程档基于 `HEAD`**：不含主工作区未提交的脏改动——主工作区脏时按 D8 拒绝创建，需要先提交或暂存；
+- **工程档是完整检出**：大仓库上每个子智能体一份磁盘与检出时间（不做复用 / 缓存）；子智能体不能提交，
+  合并冲突由父显式处理。
 - **TMerge 式的合并重放**（合并时重放廉价工具调用、复用昂贵模型回复）留待后续——
   两档隔离已经覆盖当前场景；
 - **跨会话委派**不在范围内（`decoupling.md` 第 6 条只列了阻塞 / 非阻塞 / 跨会话三种，

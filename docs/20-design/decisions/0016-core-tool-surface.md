@@ -1,7 +1,8 @@
 # ADR-0016：核心工具面——最小结构化原语 + Shell 逃生舱
 
 > 状态：已定稿
-> 日期：2026-12-21
+> 日期：2026-12-21（2026-12-27 修订：M7-5 `delegate` 落地为第四个核心原语；
+> 2026-12-27 修订：M7-8 父智能体的 `merge_worktree` 作为工程档显式合并入口追加在 `delegate` 之后）
 
 ## 背景
 
@@ -46,7 +47,14 @@ Meteor 的愿景提出"通用：让模型自己造工具"，不预置几十个�
 工具构造在 `agent/delegate.py`，由 `app/tool_wiring.py` 装配进注册表（追加在内置原语
 之后，说明书顺序稳定）。它声明为 `read`、无路径参数，走与内置工具同一条管道
 （校验 → 判定 → 沙箱策略 → 钩子 → 执行 → 截断 → 记账）；子智能体自己的每次工具调用
-走它自己的判定器。不显式给子边界时默认**只读 + 仅工作区**，更宽的 spec 直接拒绝。
+走它自己的判定器。不显式给子边界时默认**写隔离档**（读工作区、只写
+`.meteor/agents/<agent_id>/`；父为只读档时子保持只读，见 ADR-0024），更宽的 spec 直接拒绝。
+
+**M7-8 落地**：新增父智能体的 `merge_worktree(child_id, action=merge|discard)` 工具
+（`agent/worktree_tool.py`，由 `app/tool_wiring.py` 装配在 `delegate` 之后，说明书顺序稳定）。
+工程档子智能体在 `spec.boundary.write_isolation="git-worktree"` 下改码自测，子不提交；
+父审查后显式调用 `merge_worktree` 走 `git add -N` → `git diff --binary HEAD` → 主工作区
+`git apply`，冲突不覆盖、worktree 保留；合并 / 失败 / 放弃记 `WorktreeEvent`。
 
 ### 2. `bash` 的越界审批走"二段式显式授权"
 

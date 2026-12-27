@@ -104,12 +104,18 @@ ToolCallBlock（模型提议）
 4b. **委派工具 `delegate(spec, task)`**（M7-5，`agent/delegate.py`）：
    委派是**一种工具调用**，不是循环里的分支。模型调它 → harness 用 `spawn_inherited_child`
    派生一个继承后的子智能体（边界 = 父 ∩ 子、判定器从父引擎派生、预算不更宽、深度递减；
-   不显式给边界时**默认只读 + 仅工作区**）→ 子跑完 → 父只拿到三段回传：
+   不显式给边界时**默认写隔离档：读工作区、只写 `.meteor/agents/<agent_id>/`**，父为只读时子也保持只读）
+   → 子跑完 → 父只拿到三段回传：
    **`result`（结论）+ `evidence`（关键依据：读了哪些文件 / 跑了哪条命令）+ `changes`（改动清单）**，
    缺一不可。子智能体的完整上下文**不进**父上下文（上下文投影只取各自 `agent_id` 的事件）。
    工具说明书写明「什么时候不该用」（短任务直接做；需要读很多材料 / 并行独立工作 /
-   干净上下文时才委派）。回传里的改动与依据从子智能体日志的事件（`SideEffectEvent` /
-   `ToolResultEvent` metadata）汇总，嵌套委派沿 `agent_spawned` 展开子树，不靠模型自报。
+   干净上下文时才委派）。默认档的改动清单从子智能体**私有目录扫描**得出（相对工作区路径，
+   不靠模型自报；嵌套委派沿 `agent_spawned` 展开子树）；关键依据从子智能体日志的工具结果
+   metadata 汇总；工程档（M7-8，`write_isolation="git-worktree"`）的改动清单来自
+   `git add -N` + `git diff --name-status HEAD` 摘要（排除 `.pytest_cache` / `__pycache__` 等缓存），
+   回传里附 worktree 路径 / 分支 / 基础提交 / diff 统计；非 Git 或零 commit 自动降级默认档
+   并在回传里明确写 `[写隔离降级]` 原因。父智能体审查后用 `merge_worktree` 显式合并
+   （`add -N` → `diff --binary HEAD` → 主工作区 `git apply`；冲突不覆盖、保留 worktree）。
 
 5. **零悬空 `tool_call_id`**：
    无论是输出截断（`finish_reason == "length"`）整批拒执行，还是工具执行中途被 Ctrl-C 取消，

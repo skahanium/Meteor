@@ -72,7 +72,7 @@ ADR 是一篇短文档，记录一个**长期影响代码结构的决定**：
 | [0021](0021-extension-points.md) | 扩展点：hooks、skills 与 MCP 的边界与失败语义（只能加严、失效即拒绝、显式注册、默认 opaque） | 已定稿 |
 | [0022](0022-sandbox-level-2.md) | 第 2 级沙箱：`SandboxProvider`、Seatbelt、降级语义与 `read-only` 变更 | 已定稿 |
 | [0023](0023-agent-tree-and-delegation.md) | 智能体树、委派、回传格式与 inbox（子边界永不更宽、树级预算、回传三段） | 草稿 |
-| [0024](0024-write-isolation.md) | 两档写隔离：私有目录与 git worktree（父是唯一写主工作区的角色） | 草稿 |
+| [0024](0024-write-isolation.md) | 两档写隔离：私有目录与 git worktree（父是唯一写主工作区的角色） | 已定稿 |
 | [0025](0025-tui-frontend.md) | TUI 前端、事件泵与待批准队列（替换 REPL、队列式审批） | 草稿 |
 | [0026](0026-self-built-tools-l2.md) | 自造工具 L2：会话内注册、命令模板、数量上限与淘汰 | 草稿 |
 

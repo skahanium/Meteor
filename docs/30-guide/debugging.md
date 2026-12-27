@@ -216,6 +216,58 @@ pdm run meteor --undo-last 2 --json             # 只输出一行 UndoEvent（�
 | 同一文件写了多次，撤销后内容不对 | M5 收尾已修：同一文件的前像按快照清单的**捕获链**逆序还原（`manifest.jsonl` 的 `prev_ref`），不再受并行调用记账顺序的影响 |
 | 想"回到第 N 步重新开始"对话 | 用 `--fork-at` / `ForkPoint.at_seq` + `fork_agent`（只读源日志前缀），不要改写历史 |
 
+## 二·九、查写隔离（默认档私有目录）问题
+
+默认档写隔离让子智能体**读工作区、只写 `.meteor/agents/<agent_id>/`**（M7-7）。
+排查时先确认三件事：子智能体是不是写隔离档（`child.spec.boundary.write_root` 非 `None`）、
+当前沙箱是不是第 2 级、操作是写原语还是 `bash`。
+
+| 现象 | 看哪里 / 原因 |
+|---|---|
+| 子智能体写主工作区被拒，理由含"写隔离" | 预期行为：判定器 `PermissionEngine.decide()` 的写收窄（`Boundary.write_root`）——写原语 / 写 grant 落在私有目录之外一律 `deny`，规则 `allow` 与人批准都救不回来（`danger-full-access` 下也按写收窄拒） |
+| 子智能体读主工作区也要批准 / 被拒 | 不应发生：读范围仍是工作区（在 `_inside_roots()` 里，边界内零打扰）；检查 `PermissionEngine.boundary.write_root` 是否被错误地设成了别的目录 |
+| 子智能体 `bash` 每条命令都问人 | 没有生效的第 2 级沙箱时，写隔离下的 `bash`  intentionally 退回逐条 `ask`（`bash` 是黑盒，判定无法确认它不会写主工作区；降级不能放宽判定）。先看横幅的"拦截级别"：第 2 级生效时应由 Seatbelt 强制，不再逐条问 |
+| 子智能体 `bash` 能写主工作区 | **第 1 级才可能**：没有操作系统沙箱时 `bash` 仍是黑盒，逐条 `ask` 只能靠人判断；第 2 级下 `policy_for` 的可写根只含私有目录 + 用户临时根（工作区在临时根内时不加临时根），`echo bad > main.txt` 会被 Seatbelt 拒（输出里带"写隔离"提示） |
+| `changes` 里没有某文件 | 默认档的 `changes` 从**私有目录扫描**得出（相对工作区路径，如 `.meteor/agents/<id>/out.txt`），不看事件也不看模型自报；文件必须真的落在该子智能体的私有目录里。嵌套委派会汇总子树各目录 |
+| `changes` 里有上一轮的残留文件 | 不应发生：派生前 `prepare_private_dir` 会清掉同名目录（异常中断的残留）；若见到，检查子 id 是否被复用或目录被手工创建 |
+| 私有目录权限不对 / 容器被拒绝 | 目录（与新建容器）应为 `0o700`；`prepare_private_dir` 拒绝 `agent_id` 含路径分隔符 / `..`，也拒绝 `.meteor` / `.meteor/agents` 是符号链接或文件（防写隔离目录指到工作区外） |
+| 会话关闭后 `.meteor/agents/<id>/` 还在 | 预期不会：`SessionStartup.close()` 调 `cleanup_private_dirs` 删除本会话登记的目录并回收容器内孤儿目录、空的 `.meteor/agents` / `.meteor`；若进程被 SIGKILL，下次会话关闭 / 下次同名派生会清掉残留 |
+| 会话里想读回子智能体产物 | 目录在会话内**保留**（按会话保留策略），父可用 `read_file` 读 `.meteor/agents/<id>/…` 再自己写回主工作区（父是唯一能写主工作区的角色）；会话关闭时清理 |
+| 撤销子智能体私有目录里的写入 | 与普通写入相同：子句柄共用根会话的 `SnapshotStore`，`SnapshotEvent` / `SideEffectEvent` 按实际私有目录路径记账，子智能体自己的 `undo()` 可还原；根撤销不动子文件、子撤销不动根文件（D18） |
+| 私有目录写前快照报错 | 与其他写入相同：检查 `<state_dir>/snapshots/<session_id>/` 可写、目标不超过 64 MiB；快照失败时拒绝写并给出可读错误 |
+
+## 二·十、查写隔离（工程档 git worktree）问题
+
+工程档（M7-8）让子智能体在 `.meteor/worktrees/<agent_id>/` 里独立改代码并自跑测试；
+父智能体审查后用 `merge_worktree` 显式合并。排查时先看 `WorktreeEvent`、`merge_worktree`
+工具结果与 `git worktree list`。
+
+| 现象 | 看哪里 / 原因 |
+|---|---|
+| 委派被拒：`主工作区有未提交改动（D8）` | 预期行为：子 worktree 只看得到 `HEAD`（看不到未提交 / 未跟踪 / 被忽略文件，W4），所以拒绝创建、不自动 stash。先 `git add`/`git commit` 或 `git stash`（由用户决定）再委派 |
+| 委派返回 `[写隔离降级]` / `metadata.degraded_from=="git-worktree"` | 工作区不是 Git 仓库或零 commit（`HEAD` 不存在）——工程档不可用，自动降级为默认档私有目录并明确告知父智能体（不是静默）；日志里有 `WorktreeEvent(action="degraded")` |
+| `git status` 出现 `?? .meteor/` | `.meteor/` 没被忽略。`create_worktree` 会在 `.gitignore` 未忽略时补本仓库 `.git/info/exclude`；若仍出现，检查 `.gitignore` / `info/exclude` 被改或权限不可写 |
+| 禁止在主工作区跑 `git clean -ffdx` | `-fdx` 会跳过嵌套 worktree、`-ffdx` 会直接删掉（W3）；`.meteor/` 进忽略不代表安全 |
+| 子智能体 `bash` 的自测命令每条都问人 | 与默认档相同：没有生效的第 2 级沙箱时写隔离下的 `bash` 退回逐条 ask（第 1 级无法拦住黑盒命令，降级不能放宽判定） |
+| 子智能体 `git add` / `commit` 失败或报错 | 预期：子智能体**不得提交**（worktree 里的 git 写操作会写主仓库 `.git`，W8）；它只改文件，由父用 `add -N` + `diff --binary` + `apply` 合并。系统提示已写明"不要 git commit"；`merge_worktree` 检测到子提交（HEAD 不是主 HEAD 祖先）会拒绝合并 |
+| `merge_worktree` 返回冲突 / `主工作区未被改动` | 预期：`git apply` 是原子的（一条失败整批不落地，W10）；冲突时主工作区保持原样、worktree 保留。父检查冲突后重试，或 `action="discard"` 放弃。冲突后不要手工拷贝覆盖主工作区 |
+| 合并后主工作区出现 `.pytest_cache` / `__pycache__` | 不应发生：改动清单与补丁都排除缓存目录（`EXCLUDED_DIRS`）；若出现，检查子智能体是否改了被跟踪的缓存文件或清单过滤被绕过 |
+| 合并后二进制文件损坏 / 缺失 | 合并必须带 `--binary`（W10：不带会丢二进制且整批失败）；若手工合并请用 `git diff --binary` |
+| 合并后 worktree / 分支还在 | 合并成功会 `remove --force` → `prune` → `branch -D` 清理；冲突 / 失败时**预期保留**供检查；清理失败看 `WorktreeEvent(reason)` 里的错误 |
+| 想放弃工程档产物 | 父智能体调 `merge_worktree(child_id="…", action="discard")`（不合并、直接 `unlock` → `prune` → `branch -D`）；不要用裸 `rm -rf` 删 worktree（会留下 `.git/worktrees` 元数据 / 分支） |
+| 会话关闭 / 启动后 `.meteor/worktrees/` 还在 | 预期不会：`SessionStartup.close()` 调 `cleanup_worktrees`，新建 / 恢复 / 分叉启动时调 `recover_orphan_worktrees`（`unlock` → `prune` → `branch -D` + 空容器回收）；若进程被 SIGKILL，下次启动 / 下一次创建前会清掉孤儿。容器被符号链接占用时拒绝清理并报告错误 |
+| 父智能体异常退出后留下孤儿 worktree | 父取消 / 错误结束会经 `discard_subtree` → `finish_child(discard_worktree=True)` 丢弃；即使进程崩溃来不及跑，启动恢复也会回收（有专门用例） |
+| `merge_worktree` 报"不是由你派生" | 显式合并只能由派生该子智能体的**直接父智能体**执行（`_spawner_for` 校验父子关系）；孙子的合并由中间父做，或由中间父把结果交回上层 |
+| 父的 `spec.boundary.workspace` 收窄到子目录时，再派工程档被拒 | 预期：worktree 在根工作区 `.meteor/worktrees/` 下，若不在父边界工作区内，收窄器拒绝且不留 worktree（`InheritanceError`） |
+| 嵌套工程档（工程档子再派工程档） | 子边界是它的 worktree，worktree 路径又落在根工作区容器内——收窄器会以"不在父边界工作区内"拒绝；嵌套改码应由父层委派或让中间子只做默认档工作 |
+| 工程档被拒：`工作区不是 Git 仓库的根目录` | 预期降级：工作区只是仓库的子目录时 worktree 会检出**整个仓库**（含工作区之外的文件），所以不创建 worktree、自动降级为默认档并告知父智能体（`WorktreeEvent(degraded)`）。要让工程档可用，请把工作区设为仓库根目录 |
+| 工程档被拒：`不能作为 git 分支名` | 子智能体名含 `:` / 空格 / `~` / `..` 等不能出现在分支名里的字符（分支是 `meteor/<agent_id>`）；给子智能体换一个只含字母、数字、连字符、下划线或点的名字 |
+| 工程档被拒：`子智能体的写目录 … 不在父写目录的私有容器之内`（嵌套委派） | 预期行为：工程档子智能体的边界是它的 worktree，默认档孙子的私有目录在根工作区 `.meteor/agents/` 下、落在它之外——收窄器拒绝。工程档子智能体只能再派**只读**孙智能体；要嵌套改码请由上层分别委派 |
+| 先派默认档再派工程档，被 D8 以 `?? .meteor/` 拒绝 | 已修：`.meteor/` 是 harness 自己的目录，脏工作区检查会排除它；只有用户自己的未提交 / 未跟踪改动才按 D8 拒绝 |
+| 合并后子智能体 `undo()` 没有回滚主工作区 | 预期：子的写前快照记的是 worktree 里的实际路径，合并并清理 worktree 后再撤销只会把文件还原到一个已回收的目录（会话关闭时清掉）；要回滚合并，由父对自己工作区里的改动做撤销 |
+| 父进程崩溃后未合并的 worktree 不见了 | 预期：会话启动时的孤儿回收没有宽限期（`unlock` → `prune` → `branch -D`），崩溃后尚未合并的工作会丢；要保留就在父还在时显式 `merge_worktree`（这是已知取舍，见 ADR-0024 局限） |
+| `merge_worktree` 返回 `当前档位为 read-only` | 预期：合并会改写主工作区，只读档位下即使工具声明为 `read` 也会被显式拒绝 |
+
 ## 三、查会话恢复与分叉的问题
 
 会话状态全部来自落盘日志，所以"恢复后行为不对"几乎总能归结为**日志里的某一拍**

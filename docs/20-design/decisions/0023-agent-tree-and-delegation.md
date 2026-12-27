@@ -112,11 +112,20 @@ M7 要把它做出来，四件事必须先定：
 - **关键依据口径**：从子智能体日志的工具结果汇总——`read_file`（只取成功读取：路径 + 行范围）
   与 `bash`（**实际执行过**的命令：命令 + 退出码 / 超时；非零退出与超时同样算可核对事实），
   按事件顺序去重、最多 12 条（拍的，M7-15 校准），超出标注剩余条数；
-- **改动清单**：只取子智能体（含嵌套子树）日志里的 `SideEffectEvent`（`file_write` /
-  `file_edit`），工作区内显示相对路径；bash 的 `process_spawn` 不算改动；
-- **默认最窄边界**：`spec` 不给 `boundary` 时子智能体是只读 + 仅父工作区、无主机白名单；
-  更宽的边界（工作区 / 档位 / 主机白名单）由 `spawn_inherited_child` 拒绝，错误作为可读
-  工具结果返回给父（不崩父循环、不派生子节点）；
+- **改动清单**：默认档写隔离（M7-7）从子智能体私有目录扫描得出（相对工作区路径，
+  如 `.meteor/agents/<id>/out.txt`；含 `bash` 写入的文件，嵌套委派按子树 id 汇总）；
+  其他档位退回取子智能体（含嵌套子树）日志里的 `SideEffectEvent`（`file_write` / `file_edit`），
+  工作区内显示相对路径；bash 的 `process_spawn` 不算改动；
+- **默认写隔离档（M7-7）**：`spec` 不给 `boundary` 时子智能体读父工作区、只写自己的
+  `.meteor/agents/<agent_id>/`（父是只读档时保持只读）；更宽的边界（工作区 / 档位 /
+  主机白名单）由 `spawn_inherited_child` 拒绝，错误作为可读工具结果返回给父
+  （不崩父循环、不派生子节点）；
+- **工程档（M7-8）**：`spec.boundary.write_isolation="git-worktree"` 显式申请工程档——
+  基于 `HEAD` 建 `.meteor/worktrees/<agent_id>/` 并把子边界收窄到该 worktree；
+  非 Git / 零 commit 自动降级默认档并记 `WorktreeEvent(degraded)` + 回传告知父；
+  脏工作区按 D8 拒绝；子不提交，父用 `merge_worktree` 显式合并（`add -N` +
+  `diff --binary` + `apply`，冲突不覆盖）；`changes` 为 diff 摘要条目（排除缓存）；
+  父取消 / 异常结束、会话关闭与启动孤儿回收清理 worktree；
 - **子 id 确定性分配**：同名在整棵树与共享日志的历史 id 里查重，重名追加 `-2`、`-3`…；
 - **子返回进父 inbox**：阻塞委派完成后 `parent.deliver_child_return(child_id, return_text)`；
   `drain_steering` 在子返回已是 `delegate` 工具结果时只消费 inbox、不重复插

@@ -29,9 +29,10 @@
 > 1. **继承核心迁到 `agent/inheritance.py`**：`delegate` 在 `agent/` 里不能导入 `app/`
 >    （守卫），所以 M7-4 的实现从 `app/inheritance.py` 移到 `agent/inheritance.py`；
 >    `app/inheritance.py` 保留公开导出，引擎派生仍走 `wire_child_permissions`。
-> 2. **默认最窄边界**：`spec` 不给 `boundary` 时子智能体取只读 + 仅父工作区、无主机白名单
->    （`docs/20-design/boundary.md` 的"默认最窄"）；显式给的边界由 `spawn_inherited_child`
->    按 M7-4 收窄器校验，更宽返回可读错误结果（不派生子节点）。
+> 2. **默认最窄边界**：`spec` 不给 `boundary` 时子智能体取默认档写隔离（M7-7 起：读工作区、
+>    只写 `.meteor/agents/<agent_id>/`；父为只读档时保持只读），无主机白名单；
+>    显式给的边界由 `spawn_inherited_child` 按 M7-4 收窄器校验，更宽返回可读错误结果
+>    （不派生子节点）。
 > 3. **`spec` 参数形状**：`delegate(spec, task)` 的 `spec` 是对象（`name` 必填；
 >    `boundary` / `allowed_tools` / `budget` / `max_depth` 可选），不是字符串；
 >    `boundary.workspace` 可给相对父工作区的路径。
@@ -47,7 +48,7 @@
 > **局限：**
 > - 委派是阻塞的（子智能体跑完才返回工具结果）；非阻塞委派（父先继续、子返回从 inbox 到达）
 >   尚无 `delegate` 工具的开关，inbox 通道已就绪；
-> - 默认最窄边界下子智能体不能写主工作区（两档写隔离的私有目录 / worktree 在 M7-7/M7-8）；
+> - 默认写隔离档下子智能体不能写主工作区（M7-7 已落地默认档私有目录；工程档 worktree 在 M7-8）；
 > - `evidence` 上限 12 条是拍的；嵌套委派时孙子的依据也会汇入，条数仍受同一上限约束；
 > - 子返回已作为工具结果时不再插 `HarnessMessageEvent`——是去重，不意味着"子返回经 inbox
 >   异步到达"的路径已接在 `delegate` 上。

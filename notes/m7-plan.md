@@ -131,8 +131,8 @@
 | M7-4 | 边界与预算沿树继承 | [step-04-inheritance.md](m7/step-04-inheritance.md) | M7-3 | 1000–1300 ✅（49 用例，2222 passed） |
 | M7-5 | 委派工具与回传格式 | [step-05-delegate.md](m7/step-05-delegate.md) | M7-4 | 1000–1300 ✅（29 用例，2277 passed 含 M7-6） |
 | M7-6 | inbox 与消息（steering / 子返回） | [step-06-inbox.md](m7/step-06-inbox.md) | M7-5 | 900–1200 ✅（25 用例，2277 passed，loop 289 行） |
-| M7-7 | 写隔离·默认档（私有目录） | [step-07-write-isolation-private.md](m7/step-07-write-isolation-private.md) | M7-5 | 900–1200 |
-| M7-8 | 写隔离·工程档（git worktree） | [step-08-write-isolation-worktree.md](m7/step-08-write-isolation-worktree.md) | M7-7、**M7-1** | 1000–1400 |
+| M7-7 | 写隔离·默认档（私有目录） | [step-07-write-isolation-private.md](m7/step-07-write-isolation-private.md) | M7-5 | 900–1200 ✅（47 用例，2325 passed，守卫 30 条） |
+| M7-8 | 写隔离·工程档（git worktree） | [step-08-write-isolation-worktree.md](m7/step-08-write-isolation-worktree.md) | M7-7、**M7-1** | 1000–1400 ✅（68 用例，2395 passed，守卫 31 条） |
 | M7-9 | 多智能体的恢复与分叉 | [step-09-recovery-fork.md](m7/step-09-recovery-fork.md) | M7-6 | 900–1200 |
 | M7-10 | TUI 骨架与事件泵 | [step-10-tui-skeleton.md](m7/step-10-tui-skeleton.md) | M7-3、**M7-1** | 1000–1300 |
 | M7-11 | TUI 四件套（树 / 折叠面板 / 待批准队列 / 预算仪表） | [step-11-tui-panels.md](m7/step-11-tui-panels.md) | M7-10、M7-4 | 1000–1400 |
