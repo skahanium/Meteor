@@ -96,10 +96,12 @@ Meteor 的做法是：
 - **M1–M5（全平台基础抽象）**：路径统一用 `pathlib`、不假设大小写敏感；
   执行命令的 shell 抽象成提供者（macOS/Linux 用 bash，Windows 用 PowerShell）；
   文件锁、杀进程树、凭证权限在架构上留出平台接缝；
-- **M6（操作系统沙箱单平台先行）**：定义统一 `SandboxProvider` 接口，
-  先在主开发平台（macOS Seatbelt）完成完整实现与逃逸测试；
-  Linux / Windows 沙箱列为后续平台扩展，未实现平台自动降级到第 1 级（收窄）并明确告知
+- **M6（操作系统沙箱单平台先行）——已完成（2026-12-26）**：统一 `SandboxProvider` 接口 +
+  主开发平台（macOS Seatbelt）完整实现与 32 格逃逸矩阵已落地；
+  **Linux / Windows 沙箱仍是后续平台扩展**，未实现平台自动降级到第 1 级（收窄）并明确告知
   （见 [ADR-0007](../20-design/decisions/0007-sandbox-stages.md)）。
+  同阶段还落地了 hooks（只能加严、失效即拒绝）、skills（按需加载、不可写）与
+  MCP（只做 stdio、只做 tools）。
 
 ## 五、上下文清理由谁做：已定——交给模型
 

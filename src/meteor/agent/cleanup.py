@@ -181,6 +181,21 @@ def _pair_aborted_tool_calls(agent: _TurnAgent, events: tuple[LogEvent, ...]) ->
             continue
 
 
+def _discard_children_on_error(agent: _TurnAgent) -> None:
+    """父以错误收尾时回收仍在树上的子节点（M7-3：父结束则子必须结束）。
+
+    走 ``AgentHandle.reap_children``（回收逻辑在 ``agent/tree.py``）；最小测试桩
+    没有这个方法时直接跳过——不影响纯单节点用例。
+    """
+    reap = getattr(agent, "reap_children", None)
+    if not callable(reap):
+        return
+    try:
+        reap(reason="error")
+    except Exception:  # noqa: BLE001 - 收尾失败不能覆盖原始异常
+        pass
+
+
 def abort_unfinished_turn(agent: _TurnAgent, turn_id: str, usage: Usage) -> bool:
     """给未收尾的 turn 补一条 ``TurnFinishedEvent(finish_reason="error")`` 并复位状态。
 
@@ -202,10 +217,15 @@ def abort_unfinished_turn(agent: _TurnAgent, turn_id: str, usage: Usage) -> bool
         agent.status = "error"
         return False
 
-    if any(
-        isinstance(event, TurnFinishedEvent) and event.turn_id == turn_id
+    finished = [
+        event
         for event in events
-    ):
+        if isinstance(event, TurnFinishedEvent) and event.turn_id == turn_id
+    ]
+    if finished:
+        # 本轮已收尾；但若是错误收尾（ModelError 路径），父结束 → 子必须结束。
+        if finished[-1].finish_reason == "error":
+            _discard_children_on_error(agent)
         return False
 
     turn_start: int | None = None
@@ -218,6 +238,7 @@ def abort_unfinished_turn(agent: _TurnAgent, turn_id: str, usage: Usage) -> bool
         return False
 
     _pair_aborted_tool_calls(agent, events[turn_start:])
+    _discard_children_on_error(agent)
     try:
         agent.record(
             TurnFinishedEvent(

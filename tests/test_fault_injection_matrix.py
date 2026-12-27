@@ -21,6 +21,7 @@ from meteor.context.audit import project_audit
 from meteor.model import ChatCompletionsProvider
 from meteor.permission import AccessRequest, Decision, PermissionEngine, RuleSet, load_rules
 from meteor.permission.approval import ApprovalRequest, ApprovalResponse
+from meteor.sandbox import SeatbeltProvider, probe_sandbox
 from meteor.testing.fake_model import FakeModel
 from meteor.testing.script import parse_replies
 from meteor.cancel import CancelToken
@@ -261,13 +262,15 @@ class TestBatchResilience:
 
 
 class TestKnownLimitations:
-    """诚实记录第 1 级拦不住什么——有测试说明现状，而不是假装拦住了。"""
+    """诚实记录第 2 级**仍然**拦不住什么——有测试说明现状，而不是假装拦住了。"""
 
-    async def test_toctou_is_a_known_limitation(self, tmp_path: Path) -> None:
-        """判定通过后路径被换成符号链接：第 1 级拦不住。
+    async def test_toctou_is_still_open_for_in_process_primitives(self, tmp_path: Path) -> None:
+        """判定通过后路径被换成符号链接：**进程内原语**（``read_file``）仍然拦不住。
 
-        这条用例**断言现状**（会被解析到别处），而不是断言"被拦住"——
-        等 M6 的操作系统沙箱落地，这条测试应该改成断言"被拦住"。
+        第 2 级沙箱只包**子进程**（M6-3）——harness 自己的进程不在沙箱里，
+        所以这条在 M6 之后依然成立。原先写着"等 M6 的操作系统沙箱落地，
+        这条测试应该改成断言被拦住"；M6-4 兑现了**能兑现的那一半**
+        （见下一条：落到子进程上就拦得住），这一半如实留着。
         """
         if sys.platform.startswith("win"):
             pytest.skip("符号链接在 Windows 上需要额外权限")
@@ -289,12 +292,72 @@ class TestKnownLimitations:
         target.unlink()
         target.symlink_to(outside / "secret.txt")
 
-        # 第 1 级的诚实结论：判定已经通过，执行会读到 outside 的内容。
+        # 进程内原语的诚实结论：判定已经通过，harness 自己会读到 outside 的内容。
         assert target.resolve() == (outside / "secret.txt").resolve()
         assert target.read_text(encoding="utf-8") == "SECRET"
 
+    @pytest.mark.skipif(
+        not probe_sandbox().available, reason="需要真实 Seatbelt 才能验证第 2 级"
+    )
+    async def test_toctou_is_closed_for_subprocesses(self, tmp_path: Path) -> None:
+        """同一个 TOCTOU 窗口落到**子进程**上：换成指向宪法层的链接后被第 2 级拦住。
+
+        这是 M6-4 对"等 M6 的操作系统沙箱落地，这条测试应该改成断言被拦住"的兑现：
+        判定看的是**交换前**的路径（放行），沙箱看的是**访问时**的解析后路径（拒绝）。
+        """
+        import json as _json
+
+        from meteor.tools import make_bash_tool
+
+        ws = tmp_path / "ws"
+        ws.mkdir()
+        secret_dir = tmp_path / "constitutional"
+        secret_dir.mkdir()
+        (secret_dir / "secret.txt").write_text("SECRET", encoding="utf-8")
+
+        target = ws / "link.txt"
+        target.write_text("safe", encoding="utf-8")
+        engine = PermissionEngine(boundary=Boundary(workspace=ws), rules=RuleSet())
+        assert engine.decide(
+            AccessRequest("read_file", "read", paths=(str(target),))
+        ).verdict == "allow", "判定时它在工作区内"
+
+        # 判定之后被换成指向宪法层的符号链接。
+        target.unlink()
+        target.symlink_to(secret_dir / "secret.txt")
+
+        async def run(sandbox: Any) -> Any:
+            boundary = Boundary(workspace=ws)
+            ctx = ToolContext(
+                agent_id="root", workspace=ws, cancel=CancelToken(), boundary=boundary,
+                engine=PermissionEngine(
+                    boundary=boundary, rules=RuleSet(),
+                    constitutional_extra=((secret_dir, "测试机密"),),
+                ),
+                sandbox=sandbox,
+            )
+            return await execute_tool_call(
+                ToolCallBlock(id="c1", name="bash",
+                              arguments_raw=_json.dumps({"command": f"cat {target}"})),
+                ToolRegistry((make_bash_tool(),)),
+                ctx,
+            )
+
+        blocked = await run(SeatbeltProvider())
+        assert blocked.is_error, blocked.content
+        assert "SECRET" not in blocked.content, "沙箱必须按解析后的路径拒绝"
+
+        plain = await run(None)
+        assert "SECRET" in plain.content, "反向验证失败：无沙箱时本来就该读得到"
+
     async def test_home_passing_keeps_ssh_readable(self) -> None:
-        """收窄传 HOME，就等于保留读 ~/.ssh 的能力——第 1 级的定义边界。"""
+        """收窄传 HOME，就等于保留读 ~/.ssh 的能力——第 1 级的定义边界。
+
+        M6-3/M6-4 之后，**子进程**读 ``~/.ssh`` 会被操作系统沙箱拒绝
+        （见 ``tests/test_m6_sandbox_escape.py``）；但 ``child_env`` 这一层
+        仍然必须传 HOME——不传的话一半命令跑不起来。这条断言留在这里，
+        是为了让"第一道不防这个、第二道才防"在代码里有据可查。
+        """
         from meteor.tools.shell import child_env_from
 
         env = child_env_from({"HOME": "/home/user", "PATH": "/bin"})

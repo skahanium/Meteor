@@ -18,14 +18,29 @@ from meteor.agent.handle import AgentHandle
 from meteor.agent.recovery import RecoveryError
 from meteor.agent.undo import describe_undo_outcome
 from meteor.app.approver import TerminalApprover
-from meteor.app.banner import permission_banner_lines
+from meteor.app.banner import (
+    hook_banner_lines,
+    mcp_banner_lines,
+    permission_banner_lines,
+    skill_banner_lines,
+)
+from meteor.app.hooks_wiring import (
+    HookLoadError,
+    describe_hooks,
+    load_hooks,
+    wire_hooks,
+)
 from meteor.app.json_mode import run_json_mode
+from meteor.app.mcp_wiring import close_mcp, wire_mcp
+from meteor.mcp.tools import McpToolRegistrationError
 from meteor.app.permissions import (
     PERMISSION_MODE_HELP,
     PERMISSION_MODES,
     wire_permissions,
 )
 from meteor.app.repl import ReplRenderer, run_repl
+from meteor.app.sandbox_wiring import wire_sandbox
+from meteor.app.skills_wiring import resolve_skills_dir, wire_skills
 from meteor.app.session_wiring import (
     SessionStartup,
     SessionWiringError,
@@ -36,6 +51,7 @@ from meteor.app.session_wiring import (
     start_new_session,
     undo_session,
 )
+from meteor.app.tool_wiring import default_tool_registry
 from meteor.app.turn import run_turn_with_sigint
 from meteor.config import Config, load_config
 from meteor.context.fork import ForkError, ForkPoint
@@ -43,6 +59,7 @@ from meteor.context.log import SessionLogError
 from meteor.app.model_wiring import build_model_stack
 from meteor.model.base import ModelError, ModelProvider
 from meteor.model.chat_completions import is_loopback_url
+from meteor.skills import SkillError
 from meteor.session import (
     SessionBudget,
     SessionError,
@@ -51,7 +68,6 @@ from meteor.session import (
     list_sessions,
     load_session,
 )
-from meteor.tools import create_builtin_registry
 from meteor.types import AgentSpec, Boundary, Budget, PriceTable
 
 __all__ = ["build_parser", "create_agent", "async_main", "main"]
@@ -139,6 +155,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="列出会话（按时间倒序）并退出",
     )
     parser.add_argument(
+        "--list-hooks",
+        action="store_true",
+        dest="list_hooks",
+        help="列出当前生效的钩子（挂在哪个点、观察型还是闸门型）并退出",
+    )
+    parser.add_argument(
         "--undo-last",
         type=int,
         dest="undo_last",
@@ -177,17 +199,31 @@ def create_agent(config: Config, provider: ModelProvider) -> AgentHandle:
 
     M1 的内存日志版本：测试与一次性任务仍可用它，不落盘。
     真实会话走 ``session_wiring``（从第一轮就落盘）。
+
+    **不接 MCP**（M6-12）：MCP 服务器的启动是异步的（spawn + ``server/discover`` +
+    ``tools/list``），而这是同步函数。要 MCP 请走真实会话（``_run_with_session`` 里
+    ``await wire_mcp``），或在异步上下文里自己调 ``wire_mcp``。
     """
     agent = AgentHandle(
         id="root",
         spec=_spec_for(config),
         model=provider,
-        tools=create_builtin_registry(),
+        tools=default_tool_registry(),
         max_output_chars=config.max_output_chars,
         prices=config.pricing,
     )
+    # M6-2：沙箱状态要装——横幅报告的是实际生效的级别，不是探测结果。
+    # M6-5：**必须先于** wire_permissions——判定器要按实际生效的级别决定
+    # read-only 是否由操作系统强制（顺序反了只会退回保守的 ask）。
+    wire_sandbox(agent)
+    # M6-8：技能目录作为**只读根**交给判定器——边界内可读、写一律 deny。
+    skills_dir = resolve_skills_dir(config)
     # M3-4：内存入口也要装判定器，否则单次任务与 REPL 行为不一致。
-    wire_permissions(agent, workspace=config.workspace)
+    wire_permissions(agent, workspace=config.workspace, readonly_roots=(skills_dir,))
+    # M6-7：钩子装载失败必须报错（不跳过、不默认放行），所以这里直接向上抛。
+    wire_hooks(agent, config)
+    # M6-8：技能装载失败同样报错（缺"怎么验证做对了"一节等）。
+    wire_skills(agent, skills_dir=skills_dir)
     # M5-3/M5-4：若传进来的是可重绑定的模型栈，把尝试/降级事件记到这个句柄。
     bind = getattr(provider, "bind_agent", None)
     if callable(bind):
@@ -254,7 +290,7 @@ def _startup_for(
     当作显式指定（``args.max_*``，没给就是 ``None``），其余交给接线层按会话记录补齐；
     新建会话则用解析后的全部配置生效，但只把命令行给过的上限记进会话。
     """
-    tools = create_builtin_registry()
+    tools = default_tool_registry()
     state_dir = args.state_dir
     model_override = args.model
     workspace_override = config.workspace if args.workspace is not None else None
@@ -461,6 +497,16 @@ async def async_main(
         )
         return 0
 
+    if args.list_hooks:
+        # 装载期失败不静默：点名是哪个钩子、为什么装不上，退出码 2。
+        try:
+            registry = load_hooks(config)
+        except HookLoadError as exc:
+            err_stream.write(f"钩子装载错误：{exc}\n")
+            return 2
+        out_stream.write(describe_hooks(registry))
+        return 0
+
     if args.undo_last is not None or args.undo_to is not None:
         return _run_undo_mode(args, config, out_stream, err_stream)
 
@@ -502,39 +548,89 @@ async def async_main(
 
         _warn_if_cost_limit_inactive(startup.agent.spec.budget, config.pricing, err_stream)
         try:
-            return await _run_with_session(startup, args, prompt, out_stream)
+            return await _run_with_session(
+                startup, args, prompt, out_stream, config, err_stream
+            )
+        except HookLoadError as exc:
+            # 装载期失败不静默：点名是哪个钩子、为什么装不上，退出码 2。
+            err_stream.write(f"钩子装载错误：{exc}\n")
+            return 2
+        except SkillError as exc:
+            # 技能装载失败同样不静默：点名是哪个文件、缺哪一节，退出码 2。
+            err_stream.write(f"技能装载错误：{exc}\n")
+            return 2
+        except McpToolRegistrationError as exc:
+            # MCP 工具注册失败（schema 不支持 / path_args 写错 / 重名）同样不静默。
+            err_stream.write(f"MCP 工具注册错误：{exc}\n")
+            return 2
         finally:
+            # M6-12：会话收尾时关掉 MCP 服务器（关 stdin → 宽限 → 清进程组）。
+            await close_mcp(startup.agent)
             startup.close()
     finally:
         await stack.aclose()
 
 
 async def _run_with_session(
-    startup: SessionStartup, args: argparse.Namespace, prompt: str | None, out_stream: TextIO
+    startup: SessionStartup,
+    args: argparse.Namespace,
+    prompt: str | None,
+    out_stream: TextIO,
+    config: Config,
+    err_stream: TextIO,
 ) -> int:
-    """会话路径：先声明自己在哪条分支上，再跑任务。"""
+    """会话路径：先声明自己在哪条分支上，再跑任务。
+
+    Args:
+        out_stream: 任务输出（JSON 模式下**只**能写 JSONL——诊断信息一律走 ``err_stream``，
+            否则一行 rich 文本就会把事件流写坏）。
+        err_stream: 诊断输出（权限 / MCP 的警告与错误）。
+    """
     agent = startup.agent
 
     # M3-4 装配：判定器总是装；审批器按前端选——JSON 模式永不弹窗，
     # 单次任务模式与 REPL 用终端审批（可被 Ctrl-C 取消）。
     console_for_permissions = Console(file=out_stream)
+    #: 诊断信息写哪里：JSON 模式下必须是 stderr（stdout 是 JSONL，混进一行就坏了）。
+    diagnostics = Console(file=err_stream) if args.json_mode else console_for_permissions
     approver: object | None = None
     if not args.json_mode:
         approver = TerminalApprover(console=console_for_permissions, cancel=agent.cancel)
+    # M6-2：新建 / 恢复 / 分叉三条路径都要装沙箱状态——降级时记一条事件，
+    # 横幅报告实际生效的级别。M6-5：**必须先于** wire_permissions（见 create_agent）。
+    wire_sandbox(agent)
+    # M6-8：技能目录（配置优先，否则 <state_dir>/skills）作为只读根交给判定器。
+    skills_dir = resolve_skills_dir(config, state_dir=args.state_dir)
     permission_warnings, permission_errors = wire_permissions(
         agent,
         mode=args.permission_mode,
         approver=approver,
         session=startup.info,
+        readonly_roots=(skills_dir,),
     )
+    # M6-7：钩子按配置装载（新建 / 恢复 / 分叉三条路径都走这里，所以配置不会随会话漂移）。
+    # 装载失败抛 HookLoadError，由 async_main 报出来并以退出码 2 结束——不跳过、不默认放行。
+    wire_hooks(agent, config)
+    # M6-8：技能装载失败抛 SkillError，同样由 async_main 报错退出（不静默接受）。
+    skills = wire_skills(agent, skills_dir=skills_dir)
+    # M6-12：按 [[mcp]] 启动 MCP 服务器并一次性注册工具。连接失败不致命——记事件、
+    # 横幅说清、会话照常；服务器子进程与 bash 同款（child_env 收窄 + 沙箱包装）。
+    mcp_runtime = await wire_mcp(agent, config)
+    for warning in mcp_runtime.warnings:
+        diagnostics.print(f"[yellow]注意：{escape_markup(warning)}[/yellow]", highlight=False)
     for warning in permission_warnings:
-        console_for_permissions.print(f"[yellow]注意：{escape_markup(warning)}[/yellow]",
-                                       highlight=False)
+        diagnostics.print(f"[yellow]注意：{escape_markup(warning)}[/yellow]", highlight=False)
     for error in permission_errors:
-        console_for_permissions.print(f"[bold red]权限配置错误：{escape_markup(error)}[/bold red]",
-                                       highlight=False)
+        diagnostics.print(f"[bold red]权限配置错误：{escape_markup(error)}[/bold red]",
+                          highlight=False)
     if not args.json_mode:
-        for line in permission_banner_lines(agent.spec.boundary):
+        for line in permission_banner_lines(agent.spec.boundary, agent.sandbox):
+            console_for_permissions.print(line, highlight=False)
+        for line in hook_banner_lines(agent.hooks):
+            console_for_permissions.print(line, highlight=False)
+        for line in skill_banner_lines(skills, skills_dir):
+            console_for_permissions.print(line, highlight=False)
+        for line in mcp_banner_lines(agent.mcp):
             console_for_permissions.print(line, highlight=False)
 
     if args.json_mode:

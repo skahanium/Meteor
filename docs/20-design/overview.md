@@ -18,7 +18,7 @@
 | 图 | 讲什么 | 在哪一节 |
 |---|---|---|
 | [architecture.svg](architecture.svg) | 五层结构、调用向下 / 事件向上 | 本节 |
-| [loop.svg](loop.svg) | 一个智能体的主循环与四个钩子点 | [第四节](#四一次完整的数据流) |
+| [loop.svg](loop.svg) | 一个智能体的主循环与三个钩子点（`before_request` / `permission` / `after_turn`，M6-6 已落地） | [第四节](#四一次完整的数据流) |
 | [multi-agent-tree.svg](multi-agent-tree.svg) | 委派、继承、合并 | [第五节](#五多智能体怎么嵌进来) |
 | [boundary.svg](boundary.svg) | 三个层次 + 拦截三级与恢复 | [能力边界](boundary.md) |
 
@@ -29,9 +29,9 @@
 
 | 模块 | 职责 | 什么时候实现 |
 |---|---|---|
-| `types.py` | 词汇表：内容块、消息、模型请求、事件、智能体规格、边界（`Boundary` / `SandboxMode`）、预算、价目表；纯数据、零行为，任何层都可依赖 | M1 起（M5 加事件、预算维度与价目表） |
+| `types.py` | 词汇表：内容块、消息、模型请求、事件、智能体规格、边界（`Boundary` / `SandboxMode` / `SandboxPolicy`）、预算、价目表；纯数据、零行为，任何层都可依赖 | M1 起（M5 加事件、预算维度与价目表，M6 加钩子与技能事件） |
 | `cancel.py` | 树形协作取消令牌（沿智能体树与工具任务向下传播） | M1 |
-| `config.py` | 配置加载：CLI > 环境变量 > TOML > 默认值（含预算与 `[pricing]` 价目表） | M1（M5 预算配置） |
+| `config.py` | 配置加载：CLI > 环境变量 > TOML > 默认值（含预算、`[pricing]` 价目表、`[[hooks]]`、`[skills]` 与 `[[mcp]]`） | M1（M5 预算配置，M6-7 钩子、M6-8 技能、M6-12 MCP） |
 | `session.py` | 会话身份与目录约定（`SessionInfo`、`session.json`、`tmp/<id>` 临时目录与 `snapshots/<id>` 快照目录、旧路径迁移，工作区之外硬约束） | M2（临时目录 M4，M5-8 迁移与快照目录） |
 | `context/log.py` | 只追加的事件日志接缝（`EventLog`）；M1 内存实现，M2 落盘与恢复/分叉 | M1 起（M2 落盘） |
 | `context/assembler.py` | 日志 → 模型消息的确定性投影；系统提示分段；**成对跳过**被扫内容；`CompactingAssembler` 在此触发标记/活锁检测/清扫（循环不感知）；填 `cache_breakpoints` | M1 起（M4 压缩） |
@@ -41,12 +41,16 @@
 | `context/recovery.py` | 恢复时的日志不变量校验（`validate_log`）：`seq` 连续、`tool_call_id` 配对、turn 成对、血缘自洽；只报告不抛异常 | M2 |
 | `context/fork.py` | 分叉点解析（`ForkPoint`）与只读视图（`ForkView`）；`append()` 抛错——写视图等于改写历史 | M2 |
 | `model/` | `ModelProvider` 接口 + Chat Completions（DeepSeek）适配器；`retry.py` 重试/退避 + `fallback.py` 降级包装 | M1（M5 加固） |
-| `tools/` | 工具定义 + 执行管道：校验 → 权限 → 执行 → 截断 → 记录；内置最小原语；`snapshot.py` 提供写前快照存储（M5-9） | M1 起（M5 快照） |
-| `permission/` | 进程内判定器 + 规则集（allow / deny）+ 审批协议，失效即拒绝（**已落地**）；`paths.py` 的包含判定在 macOS 上按大小写不敏感比较 | M3 起（M5 修正路径比较） |
-| （第 1 级收窄）`tools/shell.py` | 轻层跨平台 Shell 提供者：窄模式只放行只读管道命令。操作系统级沙箱是第 2 级，M6 才做（ADR-0007）；目前**没有** `sandbox/` 目录 | M3 起 |
-| `agent/` | 智能体句柄、事件流、状态快照、核心循环、恢复（`restore_agent`）、分叉（`fork_agent`）、预算账本（`budget.py`）、中断清理（`cleanup.py`：登记簿 / spill 清理 / 未收尾 turn 兜底）、撤销（`undo.py`，M5-10）；M7 补齐树、委派、消息 | M1 起（M2 恢复/分叉，M5 预算/清理/快照与撤销，M7 完整） |
-| `app/` | CLI 入口、会话接线 `session_wiring.py`（新建 / 恢复 / 分叉 / 离线撤销）、JSON 模式、终端 REPL（`banner.py` 横幅、`approver.py` 终端审批）、共享取消辅助 `turn.py`、`model_wiring.py`（模型栈：重试 / 降级包装并把尝试事件记到当前智能体）、`permissions.py`（宪法层接线：会话日志与快照目录） | M1 起（M2 接线，M3 审批，M5 模型栈与宪法层） |
-| `testing/` | 假模型服务器 + 抓包 + 重放；M4 的 2×2 压缩实验脚本（`compaction_experiment.py`，可复跑） | M0（M4 实验） |
+| `tools/` | 工具定义 + 执行管道：校验 → 权限 → 沙箱策略 → 闸门型钩子 → 执行 → 截断 → 记录；内置最小原语；`snapshot.py` 写前快照存储（M5-9）；`skill.py` 按需加载技能全文（M6-8） | M1 起（M5 快照，M6-3 沙箱接线、M6-6 钩子点、M6-8 技能） |
+| `permission/` | 进程内判定器 + 规则集（allow / deny）+ 审批协议，失效即拒绝（**已落地**）；`paths.py` 的包含判定在 macOS 上按大小写不敏感比较；`readonly_roots` 只读根（M6-8 技能目录：边界内可读、写一律 deny） | M3 起（M5 修正路径比较，M6-5 `readonly_enforced`，M6-8 只读根） |
+| （第 1 级收窄）`tools/shell.py` | 轻层跨平台 Shell 提供者：窄模式只放行只读管道命令；`apply_sandbox` 是 argv 包装接缝（有沙箱且有策略时包一层） | M3 起（M6-3 接第 2 级） |
+| `sandbox/` | 第 2 级操作系统沙箱：`SandboxProvider` 协议、能力探测（永不抛异常）与降级、策略生成（纯函数）、macOS Seatbelt profile 渲染与 argv 包装；宪法层目录在 profile 里 deny | M6-2 起（M6-3 Seatbelt，M6-4 逃逸矩阵） |
+| `hooks/` | 三个钩子点（`before_request` / `permission` / `after_turn`）、观察型 / 闸门型、**只有拒绝能力**、失效即拒绝；钩子跑在守护线程里（纯 CPU 死循环的超时才生效） | M6-6（M6-7 装载与线程化） |
+| `skills/` | 技能装载与格式校验：目录必须在工作区之外、`0o700`、必须含"怎么验证做对了"；只依赖路径规范化（数据层，不认识工具与循环） | M6-8 |
+| `mcp/` | MCP 客户端（只做 stdio、只做 tools）：JSON-RPC 帧、`server/discover` → `tools/list` → `tools/call`、取消 / 超时 / 崩溃检测、子进程传输（stderr 单独收、进程组清理）、工具适配（`mcp__<server>__<tool>`、默认 opaque、schema 关键字白名单） | M6-11（客户端内核）· M6-12（工具适配） |
+| `agent/` | 智能体句柄（挂 `hooks` 注册表、`inbox` 收件箱）、事件流、状态快照、核心循环（接 `before_request` / `after_turn` 两个钩子点 + `drain_steering`）、恢复（`restore_agent`）、分叉（`fork_agent`）、预算账本（`budget.py`）、中断清理（`cleanup.py`）、撤销（`undo.py`，M5-10）；M7 补齐树（`tree.py`）、继承（`inheritance.py`）、委派（`delegate.py`）、消息（`steering.py`） | M1 起（M2 恢复/分叉，M5 预算/清理/撤销，M6-6 钩子点，M7 树/继承/委派/收件箱） |
+| `app/` | CLI 入口、会话接线 `session_wiring.py`（新建 / 恢复 / 分叉 / 离线撤销）、JSON 模式、终端 REPL（`banner.py` 横幅、`approver.py` 终端审批）、共享取消辅助 `turn.py`、`model_wiring.py`（模型栈）、`permissions.py`（宪法层与只读根接线）、`sandbox_wiring.py` / `hooks_wiring.py` / `skills_wiring.py` / `mcp_wiring.py`（扩展点的构造后装配；装载失败一律报错退出，MCP 连接失败不致命）、`tool_wiring.py`（内置原语 + `delegate` 追加在尾部，M7-5）、`inheritance.py`（继承入口，M7-4/5） | M1 起（M2 接线，M3 审批，M5 模型栈与宪法层，M6 沙箱 / 钩子 / 技能 / MCP 接线，M7 委派工具装配与继承入口） |
+| `testing/` | 假模型服务器 + 抓包 + 重放；M4 的 2×2 压缩实验脚本（`compaction_experiment.py`）、M6-9 的 skills 三条件实验（`skills_experiment.py`）、M6-10 的假 MCP 服务器（`fake_mcp.py`）——都可复跑 | M0（M4 实验，M6-9 / M6-10 补两个基座） |
 
 ## 三、三个关键接口
 
@@ -188,7 +192,10 @@ class AgentHandle:        # 运行中的智能体（运行期绑定，在 agent/
 （模型、工具表、日志、投影器、事件流、取消令牌），放在 `agent/` 层。
 这样 `types.py` 永远不需要反向依赖上层的协议接口。
 
-`inbox`（转向消息 / 子节点返回）在 M7 与多智能体一起加入。
+`inbox`（转向消息 / 子节点返回）已随 M7-6 加入：`AgentHandle.inbox` 是运行期队列，
+循环在装配前调一次 `agent/steering.py::drain_steering(agent)` 把消息落进**当前这一轮**
+（转向 → `user_message`；子返回 → `harness_message`，只进父的上下文）。压缩检查
+`maybe_compact(agent)` 也在 `agent/steering.py` 外提（委托装配器，压缩决策不在循环里）。
 
 四个关键设计：
 
@@ -240,23 +247,45 @@ src/meteor/
     edit_file.py    内置原语：唯一精确匹配编辑
     context_control.py  上下文控制原语：mark_context / sweep_context
     bash.py         内置原语：执行命令
-    shell.py        轻层跨平台 Shell 提供者
+    shell.py        轻层跨平台 Shell 提供者 + argv 沙箱包装接缝（M6-3）
     snapshot.py     写前快照存储（capture / restore / manifest，M5-9）
+    skill.py        按需加载技能全文（M6-8）
   permission/       权限判定、规则集与审批协议（M3 已落地）
     paths.py         路径规范化与边界包含判定
+    boundary.py      边界收窄器（child = parent ∩ child，M7-4）
     rules.py         三维度规则集（只接受 allow / deny）
-    engine.py        进程内判定器（宪法层硬编码）
+    engine.py        进程内判定器（宪法层硬编码；M6-5 readonly_enforced、M6-8 readonly_roots）
     approval.py      审批协议与 DenyAllApprover
+  sandbox/          第 2 级操作系统沙箱（M6-2 起）
+    base.py         SandboxProvider 协议
+    detect.py       能力探测（永不抛异常）
+    status.py       SandboxStatus：探测结论 + 实际生效的提供者
+    policy.py       策略生成（纯函数：可写根 / 宪法层 deny / 主机）
+    seatbelt.py     macOS Seatbelt profile 渲染与 argv 包装
+  hooks/            钩子契约（M6-6 / M6-7）
+    base.py         Hook 协议、HookOutcome、HookRegistry、fire_and_record
+  skills/           技能装载（M6-8）
+    loading.py      目录校验（工作区之外 / 0o700）与格式校验
+  mcp/              MCP 客户端（M6-11 / M6-12；只做 stdio、只做 tools）
+    jsonrpc.py      JSON-RPC 2.0 帧的构造与解析（纯函数）
+    errors.py       四类失败分开（协议错 / 工具错 / 超时 / 崩溃）
+    stdio.py        StdioTransport：子进程、按行收发、stderr 缓冲、进程组清理
+    client.py       McpClient：server/discover → tools/list → tools/call、取消 / 超时 / 崩溃检测
+    tools.py        MCP 工具 → tools.Tool（命名空间化、默认 opaque、schema 白名单）
   agent/            智能体
     handle.py       AgentHandle / RunResult（挂载清理登记簿）
     events.py       事件流与状态快照
-    loop.py         核心循环 run_agent（try/finally 收尾，271 行）
+    loop.py         核心循环 run_agent（try/finally 收尾 + 一次 drain_steering，289 行）
     cleanup.py      资源清理登记簿、spill 清理、未收尾 turn 兜底（M5-7）
     tool_results.py 工具结果按原序落账（含取消/异常配对）
     budget.py       预算账本、价目表、成本计价与停止判定（从日志重算）
     undo.py         撤销规划与还原（plan_undo / apply_undo，只追加 UndoEvent，M5-10）
     recovery.py     从落盘日志重建句柄（restore_agent / RestoredAgent）
     fork.py         复制前缀建新分支（fork_agent / ForkedAgent）
+    tree.py         智能体树：派生 / 回收 / 深度上限 / 树级快照（M7-3）
+    inheritance.py  子智能体的边界/预算继承与派生（M7-4；app/inheritance.py 是公开入口）
+    delegate.py     delegate 工具与三段回传（result + evidence + changes，M7-5）
+    steering.py     inbox 与转向：drain_steering / maybe_compact 外提（M7-6）
   app/              前端
     cli.py          命令行入口（含 --undo-last / --undo-to 离线撤销）
     session_wiring.py  新建 / 恢复 / 分叉 / 离线撤销的公开接线入口
@@ -265,9 +294,17 @@ src/meteor/
     repl.py         终端 REPL 消费者（/undo、/compact 等斜杠命令）
     banner.py       REPL 启动横幅
     approver.py     终端审批器
-    permissions.py  宪法层接线（会话日志与快照目录模型不可读写）
+    permissions.py  宪法层与只读根接线（会话日志、快照目录、技能目录）
+    inheritance.py  继承入口（转发 agent/inheritance.py，引擎派生走 wire_child_permissions）
+    tool_wiring.py  应用默认工具表：内置原语 + delegate 追加在尾部（M7-5）
     model_wiring.py 模型栈：重试 / 降级包装与 ModelAttemptEvent 记账
-  testing/          假模型、抓包、重放（compaction_experiment.py 为 M4 实验脚本）
+    sandbox_wiring.py  沙箱状态装配 + 降级留痕（M6-2）
+    hooks_wiring.py    钩子装载（[[hooks]]，M6-7）
+    skills_wiring.py   技能装载与索引段（M6-8）
+    mcp_wiring.py      MCP 服务器启动、工具注册、子进程收窄 + 沙箱（M6-12）
+  testing/          假模型、抓包、重放；三个可复跑的实验/基座脚本：
+                    compaction_experiment.py（M4 压缩 2×2）、skills_experiment.py（M6-9 skills 2×2）、
+                    fake_mcp.py（M6-10 假 stdio MCP 服务器）
 tests/              测试
 docs/               文档
 ```

@@ -6,3 +6,6 @@ __pycache__/
 .pytest_cache/
 .meteor/          # 会话日志与凭证：永远不进版本库
 .env
+
+# 本地工具目录（不属于仓库）
+.zcode/

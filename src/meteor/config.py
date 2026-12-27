@@ -11,12 +11,17 @@
 
 价目表在 ``config.toml`` 的 ``[pricing]`` 表（``input`` / ``cached`` /
 ``cache_creation`` / ``output``，**单位是每百万 token**）；缺省全空 = 不算成本。
+
+钩子在 ``config.toml`` 的 ``[[hooks]]`` 表数组里声明（``name`` / ``point`` / ``kind`` /
+``entry``，可选 ``timeout``）；技能目录在 ``[skills]`` 表的 ``dir``（缺省 ``<state_dir>/skills``）。**本模块只做结构校验**——入口的导入与"配置文件必须在工作区
+之外"这类安全校验在 ``app/hooks_wiring.py``（装载期失败必须报错，不能静默跳过）。
 """
 
 from __future__ import annotations
 
 import math
 import os
+import re
 import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -24,7 +29,7 @@ from pathlib import Path
 from typing import Any
 
 from meteor.model.chat_completions import HarnessRoleMode
-from meteor.types import PriceTable
+from meteor.types import HookKind, HookPoint, PriceTable
 
 __all__ = [
     "DEFAULT_BASE_URL",
@@ -32,7 +37,12 @@ __all__ = [
     "DEFAULT_MAX_STEPS",
     "DEFAULT_TIMEOUT",
     "DEFAULT_CONFIG_PATH",
+    "HOOK_POINTS",
+    "HOOK_KINDS",
     "Config",
+    "HookConfig",
+    "McpServerConfig",
+    "McpToolOverride",
     "load_config",
 ]
 
@@ -41,6 +51,63 @@ DEFAULT_MODEL = "deepseek-chat"
 DEFAULT_MAX_STEPS = 30
 DEFAULT_TIMEOUT = 60.0
 DEFAULT_CONFIG_PATH = Path.home() / ".config" / "meteor" / "config.toml"
+
+#: 三个钩子点（与 ``types.HookPoint`` 一致；``loop.svg`` 画的就是这三个）。
+HOOK_POINTS: tuple[HookPoint, ...] = ("before_request", "permission", "after_turn")
+#: 两种钩子类型：观察型只记日志，闸门型只能加严（allow → deny）。
+HOOK_KINDS: tuple[HookKind, ...] = ("observer", "gate")
+
+#: 入口必须是 ``包.模块:属性`` 形式的 Python 可导入路径。
+#: 任何带空格、斜杠或 shell 语法的写法都会被它拒掉——**不做子进程钩子**（ADR-0006 / D7）。
+_ENTRY_RE = re.compile(
+    r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*:[A-Za-z_][A-Za-z0-9_]*$"
+)
+_HOOK_FIELDS = ("name", "point", "kind", "entry", "timeout")
+
+
+@dataclass(frozen=True)
+class McpToolOverride:
+    """给某个 MCP 工具**显式**声明路径语义（默认 opaque；见 M6-12 的 Q13）。
+
+    ``path_args`` 里的参数名必须存在于服务器给的 ``inputSchema`` 里（构造 ``Tool`` 时校验）。
+    """
+
+    name: str
+    action: str = "read"
+    path_args: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class McpServerConfig:
+    """``config.toml`` 里的一台 stdio MCP 服务器（``[[mcp]]``）。"""
+
+    name: str
+    command: tuple[str, ...]
+    #: 额外环境变量（在白名单收窄之后叠加——是**你**给的，不是默认给它的）。
+    env: tuple[tuple[str, str], ...] = ()
+    #: 收窄：只注册这些工具（``None`` = 全部）。
+    allowed_tools: tuple[str, ...] | None = None
+    #: 单次请求（discover / list / call）的超时秒数；``None`` = 用客户端默认（拍的）。
+    timeout: float | None = None
+    #: 明确声明路径语义的工具（不写的工具保持 opaque 默认）。
+    tools: tuple[McpToolOverride, ...] = ()
+
+
+@dataclass(frozen=True)
+class HookConfig:
+    """``config.toml`` 里的一条 ``[[hooks]]`` 声明。
+
+    只做结构校验（字段齐不齐、取值合不合法、名字重不重复）；**入口还没导入**——
+    导入与"配置必须在工作区之外"的校验在 ``app/hooks_wiring.py``。
+    """
+
+    name: str
+    point: HookPoint
+    kind: HookKind
+    entry: str
+    #: 本钩子的超时秒数；``None`` = 用注册表默认（5 秒，**拍的**）。
+    timeout: float | None = None
+
 
 
 @dataclass(frozen=True)
@@ -69,6 +136,16 @@ class Config:
     max_cost: float | None = None
     #: 估算价目表（每百万 token；缺省全空 = 只记 token 不算钱，M5-5/M5-6）。
     pricing: PriceTable = field(default_factory=PriceTable)
+    #: 钩子声明（M6-7；缺省空 = 不装任何钩子）。入口**尚未导入**，装载在 ``app/``。
+    hooks: tuple[HookConfig, ...] = ()
+    #: 技能目录（M6-8；``None`` = 用默认的 ``<state_dir>/skills``）。
+    #: 目录**必须在工作区之外**——装载与每次 ``load_skill`` 都会校验（见 ``skills/loading.py``）。
+    skills_dir: Path | None = None
+    #: MCP 服务器声明（M6-12；缺省空 = 不启动任何 MCP 服务器）。只做 stdio。
+    mcp: tuple[McpServerConfig, ...] = ()
+    #: 本次实际读取的配置文件（默认路径或 ``--config`` 指定的）；装载钩子时要拿它
+    #: 做"配置文件必须在工作区之外"的校验。
+    source_path: Path | None = None
 
 
 def _load_toml(path: Path, *, required: bool) -> dict[str, Any]:
@@ -96,10 +173,8 @@ def load_config(
 ) -> Config:
     """按 CLI > 环境变量 > TOML 配置文件 > 默认值 的顺序加载配置。"""
     environ = os.environ if env is None else env
-    file_cfg = _load_toml(
-        config_path if config_path is not None else DEFAULT_CONFIG_PATH,
-        required=(config_path is not None),
-    )
+    source = config_path if config_path is not None else DEFAULT_CONFIG_PATH
+    file_cfg = _load_toml(source, required=(config_path is not None))
     cli = dict(overrides) if overrides else {}
 
     def _first(*candidates: Any, default: Any) -> Any:
@@ -256,6 +331,11 @@ def load_config(
     # 不在这里报错：缺省不启用成本上限是文档约定（M5-5/M5-6）。
     pricing = _parse_pricing(_first(cli.get("pricing"), file_cfg.get("pricing"), default=None))
 
+    # 钩子声明只做结构校验；入口导入与"配置必须在工作区之外"在 app/hooks_wiring.py。
+    # 这里失败即报错（不跳过、不默认放行）——装载期失败必须大声。
+    hooks = _parse_hooks(file_cfg.get("hooks"), source=source)
+    mcp = _parse_mcp(file_cfg.get("mcp"), source=source)
+
     return Config(
         api_key=api_key,
         base_url=base_url,
@@ -271,7 +351,278 @@ def load_config(
         max_tokens=max_tokens,
         max_cost=max_cost,
         pricing=pricing,
+        hooks=hooks,
+        source_path=source,
+        skills_dir=_parse_skills_dir(file_cfg.get("skills"), source=source),
+        mcp=mcp,
     )
+
+
+def _parse_skills_dir(raw: Any, *, source: Path) -> Path | None:
+    """解析 ``config.toml`` 的 ``[skills]`` 表（目前只有 ``dir``）。
+
+    只做结构校验；"必须在工作区之外"由装载处校验——**每次** ``load_skill`` 都要再校验一次，
+    配置时校验过不代表运行时还成立（目录可能被换成符号链接）。
+    """
+    if raw is None:
+        return None
+    if not isinstance(raw, Mapping):
+        raise ValueError(
+            f"配置文件 {source} 的 skills 必须是表（config.toml 的 [skills]，字段 dir），"
+            + f"实际为 {type(raw).__name__}"
+        )
+    unknown = sorted(str(key) for key in raw if key != "dir")
+    if unknown:
+        raise ValueError(
+            f"配置文件 {source} 的 [skills] 含未知字段：{', '.join(unknown)}（可用：dir）"
+        )
+    value = raw.get("dir")
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"配置文件 {source} 的 [skills] dir 必须是非空字符串，实际为 {value!r}")
+    return Path(value.strip()).expanduser()
+
+
+#: MCP 工具覆盖里允许声明的动作类型（不给 ``unknown``/``network``——那是判定的内部值）。
+_MCP_ACTIONS = ("read", "write", "exec")
+_MCP_FIELDS = ("name", "command", "env", "allowed_tools", "timeout", "tools")
+_MCP_TOOL_FIELDS = ("name", "action", "path_args")
+
+
+def _parse_mcp(raw: Any, *, source: Path) -> tuple[McpServerConfig, ...]:
+    """解析 ``config.toml`` 的 ``[[mcp]]`` 表数组（**只做结构校验**）。
+
+    每台服务器：``name`` / ``command``（数组），可选 ``env`` / ``allowed_tools`` /
+    ``timeout`` / ``[[mcp.tools]]``（给某个工具显式声明路径语义）。
+    """
+    if raw is None:
+        return ()
+    if not isinstance(raw, list):
+        raise ValueError(
+            f"配置文件 {source} 的 mcp 必须写成表数组 [[mcp]]，实际为 {type(raw).__name__}"
+        )
+    parsed: list[McpServerConfig] = []
+    seen: set[str] = set()
+    for index, table in enumerate(raw, start=1):
+        if not isinstance(table, dict):
+            raise ValueError(f"配置文件 {source} 的第 {index} 台 MCP 服务器必须是表")
+        name = table.get("name")
+        label = f"mcp 第 {index} 台" + (f"（name={name!r}）" if isinstance(name, str) else "")
+        unknown = sorted(str(key) for key in table if key not in _MCP_FIELDS)
+        if unknown:
+            raise ValueError(
+                f"配置文件 {source} 的 {label} 含未知字段：{', '.join(unknown)}"
+                + f"（可用：{', '.join(_MCP_FIELDS)}）"
+            )
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError(f"配置文件 {source} 的 {label} 缺少非空的 name")
+        if "," in name or " " in name:
+            # 名字进工具名（mcp__<server>__<tool>）——用逗号/空格会毁掉命名空间
+            raise ValueError(f"配置文件 {source} 的 MCP 服务器名 {name!r} 不能含空格或逗号")
+        if name in seen:
+            raise ValueError(f"配置文件 {source} 的 MCP 服务器名 {name!r} 重复")
+        seen.add(name)
+
+        command = table.get("command")
+        if (
+            not isinstance(command, list)
+            or not command
+            or not all(isinstance(part, str) and part for part in command)
+        ):
+            raise ValueError(
+                f"配置文件 {source} 的 MCP 服务器 {name!r} 的 command 必须是非空字符串数组"
+                + '（如 ["python", "-m", "my_mcp_server"]）'
+            )
+
+        raw_env = table.get("env")
+        env: list[tuple[str, str]] = []
+        if raw_env is not None:
+            if not isinstance(raw_env, dict) or not all(
+                isinstance(k, str) and isinstance(v, str) for k, v in raw_env.items()
+            ):
+                raise ValueError(
+                    f"配置文件 {source} 的 MCP 服务器 {name!r} 的 env 必须是字符串到字符串的表"
+                )
+            env = [(k, v) for k, v in raw_env.items()]
+
+        raw_allowed = table.get("allowed_tools")
+        allowed: tuple[str, ...] | None = None
+        if raw_allowed is not None:
+            if not isinstance(raw_allowed, list) or not all(
+                isinstance(item, str) and item.strip() for item in raw_allowed
+            ):
+                raise ValueError(
+                    f"配置文件 {source} 的 MCP 服务器 {name!r} 的 allowed_tools 必须是非空字符串数组"
+                )
+            allowed = tuple(item.strip() for item in raw_allowed)
+
+        raw_timeout = table.get("timeout")
+        timeout: float | None = None
+        if raw_timeout is not None:
+            if isinstance(raw_timeout, bool) or not isinstance(raw_timeout, (int, float)):
+                raise ValueError(
+                    f"配置文件 {source} 的 MCP 服务器 {name!r} 的 timeout 必须是正数（秒），"
+                    + f"实际为 {raw_timeout!r}"
+                )
+            timeout = float(raw_timeout)
+            if not math.isfinite(timeout) or timeout <= 0:
+                raise ValueError(
+                    f"配置文件 {source} 的 MCP 服务器 {name!r} 的 timeout 必须是大于 0 的有限秒数"
+                )
+
+        raw_tools = table.get("tools", [])
+        if not isinstance(raw_tools, list):
+            raise ValueError(
+                f"配置文件 {source} 的 MCP 服务器 {name!r} 的 tools 必须写成表数组 [[mcp.tools]]"
+            )
+        overrides: list[McpToolOverride] = []
+        seen_tools: set[str] = set()
+        for position, entry in enumerate(raw_tools, start=1):
+            if not isinstance(entry, dict):
+                raise ValueError(
+                    f"配置文件 {source} 的 MCP 服务器 {name!r} 的第 {position} 条 tools 必须是表"
+                )
+            bad = sorted(str(key) for key in entry if key not in _MCP_TOOL_FIELDS)
+            if bad:
+                raise ValueError(
+                    f"配置文件 {source} 的 MCP 服务器 {name!r} 的第 {position} 条 tools 含未知字段："
+                    + f"{', '.join(bad)}（可用：{', '.join(_MCP_TOOL_FIELDS)}）"
+                )
+            tool_name = entry.get("name")
+            if not isinstance(tool_name, str) or not tool_name.strip():
+                raise ValueError(
+                    f"配置文件 {source} 的 MCP 服务器 {name!r} 的第 {position} 条 tools 缺少非空 name"
+                )
+            if tool_name in seen_tools:
+                raise ValueError(
+                    f"配置文件 {source} 的 MCP 服务器 {name!r} 里工具 {tool_name!r} 重复声明"
+                )
+            seen_tools.add(tool_name)
+            action = entry.get("action", "read")
+            if action not in _MCP_ACTIONS:
+                raise ValueError(
+                    f"配置文件 {source} 的 MCP 服务器 {name!r} 的工具 {tool_name!r} 的 "
+                    + f"action={action!r} 非法（可用：{'、'.join(_MCP_ACTIONS)}）"
+                )
+            path_args = entry.get("path_args")
+            if (
+                not isinstance(path_args, list)
+                or not path_args
+                or not all(isinstance(a, str) and a.strip() for a in path_args)
+            ):
+                raise ValueError(
+                    f"配置文件 {source} 的 MCP 服务器 {name!r} 的工具 {tool_name!r} 的 path_args "
+                    + "必须是非空字符串数组"
+                )
+            overrides.append(
+                McpToolOverride(
+                    name=tool_name.strip(),
+                    action=action,
+                    path_args=tuple(a.strip() for a in path_args),
+                )
+            )
+
+        parsed.append(
+            McpServerConfig(
+                name=name.strip(),
+                command=tuple(command),
+                env=tuple(env),
+                allowed_tools=allowed,
+                timeout=timeout,
+                tools=tuple(overrides),
+            )
+        )
+    return tuple(parsed)
+
+
+def _parse_hooks(raw: Any, *, source: Path) -> tuple[HookConfig, ...]:
+    """解析 ``config.toml`` 的 ``[[hooks]]`` 表数组（**只做结构校验**）。
+
+    装载期的失败（入口不可导入、配置文件落在工作区内）由 ``app/hooks_wiring.py`` 负责；
+    这里的失败同样是**启动即报错**——不跳过、不默认放行。
+    """
+    if raw is None:
+        return ()
+    if not isinstance(raw, list):
+        raise ValueError(
+            f"配置文件 {source} 的 hooks 必须写成表数组 [[hooks]]，"
+            + f"实际为 {type(raw).__name__}"
+        )
+
+    parsed: list[HookConfig] = []
+    seen: set[tuple[str, str]] = set()
+    for index, table in enumerate(raw, start=1):
+        if not isinstance(table, dict):
+            raise ValueError(f"配置文件 {source} 的第 {index} 条 hooks 必须是表")
+        name = table.get("name")
+        label = f"hooks 第 {index} 条" + (f"（name={name!r}）" if isinstance(name, str) else "")
+
+        unknown = sorted(str(key) for key in table if key not in _HOOK_FIELDS)
+        if unknown:
+            raise ValueError(
+                f"配置文件 {source} 的 {label} 含未知字段：{', '.join(unknown)}"
+                + f"（可用：{', '.join(_HOOK_FIELDS)}）"
+            )
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError(f"配置文件 {source} 的 {label} 缺少非空的 name")
+
+        point = table.get("point")
+        if point not in HOOK_POINTS:
+            raise ValueError(
+                f"配置文件 {source} 的钩子 {name!r} 的 point={point!r} 未知"
+                + f"（可用：{'、'.join(HOOK_POINTS)}）"
+            )
+        kind = table.get("kind")
+        if kind not in HOOK_KINDS:
+            raise ValueError(
+                f"配置文件 {source} 的钩子 {name!r} 的 kind={kind!r} 非法"
+                + f"（可用：{'、'.join(HOOK_KINDS)}）"
+            )
+        if kind == "gate" and point == "after_turn":
+            raise ValueError(
+                f"配置文件 {source} 的钩子 {name!r} 是闸门型，却挂在 after_turn 上——"
+                + "那个点上没有可拒绝的操作，闸门型注册进去只会“看起来在保护”。"
+                + "请改成 observer，或把 point 换成 before_request / permission。"
+            )
+
+        entry = table.get("entry")
+        if not isinstance(entry, str) or not _ENTRY_RE.match(entry):
+            raise ValueError(
+                f"配置文件 {source} 的钩子 {name!r} 的 entry={entry!r} 不是合法的 Python 入口——"
+                + "必须是“包.模块:属性”形式（例：my_hooks.secret:deny_secrets）。"
+                + "**不接受 shell 命令入口**：钩子一律在 harness 进程内跑（ADR-0006），"
+                + "子进程钩子在钩子崩溃后 60/60 全部放行。"
+            )
+
+        raw_timeout = table.get("timeout")
+        timeout: float | None
+        if raw_timeout is None:
+            timeout = None
+        else:
+            if isinstance(raw_timeout, bool) or not isinstance(raw_timeout, (int, float)):
+                raise ValueError(
+                    f"配置文件 {source} 的钩子 {name!r} 的 timeout 必须是正数（秒），"
+                    + f"实际为 {raw_timeout!r}"
+                )
+            timeout = float(raw_timeout)
+            if not math.isfinite(timeout) or timeout <= 0:
+                raise ValueError(
+                    f"配置文件 {source} 的钩子 {name!r} 的 timeout 必须是大于 0 的有限秒数，"
+                    + f"实际为 {raw_timeout!r}"
+                )
+
+        key = (name.strip(), point)
+        if key in seen:
+            raise ValueError(
+                f"配置文件 {source} 的钩子 {name!r} 在 {point!r} 上重复声明——"
+                + "同一个点上名字必须唯一。"
+            )
+        seen.add(key)
+        parsed.append(
+            HookConfig(name=name.strip(), point=point, kind=kind, entry=entry, timeout=timeout)
+        )
+    return tuple(parsed)
 
 
 def _parse_fallback_models(*candidates: Any) -> tuple[str, ...]:

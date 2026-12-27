@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 640" width="880" height="640" role="img" aria-labelledby="title desc">
   <title id="title">Meteor 架构分层</title>
-  <desc id="desc">五层结构：前端、智能体层、循环层、上下文装配与工具执行与模型调用三个并列模块、横切基础设施。调用只向下，事件只向上。</desc>
+  <desc id="desc">五层结构：前端、智能体层、循环层、上下文装配与工具执行与模型调用三个并列模块、横切基础设施（事件日志、取消、配置、权限、沙箱、钩子、技能、MCP）。调用只向下，事件只向上。</desc>
 
   <defs>
     <marker id="down" viewBox="0 0 10 10" refX="5" refY="5" markerWidth="7" markerHeight="7" orient="auto">
@@ -52,25 +52,26 @@
     <text x="578" y="410" font-size="12.5" fill="#1f2328">ModelProvider 接口 · DeepSeek 适配器</text>
 
     <!-- 横切 -->
-    <rect x="70" y="450" width="720" height="62" rx="8" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1.5"/>
+    <rect x="70" y="450" width="720" height="86" rx="8" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1.5"/>
     <text x="92" y="476" font-size="15" font-weight="600" fill="#57606a">横切基础设施</text>
     <text x="768" y="476" text-anchor="end" font-size="12" fill="#57606a">所有层都依赖它</text>
     <text x="92" y="498" font-size="12.5" fill="#1f2328">事件日志 context/log.py（唯一事实来源）· 取消 cancel.py · 配置 config.py · 权限 permission/（M3）</text>
+    <text x="92" y="520" font-size="12.5" fill="#1f2328">沙箱 sandbox/（M6-2）· 钩子 hooks/（M6-6）· 技能 skills/（M6-8）· MCP mcp/（M6-11）</text>
 
     <!-- 左侧：调用向下 -->
-    <line x1="56" y1="104" x2="56" y2="510" stroke="#57606a" stroke-width="2" marker-end="url(#down)" data-role="indicator"/>
+    <line x1="56" y1="104" x2="56" y2="530" stroke="#57606a" stroke-width="2" marker-end="url(#down)" data-role="indicator"/>
     <text x="56" y="96" text-anchor="middle" font-size="12" fill="#57606a">调用</text>
 
     <!-- 右侧：事件向上 -->
-    <line x1="804" y1="510" x2="804" y2="104" stroke="#0969da" stroke-width="2" marker-end="url(#up)" data-role="indicator"/>
+    <line x1="804" y1="530" x2="804" y2="104" stroke="#0969da" stroke-width="2" marker-end="url(#up)" data-role="indicator"/>
     <text x="804" y="96" text-anchor="middle" font-size="12" fill="#0969da">事件</text>
 
     <!-- 图例 -->
-    <rect x="70" y="528" width="720" height="88" rx="6" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1"/>
-    <text x="92" y="552" font-size="13" font-weight="600" fill="#1f2328">怎么读这张图</text>
-    <line x1="88" y1="556" x2="88" y2="578" stroke="#57606a" stroke-width="2" marker-end="url(#down)" data-role="indicator"/>
-    <text x="118" y="576" font-size="12.5" fill="#1f2328">调用只向下：循环可以调工具，工具不能引用循环</text>
-    <line x1="88" y1="606" x2="88" y2="590" stroke="#0969da" stroke-width="2" marker-end="url(#up)" data-role="indicator"/>
-    <text x="118" y="603" font-size="12.5" fill="#1f2328">事件只向上：前端只订阅事件，不读核心内部状态</text>
+    <rect x="70" y="548" width="720" height="88" rx="6" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1"/>
+    <text x="92" y="572" font-size="13" font-weight="600" fill="#1f2328">怎么读这张图</text>
+    <line x1="88" y1="576" x2="88" y2="598" stroke="#57606a" stroke-width="2" marker-end="url(#down)" data-role="indicator"/>
+    <text x="118" y="596" font-size="12.5" fill="#1f2328">调用只向下：循环可以调工具，工具不能引用循环</text>
+    <line x1="88" y1="626" x2="88" y2="610" stroke="#0969da" stroke-width="2" marker-end="url(#up)" data-role="indicator"/>
+    <text x="118" y="623" font-size="12.5" fill="#1f2328">事件只向上：前端只订阅事件，不读核心内部状态</text>
   </g>
 </svg>

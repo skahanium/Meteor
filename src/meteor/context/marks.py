@@ -261,7 +261,11 @@ def find_marks(
 
 
 def mark_context(
-    log: EventLog, agent_id: str, *, warnings: list[str] | None = None
+    log: EventLog,
+    agent_id: str,
+    *,
+    warnings: list[str] | None = None,
+    parent_id: str | None = None,
 ) -> tuple[ContextMarkedEvent, ...]:
     """算出标记并**追加**到日志（幂等：已标记过的目标不重复标）。
 
@@ -270,6 +274,8 @@ def mark_context(
         agent_id: 标记属于哪个智能体。
         warnings: 传入列表时，畸形的 ``metadata`` 会往里追加一条可读警告
             （不崩、不猜——见模块文档）。
+        parent_id: 该智能体的父节点（M7-6 血缘补齐；根为 ``None``）。旧调用
+            不传时保持 ``None``，与既有日志兼容。
 
     Returns:
         本次**新追加**的标记事件（已存在的不重复追加）。
@@ -289,7 +295,7 @@ def mark_context(
         stamped = log.append(
             ContextMarkedEvent(
                 agent_id=agent_id,
-                parent_id=None,
+                parent_id=parent_id,
                 target_seq=mark.target_seq,
                 kind=mark.kind,
                 reason=mark.reason,

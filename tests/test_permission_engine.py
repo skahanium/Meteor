@@ -363,10 +363,12 @@ class TestEngineConstitutional:
 
 class TestEngineModes:
     def test_read_only_denies_write_and_asks_exec(self, tmp_path: Path) -> None:
-        """ADR-0018 决定一：read-only 下写原语 deny、exec 每条命令 ask。
+        """ADR-0018 决定一：read-only 下写原语 deny、exec 每条命令 ask（**降级时**）。
 
         第 1 级保证不了"只读"（``rm`` 拦不住），所以 deny 不是更安全而是更没用——
         只读档位连 ``ls`` / ``git status`` / 跑测试都做不了。
+        M6-5 之后这条只在没有操作系统沙箱时成立（``readonly_enforced`` 默认 False）；
+        沙箱可用时 exec 回到 allow，见 ``tests/test_m6_grants_sandbox.py``。
         """
         engine = make_engine(tmp_path, mode="read-only")
         assert engine.decide(

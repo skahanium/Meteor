@@ -5,7 +5,10 @@
 * **跨平台委托**：命令构造与杀进程树全部委托给 ``ShellProvider``；
 * **取消与超时双触发**：运行期并行监听 ``ctx.cancel.wait()`` 与超时上限，
   任一触发立刻杀整棵进程树（不残留孤儿进程、不锁死 stdout/stderr 管道）；
-* **清晰返回**：合并 stdout/stderr，非零退出码标 ``is_error=True`` 并附带退出码。
+* **清晰返回**：合并 stdout/stderr，非零退出码标 ``is_error=True`` 并附带退出码；
+* **两层拦截各管一段**（M6-3）：收窄（``child_env`` 白名单）是第一道——"没给的东西
+  就用不了"；操作系统沙箱是第二道——"给了的也不许越界用"。沙箱不可用时原样执行，
+  **降级不是失败**。
 """
 
 from __future__ import annotations
@@ -15,7 +18,7 @@ from typing import Any
 
 from meteor.cancel import CancelError
 from meteor.tools.base import Tool, ToolAccess, ToolContext, ToolResult
-from meteor.tools.shell import ShellProvider, default_shell_provider
+from meteor.tools.shell import ShellProvider, apply_sandbox, default_shell_provider
 
 __all__ = [
     "DEFAULT_BASH_TIMEOUT",
@@ -29,6 +32,46 @@ DEFAULT_BASH_TIMEOUT = 60.0
 MAX_BASH_TIMEOUT = 600.0
 #: 单次命令最多申请多少个越界值——人只该为少数几个具体值点头。
 MAX_GRANT_ITEMS = 8
+
+#: 越界被操作系统沙箱拒绝时，输出里常见的字样（小写匹配）。
+#: Seatbelt 的拒绝表现为 ``Operation not permitted`` / ``Permission denied``；
+#: 结构性违规（缺放行项）会让进程直接被信号杀死（``returncode < 0``）。
+_SANDBOX_DENIAL_MARKERS: tuple[str, ...] = (
+    "operation not permitted",
+    "permission denied",
+    "sandbox-exec",
+)
+
+#: 沙箱拒绝时给模型的说明——与判定拒绝同款（可读、说清"这不是命令写错了"）。
+#: 两种文案：有申请通道的档位告诉模型"可以申请授权"，只读档位如实说"申请也不会放行写"
+#: ——后者若也写"可以申请"，模型就会白跑一轮审批（M6-5）。
+_SANDBOX_HINT = (
+    "提示：本次命令在操作系统沙箱内执行（macOS Seatbelt）——"
+    "工作区与本次获批路径之外的读写、未获批的网络都会被操作系统直接拒绝。"
+    "这不是命令写错了。如果你确实需要访问那个路径或主机，"
+    "请在调用 bash 时用 grant_paths / grant_hosts 列出**具体值**申请一次性授权"
+    "（只对这一次调用有效）；否则请改用边界内的做法。"
+)
+_SANDBOX_HINT_READ_ONLY = (
+    "提示：本次命令在操作系统沙箱内执行（macOS Seatbelt），当前档位为 read-only——"
+    "只读由操作系统强制，写操作一律被拒绝。**申请授权也不会放行写**"
+    "（只读档位不开放写的申请通道）；请改用只读的做法。"
+)
+
+
+def _sandbox_denial_hint(text: str, exit_code: int, *, read_only: bool = False) -> str | None:
+    """失败输出看起来像"被沙箱拒绝"时返回可读说明，否则 ``None``。
+
+    只在**沙箱真的生效**时调用（第 1 级没有这回事，提示会是谎报）。
+    ``read_only`` 为真时用只读档位的文案——不说"可以申请授权"，因为申请了也没用。
+    """
+    hint = _SANDBOX_HINT_READ_ONLY if read_only else _SANDBOX_HINT
+    if exit_code < 0:  # 被信号杀死——沙箱下常见于结构性违规
+        return hint
+    lowered = text.lower()
+    if any(marker in lowered for marker in _SANDBOX_DENIAL_MARKERS):
+        return hint
+    return None
 
 BASH_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -110,7 +153,17 @@ def make_bash_tool(
         command = str(args["command"])
         timeout = float(args.get("timeout", default_timeout))
 
-        argv = provider.build_argv(command)
+        # 第 2 级（M6-3）：有沙箱且管道给了策略时包一层 ``sandbox-exec``；
+        # 没有就原样执行——降级不是失败，行为与 M5 完全一致。
+        sandbox = ctx.sandbox
+        sandbox_meta: dict[str, Any] = {}
+        sandboxed = False
+        if sandbox is not None and ctx.sandbox_policy is not None:
+            sandbox_meta = {"sandbox": sandbox.name, "sandbox_level": sandbox.level}
+            # 只有第 2 级**真的生效**时才能说"被操作系统沙箱拒绝"——
+            # 第 1 级说这句就是谎报（ADR-0007 代价第三条）。
+            sandboxed = sandbox.level == 2
+        argv = apply_sandbox(provider.build_argv(command), sandbox, ctx.sandbox_policy)
         proc = await asyncio.create_subprocess_exec(
             *argv,
             cwd=ctx.workspace,
@@ -119,6 +172,7 @@ def make_bash_tool(
             stderr=asyncio.subprocess.PIPE,
             # 收窄（ADR-0007 第 1 级）：只传白名单里的环境变量。
             # 不传 env 时子进程会继承 harness 的**全部**环境变量——包括 API key。
+            # 沙箱是第二道，这一道不因沙箱生效而放松。
             env=provider.child_env(),
             **provider.spawn_kwargs(),
         )
@@ -156,6 +210,7 @@ def make_bash_tool(
                         "exit_code": None,
                         "timed_out": True,
                         "shell": provider.name,
+                        **sandbox_meta,
                     },
                 )
 
@@ -168,6 +223,13 @@ def make_bash_tool(
             if exit_code != 0:
                 sep = "" if text.endswith("\n") else "\n"
                 text = f"{text}{sep}[退出码：{exit_code}]"
+                if sandboxed:
+                    hint = _sandbox_denial_hint(
+                        text, exit_code,
+                        read_only=ctx.boundary is not None and ctx.boundary.mode == "read-only",
+                    )
+                    if hint is not None:
+                        text = f"{text}\n{hint}"
 
             return ToolResult(
                 content=text,
@@ -177,6 +239,7 @@ def make_bash_tool(
                     "exit_code": exit_code,
                     "timed_out": False,
                     "shell": provider.name,
+                    **sandbox_meta,
                 },
             )
         except asyncio.CancelledError:

@@ -265,3 +265,197 @@ def test_model_wrappers_do_not_import_agent_or_context() -> None:
             or mod.startswith("meteor.model")
             for mod in imports
         ), f"{rel} 导入了约定之外的内部模块：{sorted(imports)}"
+
+
+def test_sandbox_layer_only_depends_on_types_cancel_and_permission() -> None:
+    """M6-2：``sandbox/`` 只依赖词汇表、取消令牌与判定层。
+
+    它若导入 ``tools`` / ``agent`` / ``model`` / ``context`` / ``app``，
+    "沙箱只是把 argv 包起来"就变成了"沙箱知道工具怎么实现、循环怎么跑"——
+    而 ``tools/`` 反过来要导入 ``sandbox/``（bash 接线），双向依赖会成环。
+    ``permission/`` 本身只依赖 ``types``，所以方向仍然向下。
+    """
+    allowed = ("meteor.types", "meteor.cancel", "meteor.permission")
+    for file_path in sorted(Path("src/meteor/sandbox").glob("*.py")):
+        for mod in _meteor_imports(file_path):
+            if mod == "meteor.sandbox" or mod.startswith("meteor.sandbox."):
+                continue  # 包内引用是正常的
+            assert any(mod == ok or mod.startswith(ok + ".") for ok in allowed), (
+                f"架构分层违规：{file_path} 只应依赖 types / cancel / permission，"
+                f"却导入了 {mod}"
+            )
+
+
+def test_hooks_layer_only_depends_on_types_and_cancel() -> None:
+    """M6-6：``hooks/`` 只依赖词汇表与取消令牌——与 ``permission/`` 同款位置。
+
+    它同时被 ``agent/`` 与 ``tools/`` 依赖，而 ``tools/`` 不能依赖 ``agent/``（守卫）。
+    契约一旦导入 ``agent`` / ``tools`` / ``permission`` / ``app``，要么成环、要么让
+    "钩子只是额外的否决权"变成"钩子知道所有工具与循环怎么实现"。
+    """
+    allowed = ("meteor.types", "meteor.cancel")
+    for file_path in sorted(Path("src/meteor/hooks").glob("*.py")):
+        for mod in _meteor_imports(file_path):
+            if mod == "meteor.hooks" or mod.startswith("meteor.hooks."):
+                continue  # 包内引用是正常的
+            assert any(mod == ok or mod.startswith(ok + ".") for ok in allowed), (
+                f"架构分层违规：{file_path} 只应依赖 types / cancel，却导入了 {mod}"
+            )
+
+
+def test_pipeline_fires_hooks_at_the_permission_point() -> None:
+    """M6-6：接入必须真的存在——``tools/pipeline.py`` 要在判定之后、执行之前触发钩子。
+
+    与 ``test_tools_layer_uses_permission_but_not_the_reverse`` 同款：
+    守的是"产品路径接上了"，不只是 ``HookRegistry`` 自己的单测绿。
+    """
+    source = Path("src/meteor/tools/pipeline.py").read_text(encoding="utf-8")
+    imports = _imports_in_file(Path("src/meteor/tools/pipeline.py"))
+    assert any(mod == "meteor.hooks.base" or mod.startswith("meteor.hooks.") for mod in imports), (
+        "管道应当导入 hooks——闸门型钩子在判定之后、执行之前"
+    )
+    assert 'point="permission"' in source, "管道里必须有 permission 钩子点"
+
+
+def test_loop_fires_hooks_at_two_points_and_stays_small() -> None:
+    """M6-6：循环只多两个钩子点（``before_request`` / ``after_turn``）。
+
+    行数红线由 ``tests/test_agent_loop.py::test_loop_file_stays_within_300_lines`` 守
+    （那一条还额外要求 ``< 291``）；这里只守"接了哪两个点、第三个点不在循环里"。
+    """
+    source = Path("src/meteor/agent/loop.py").read_text(encoding="utf-8")
+    assert 'point="before_request"' in source
+    assert 'point="after_turn"' in source
+    assert 'point="permission"' not in source, "permission 点在管道里，不在循环里"
+
+
+def test_sandbox_layer_does_not_import_httpx() -> None:
+    """M6-2：``sandbox/`` 不碰网络——第 2 级是本地进程限制，不是远程服务。
+
+    原则 5（所有外部通信走一个门）现在只允许 ``model/`` 与 ``testing/`` 导入
+    ``httpx``；沙箱包装 argv、读本地可执行文件，与网络无关。
+    """
+    for file_path in sorted(Path("src/meteor/sandbox").glob("*.py")):
+        imports = _imports_in_file(file_path)
+        assert not any(m == "httpx" or m.startswith("httpx.") for m in imports), (
+            f"违反原则 5：{file_path} 不允许导入 httpx"
+        )
+
+
+def test_hooks_never_shell_out() -> None:
+    """M6-7（D7）：钩子一律在 harness 进程内跑——装载与触发都不得起子进程。
+
+    ``boundary.md`` 记着实测：4 个用**子进程**跑判定钩子的生产 harness 在钩子崩溃后
+    **60/60 全部放行**，进程内的全部拒绝。所以配置里不接受命令入口，装载与触发代码
+    也不许出现 ``subprocess``——这条守卫守的是"不做子进程钩子"这句话本身。
+    """
+    for target in (Path("src/meteor/hooks"), Path("src/meteor/app/hooks_wiring.py")):
+        files = [target] if target.is_file() else sorted(target.glob("*.py"))
+        for file_path in files:
+            imports = _imports_in_file(file_path)
+            assert not any(m == "subprocess" or m.startswith("subprocess.") for m in imports), (
+                f"违反 D7：{file_path} 不允许导入 subprocess（钩子不做子进程）"
+            )
+
+
+def test_skills_layer_only_depends_on_path_normalization() -> None:
+    """M6-8：``skills/`` 是数据装载层——只认识路径规范化，不认识工具、循环与前端。
+
+    技能是**说明书数据**，装载逻辑一旦导入 ``tools`` / ``agent`` / ``app``，
+    "技能只是数据"这句话就不成立了（数据层开始知道工具怎么跑、循环怎么转）。
+    """
+    allowed = ("meteor.permission.paths",)
+    for file_path in sorted(Path("src/meteor/skills").glob("*.py")):
+        for mod in _meteor_imports(file_path):
+            if mod == "meteor.skills" or mod.startswith("meteor.skills."):
+                continue  # 包内引用是正常的
+            assert any(mod == ok or mod.startswith(ok + ".") for ok in allowed), (
+                f"架构分层违规：{file_path} 只应依赖 permission.paths，却导入了 {mod}"
+            )
+
+
+def test_mcp_layer_only_depends_on_allowed_layers() -> None:
+    """M6-11：``mcp/`` 只依赖 types / cancel / permission / sandbox / tools。
+
+    它不认识循环（``agent``）、前端（``app``）与会话日志（``context``）——
+    "MCP 只是又一个工具来源"，不该反过来知道谁在用它。
+    """
+    allowed = (
+        "meteor.types", "meteor.cancel", "meteor.permission", "meteor.sandbox", "meteor.tools",
+    )
+    for file_path in sorted(Path("src/meteor/mcp").glob("*.py")):
+        for mod in _meteor_imports(file_path):
+            if mod == "meteor.mcp" or mod.startswith("meteor.mcp."):
+                continue  # 包内引用是正常的
+            if mod == "meteor":
+                continue  # 只用来取 __version__（客户端 clientInfo）
+            assert any(mod == ok or mod.startswith(ok + ".") for ok in allowed), (
+                f"架构分层违规：{file_path} 只应依赖 types / cancel / permission / sandbox / tools，"
+                f"却导入了 {mod}"
+            )
+
+
+def test_mcp_layer_does_not_import_httpx() -> None:
+    """M6-11：``mcp/`` 只做 stdio——不碰网络，原则 5 的门不用动。"""
+    for file_path in sorted(Path("src/meteor/mcp").glob("*.py")):
+        imports = _imports_in_file(file_path)
+        assert not any(m == "httpx" or m.startswith("httpx.") for m in imports), (
+            f"违反原则 5 / Q14：{file_path} 不允许导入 httpx（M6 只做 stdio）"
+        )
+
+
+def test_tools_layer_does_not_depend_on_mcp() -> None:
+    """M6-12：适配代码在 ``mcp/`` 里——``tools/`` 不认识 MCP。
+
+    MCP 工具走的就是普通的 ``tools.Tool`` + ``execute_tool_call``；一旦 ``tools/`` 导入
+    ``mcp/``，管道里就可能长出"如果是 MCP 工具就……"的特殊分支（验收要的"零特殊分支"）。
+    """
+    for file_path in sorted(Path("src/meteor/tools").glob("*.py")):
+        for mod in _meteor_imports(file_path):
+            assert not (mod == "meteor.mcp" or mod.startswith("meteor.mcp.")), (
+                f"架构分层违规：{file_path} 不应导入 {mod}（适配在 mcp/，接线在 app/）"
+            )
+
+
+def test_delegate_and_steering_stay_in_agent_layer_and_use_the_right_seams() -> None:
+    """M7-5 / M7-6：``delegate`` 与 ``steering`` 都在 ``agent/``，且不许绕过继承/装配器接缝。
+
+    * ``agent/{delegate,steering,inheritance}.py`` 不依赖前端（``app/``）或测试基座
+      （``testing/``）——``agent/`` 层的通用方向规则之外，明确认这三个 M7 新文件；
+    * ``delegate`` 必须走 ``spawn_inherited_child``（边界 = 父 ∩ 子、预算不更宽、判定器
+      从父引擎派生）——直接用 ``spawn_child`` 就绕过了 M7-4 的收窄器；
+    * ``steering`` 不自己算压缩（压缩决策留在 ``CompactingAssembler``，原则 1）；
+      循环只调一次 ``drain_steering(agent)``。
+    """
+    for rel in (
+        "src/meteor/agent/delegate.py",
+        "src/meteor/agent/steering.py",
+        "src/meteor/agent/inheritance.py",
+    ):
+        imports = _meteor_imports(Path(rel))
+        for mod in imports:
+            assert not (mod == "meteor.app" or mod.startswith("meteor.app.")), (
+                f"架构分层违规：{rel} 不应导入前端 {mod}"
+            )
+            assert not (mod == "meteor.testing" or mod.startswith("meteor.testing.")), (
+                f"架构分层违规：{rel} 不应导入测试基座 {mod}"
+            )
+
+    delegate_source = Path("src/meteor/agent/delegate.py").read_text(encoding="utf-8")
+    assert "spawn_inherited_child" in delegate_source
+    assert "spawn_child(" not in delegate_source, (
+        "delegate 必须走 spawn_inherited_child（收窄器 + 判定器派生），不能直接 spawn_child"
+    )
+
+    steering_source = Path("src/meteor/agent/steering.py").read_text(encoding="utf-8")
+    for forbidden in (
+        "mark_context",
+        "sweep_context",
+        "check_livelock",
+        "CompactionSummaryEvent",
+        "CompactionPausedEvent",
+        "ContextMarkedEvent",
+    ):
+        assert forbidden not in steering_source, (
+            f"agent/steering.py 不应自己算压缩逻辑：{forbidden}（留给 CompactingAssembler）"
+        )

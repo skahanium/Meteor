@@ -109,7 +109,7 @@ pdm run python -m py_compile src/meteor/agent/loop.py
 Meteor/
   src/meteor/        源码（分层见 docs/20-design/overview.md 第六节）
     types.py cancel.py config.py    词汇表 / 取消 / 配置
-    context/ model/ tools/ agent/ app/ testing/
+    context/ model/ tools/ permission/ sandbox/ hooks/ skills/ mcp/ agent/ app/ testing/
   tests/             测试
   docs/              文档体系
   notes/             短期文档（阶段计划、调研笔记；过时即删）
@@ -128,7 +128,7 @@ Meteor/
 pdm run pytest -v tests/test_architecture_guard.py
 ```
 
-它目前有 **18 条**，检查这些事：各层只向下依赖（`types` / `cancel` 不导入任何内部模块，
+它目前有 **29 条**，检查这些事：各层只向下依赖（`types` / `cancel` 不导入任何内部模块，
 `model` / `tools` / `context` 互不越权，`agent` 不依赖 `app`）、
 **`context/` 与 `tools/` 互不依赖**（路径信息从事件 metadata 读，记账走 `ToolContext`）、
 **压缩逻辑不得出现在 `loop.py`**（标记 / 清扫 / 活锁只在装配器里）、
@@ -140,7 +140,18 @@ pdm run pytest -v tests/test_architecture_guard.py
 **审批协议必须有第二个实现**（解耦地图 #7 的存在理由）、
 **M5 的四个新模块只依赖该依赖的东西**（`SnapshotStore` 不依赖任何 `meteor` 模块；
 `agent/undo.py` 只依赖 `types` 与 `tools.snapshot`；`agent/budget.py` 只依赖 `types`；
-`model/retry.py` / `model/fallback.py` 不依赖 `agent` 或 `context`——记账靠注入回调）。
+`model/retry.py` / `model/fallback.py` 不依赖 `agent` 或 `context`——记账靠注入回调）、
+**M6 的沙箱与钩子**（`sandbox/` 只依赖 `types` / `cancel` / `permission` 且不碰 `httpx`；
+`hooks/` 只依赖 `types` / `cancel`；`tools/pipeline.py` 真的在 `permission` 点触发钩子；
+`loop.py` 只接两个点且不超过 300 行；
+**钩子装载与触发都不许导入 `subprocess`**——D7"不做子进程钩子"）、
+**`skills/` 只依赖 `permission.paths`**（技能是数据，装载层不认识工具、循环与前端）、
+**`mcp/` 只依赖 `types` / `cancel` / `permission` / `sandbox` / `tools`、不碰 `httpx`
+（只做 stdio）、且 `tools/` 不依赖 `mcp/`**（适配在 `mcp/`，管道里没有 MCP 特殊分支）、
+**M7 的 `agent/{delegate,steering,inheritance}.py` 不依赖 `app/` / `testing/`**
+（`delegate` 走 `spawn_inherited_child`、不绕过收窄器；`steering` 不自己算压缩，
+压缩决策留在 `CompactingAssembler`）。
+
 
 ## 代码风格
 

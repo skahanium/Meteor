@@ -168,7 +168,10 @@ class TestForkAtProducesCleanBranch:
         meta = _json_lines(out2.getvalue())[0]
         assert meta["type"] == "session_restored"
         assert meta["kind"] == "forked"
-        assert int(meta["restored_events"]) == 0, "从第一次提问之前分叉"
+        assert int(meta["restored_events"]) <= 1, "从第一次提问之前分叉：最多只剩会话头事件"
+        # 个数不该写死：会话启动时**可能**多记一条 SandboxDegradedEvent
+        # （本机没有 Seatbelt 才会记），所以这里断言"最多一条会话头事件"，
+        # 真正的保证在下面——分叉后的请求里一条第一次任务的内容都没有。
         assert meta["fork_point"]
 
         sent = json.dumps(captures[0].request["messages"], ensure_ascii=False)

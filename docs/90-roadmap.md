@@ -13,7 +13,7 @@
 | M3 | 工具管道 + 权限规则 + 审批 | **已完成** |
 | M4 | 上下文装配 + 压缩 | **已完成**（2026-12-23；2026-12-24 复盘收口） |
 | M5 | 可靠性：重试、预算、中断、截断保护、可逆性 | **已完成**（2026-12-26；收尾审视修复后收口） |
-| M6 | hooks → skills → MCP；拦截第 2 级（macOS Seatbelt + 降级验证） | 未开始 |
+| M6 | hooks → skills → MCP；拦截第 2 级（macOS Seatbelt + 降级验证） | **已完成**（2026-12-26；M6-13 收尾审视修复后收口） |
 | M7 | 多智能体完整；自造工具 L2；拦截第 3 级接口 | 未开始 |
 
 ## 每个阶段做什么、学什么
@@ -185,9 +185,11 @@ append-only JSONL 落盘（`FileSessionLog`）、会话身份与目录约定、
 | 审批提示在有命令但无具体值时误导人 | 写"不碰具体路径"但命令明明可能碰；改为"批准的是上面这条命令本身——请确认它确实只读" |
 | `read-only` 判定顺序错位 | opaque 检查曾排在 read-only 之前，只读档位下的写原语可能走到 ask 而非 deny；read-only 判定提前 |
 
-**必须说清的局限**：M3 只有第 1 级（收窄）+ 判定，**没有操作系统沙箱**。
+**必须说清的局限**（M3 当时）：只有第 1 级（收窄）+ 判定，**没有操作系统沙箱**。
 传了 `HOME`，`bash` 子进程就能读 `~/.ssh`；`grant_*` 只是记账与提示，不是强制。
-启动横幅、工具说明书、ADR-0016 三处都写明了这一点。第 2 级在 M6。
+启动横幅、工具说明书、ADR-0016 三处都写明了这一点。**这一条在 M6 已部分兑现**：
+第 2 级（macOS Seatbelt）已实装，第 2 级生效时 `grant_*` 进本次子进程的沙箱策略；
+降级到第 1 级时局限照旧，横幅如实说明。
 
 ### M4 · 上下文装配与压缩
 
@@ -337,7 +339,8 @@ append-only JSONL 落盘（`FileSessionLog`）、会话身份与目录约定、
   测试全部走假模型与注入的 sleep；
 - **`bash` 对宪法层是黑盒**：没有路径声明时，判定只看得到命令文本，`cat` / `rm` 会话目录与
   快照目录拦不住；结构化工具的路径是参数，宪法层对它们才是硬约束。对 `bash` 的硬约束
-  要靠 M6 的操作系统沙箱；
+  靠第 2 级操作系统沙箱——**M6-3/M6-4 已落地**（宪法层目录在 profile 里 deny 读与写）；
+  **降级到第 1 级时这条不成立**；
 - **只有 `write_file` / `edit_file` 可逆**：`bash` 写的文件、失败操作的部分副作用不在撤销范围内；
   撤销不覆盖写入之后的改动（收口后补上），但比对与还原之间仍有极短的窗口；
 - **预算依赖服务端自报的 `usage`**：不返回 `usage` 的后端，`max_tokens` / `max_cost` 永远不触发；
@@ -368,7 +371,103 @@ append-only JSONL 落盘（`FileSessionLog`）、会话身份与目录约定、
 只有 9 种有显著改善。三个条件必须同时满足：路由、遵循、范围。
 **最有效的改进是扩大技能里的验证范围**，而不是让模型更会找技能。
 
-**学到**：扩展点怎么设计才不会把核心搞脏；操作系统级限制怎么实现。
+**学到**：扩展点怎么设计才不会把核心搞脏（[原理 07](10-concepts/07-extension-points.md)）；
+操作系统级限制怎么实现、它到底拦得住什么（[原理 08](10-concepts/08-os-sandbox.md)）。
+
+**交付**（2026-12-26 完成；收尾审视修复后收口）：
+
+- **第 2 级沙箱**（M6-1…M6-5）：`sandbox/{base,detect,status,policy,seatbelt}.py` +
+  `app/sandbox_wiring.py`——能力探测**永不抛异常**、降级不是错误（横幅报告**实际生效**的级别
+  + `SandboxDegradedEvent`）、profile 由**判定结论 + `Boundary`** 生成（工具不自报）、
+  逃逸矩阵 **32 格**跑在真实 `sandbox-exec` 上；授权只对本次调用有效（`grant_paths` /
+  `grant_hosts` 进本次子进程策略，不落盘）；`read-only` 档位下 `bash` 从 ask 回到 allow
+  （判定器 `readonly_enforced`，兑现 ADR-0018 的推翻条件）；
+- **hooks**（M6-6 / M6-7）：`hooks/base.py`——三个点（`before_request` / `permission` /
+  `after_turn`）、观察型 / 闸门型、**只有拒绝能力**、失效即拒绝；钩子跑在守护线程里
+  （纯 CPU 死循环的超时才生效）；`config.toml` 的 `[[hooks]]` + `--list-hooks` + 横幅可见；
+  配置文件与**入口模块**都必须在工作区之外（拒绝发生在导入之前）；
+- **skills**（M6-8 / M6-9）：`skills/loading.py` + `tools/skill.py` + `app/skills_wiring.py`——
+  目录必须在工作区之外、`0o700`、必须含"怎么验证做对了"；索引段（名字 + 一句话）进系统提示、
+  全文按需 `load_skill`；**技能不可写**（判定器 `readonly_roots`：边界内可读、写一律 deny）；
+  2×2 实验（加载形态 × 验证范围）定稿了 Q10 / Q11；
+- **MCP**（M6-10…M6-12）：`mcp/{jsonrpc,errors,stdio,client,tools}.py` +
+  `app/mcp_wiring.py` + `testing/fake_mcp.py`——**只做 stdio、只做 tools**，协议版本
+  `2026-07-28`（无状态：先 `server/discover`，每个请求带 `_meta`）；工具命名空间化
+  `mcp__<server>__<tool>`、**默认 opaque**（判定只能 ask / deny，映射 `path_args` 才免批）、
+  走**同一条管道**零特殊分支；服务器子进程与 `bash` 同类（`child_env` 收窄 + 沙箱包装）；
+- 2109 个自动化测试（+ 3 个默认跳过的用例），`basedpyright` 0 error / 0 warning，
+  架构守卫 28 条全过，`loop.py` 287 行（红线 300）；
+- 长期文档：原理 07 / 08 定稿、ADR-0021 / 0022 定稿、ADR-0006 / 0007 / 0018 修订留痕、
+  事件类型字典、**配置项参考（新增）**、调试指南（沙箱 / 钩子 / 技能 / MCP 各一节）、
+  能力边界、设计总览（含三张 SVG）、开发 / 测试指南、术语表。
+
+**M6 复盘修复**（各步自查轮 + M6-13 收尾审视；每条都有回归测试，位置见右列）：
+
+| 问题 | 修复 | 回归测试 |
+|---|---|---|
+| **"deny 必须写在 allow 之后"是错的**（M6-1 没测过顺序就写进了实现与文档） | 实测两种顺序都拦得住；改成"防御性默认"并补两条用例 | `test_m6_sandbox_escape.py::TestProfileSemantics`、`test_m6_seatbelt_profile.py` |
+| **TOCTOU 只翻转了一半**：以为沙箱关掉了这个窗口 | 拆成两条：进程内原语**仍开着**、子进程**关掉了** | `test_fault_injection_matrix.py`（两条） |
+| **`localhost` 比"回环"宽**：批它放行的是本机所有网卡 | `_LOOPBACK` → `_LOCAL_HOSTS`，docstring 与测试改正 | `test_m6_grants_sandbox.py`（3 格） |
+| **只读档位下以为 `.git` 管不住**（M6-0 的假设） | 实测可写根为空、`git add` 被 OS 拒；改正 ADR-0022 与风险表 | `test_m6_grants_sandbox.py` |
+| **钩子写错 `point` / `kind` 会静默失效**（永不触发 / 被当成观察型） | 注册时校验并报错 | `test_m6_hooks.py`（2 格） |
+| **取消收敛出来的 `RunResult` 不如实**（把累计步数当本轮、编空用量） | 从日志还原 `turn_id` / 步数 / 用量 | `test_m6_hooks_faults.py` |
+| **每钩子 `timeout` 只测了显示、没测生效** | 补端到端用例 | `test_m6_hooks_loading.py` |
+| **装载后目录被换成符号链接 / 权限放宽没人拦**（只有实现没有断言） | 每次 `load_skill` 重新校验 + 两条用例 | `test_m6_skills.py` |
+| **`load_skill` 名字匹配不精确**（macOS 上 `WRITING-TESTS` 会打开 `writing-tests.md`，事件记错大小写、元信息头对不上） | 按目录真实条目名精确匹配 | `test_m6_skills.py` |
+| **实验四格共用一个技能文件**（后一格覆盖前一格） | 按格隔离目录 | `test_m6_skills_experiment.py` |
+| **`roundtrip_check` 不传剧本时与自己比**（恒真检查） | 改成逐条与抓包比对 | `test_m6_fake_mcp.py` |
+| **`script_exhausted` 被当成剧本一步导出** | 导出时跳过 | `test_m6_fake_mcp.py` |
+| **opaque 工具凭"没申请越界资源"就放行**（MCP 默认 opaque 会因此被自动放行） | 只有 `action="exec"`（bash，有沙箱包住）能这样放行，其余 opaque 一律 ask | `test_pipeline_fail_closed.py`、`test_m6_sandbox_bash.py`、`test_m6_mcp_tools.py` |
+| **【M6-13】`wire_mcp` 装载期失败泄漏服务器子进程**：只在全部走完才挂 `agent.mcp`，某台注册抛错时已启动的没人关，`finally` 因 `agent.mcp is None` 变空操作 | 先挂运行时再逐台启动 + 异常路径 `aclose()` | `test_m6_review_fixes.py::TestMcpServerLeakOnLoadFailure` |
+| **【M6-13】`--json` 模式下接线期警告写进 JSONL**（MCP 连不上时一行 rich 文本破坏事件流） | 诊断信息在 JSON 模式一律走 stderr | `test_m6_review_fixes.py::TestJsonModeKeepsStdoutPure` |
+| **【M6-13】REPL `/fork` 的 MCP 语义没写进代码**（`forked.agent.mcp` 恒为 `None`，会误导） | 显式共享父分支运行时（共享、不拥有）+ 注释 | `test_m6_review_fixes.py::TestReplForkSharesMcpRuntime` |
+| **【M6-13】校验器白名单与实现可能漂移**（列了不读 = 告诉模型约束有效而实际不校验） | 拆成 `VALIDATION_KEYWORDS` / `ANNOTATION_KEYWORDS` + AST 元测试 | `test_m6_review_fixes.py::TestValidatorKeywordWhitelist` |
+| **【M6-13】架构守卫条数会静默漂移**（文档写 18 实际 23 过） | 元测试比对 `development.md` 与实际条数 | `test_m6_review_fixes.py::TestGuardCountMatchesDocs` |
+| **【M6-13】钩子/MCP 矩阵缺"确定性守卫"一行** | 守卫三个不导入 time/random 的决策模块 + 注入变红的元测试 + 重放三次一致 | `test_m6_review_fixes.py::TestDeterminismGuard` |
+| **【M6-13】降级矩阵缺"skip 且写明原因"一行** | 元测试：降级类不许挂 marker、每个 marker 必须带 reason | `test_m6_review_fixes.py::TestDegradedPathSkipDiscipline` |
+
+**必须说清的局限**：
+
+- **只有 macOS 有第 2 级**：Linux / Windows 与探测失败的 macOS 自动降级到第 1 级
+  （只有收窄 + 判定）。降级路径是**注入平台标识**测的，**真实非 macOS 机器没有验证过**；
+- **沙箱只包 subprocess**：harness 自己的进程不在沙箱里，`read_file` / `write_file` 这类
+  进程内原语的 TOCTOU 窗口**依然开着**；它不防内核漏洞，也不防"被允许的资源"本身；
+  第 2 级**不限制读范围**（只对宪法层目录显式 deny）；
+- **第 1 级下 MCP 服务器子进程以你的身份运行**（读得到 `~/.ssh`）——与 `bash` 同类，
+  有用例如实断言；**默认 opaque 的 MCP 工具每次调用都要人点头**（映射 `path_args` 可免批）；
+- **MCP 只做 stdio、只做 tools**：远程传输（Streamable HTTP）**未做**——要做需要
+  第二个网络出口（`httpx` 门要扩到 `mcp/`）、授权（OAuth 2.1 同族）、TLS、`Origin` 校验与
+  三个 MCP 专用请求头；resources / prompts / sampling / elicitation / roots / logging 都不做；
+  **2025-11-25 及更早的 legacy 服务器连不上**（不做 dual-era 回退，如实报错）；
+  服务器**中途新增的工具**不会出现在当前会话（启动时一次性 `tools/list` 固定）；
+- **hooks 的副作用不在撤销范围内**（撤销只覆盖 `write_file` / `edit_file`）；钩子超时 5 秒是
+  **拍的**；超时之后钩子线程仍在跑（守护线程，杀不掉）；钩子决策不进投影，恢复 / 分叉不重放；
+- **skills 的效果未经真实后端验证**：路由准确率 / 遵循率 / 完成率都要真实模型，M6-9 的实验
+  只验证了框架侧（索引可达、成本、验证一节进不进上下文、清扫 / 重载交互）——
+  "必须写验证一节"是按调研结论采纳的，**不是实验证明有效**；
+- **活锁检测不认 `load_skill`**：技能全文被清扫后反复重载不会被拦（只认 `read_file` 的结果）；
+- 索引段在装配期烘进 `AgentSpec`——**会话运行中增删技能要重启**才生效，且增删一次打掉一次缓存；
+- `[[hooks]]` / `[skills]` / `[[mcp]]` **只能从 TOML 读**（没有 CLI / 环境变量通道）；
+  顶层配置键**没有未知字段校验**（拼错会静默走默认值）。
+
+**它验证了吗**：用假模型 + 真实 CLI + X 光片渲染器跑过**一次三样合看**的会话
+（`python -m meteor.testing.fake_model --script … --out captures.jsonl` 起假模型，
+`meteor -p … --json --base-url … --config …` 跑任务，`python -m meteor.testing.capture` 渲染）：
+
+- **钩子触发**：三个点都触发——`before_request` 3 次（一轮三步，每个模型请求一次）、
+  `permission` 2 次（两次工具调用）、`after_turn` 1 次，日志里 6 条 `hook` 事件全部 `pass`；
+- **技能加载**：索引进了 system 段（`可用技能…- fix-tests：修测试前先看现有测试的风格`，
+  全文**不**在 system 里）；模型调 `load_skill` 后工具结果里是**全文**，`skill_loaded`
+  事件记 `name=fix-tests, bytes=359, has_verification=true`；
+- **MCP 工具调用**：工具表里出现 `mcp__demo__echo`（命名空间化）；映射 `path_args` 后
+  判定给 `allow`（边界内零打扰），`mcp_tool_call` 事件记 `server=demo, tool=echo, ok=true`；
+- **缓存**：三次请求 `prompt_tokens` 1060 → 1157 → 1226，缓存命中 0% → 91.6% → 94.4%
+  ——技能索引段在稳定前缀里，没有打掉缓存；
+- **逃逸矩阵**：`pdm run pytest -q tests/test_m6_sandbox_escape.py -v` 在本机（macOS
+  darwin 27.3.0 arm64）**32 格全过、0 skip**——28 格跑真实 `sandbox-exec`、4 格降级路径永不 skip，
+  每格都带"无沙箱时本来会成功"的反向验证；
+- **降级路径**：注入平台标识 / 注入探测源 / 注入会抛异常的探测源验证过（第 1 级 + 横幅写原因 +
+  `SandboxDegradedEvent` + `read-only` 仍 ask）；**真实非 macOS 机器未验证**。
 
 ### M7 · 多智能体完整
 

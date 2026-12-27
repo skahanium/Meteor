@@ -24,7 +24,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
-from typing import Protocol, cast
+from typing import Any, Protocol, cast
 
 from meteor.types import (
     AgentSpec,
@@ -49,6 +49,8 @@ __all__ = [
     "BudgetStop",
     "cost_of",
     "project_budget",
+    "project_tree_budget",
+    "tree_stop_detail",
     "count_consecutive_truncations",
     "last_assistant_text",
     "stop_reason",
@@ -65,9 +67,15 @@ _MILLION = 1_000_000.0
 
 
 class _BudgetLog(Protocol):
-    """``project_budget`` 只需要日志的读接口（不导入 ``context/``，保持只依赖 ``types.py``）。"""
+    """``project_budget`` 只需要日志的读接口（不导入 ``context/``，保持只依赖 ``types.py``）。
+
+    ``all_events`` 供树级投影（M7-4）用：子树成员要从整份日志里的
+    ``AgentSpawnedEvent`` 认出来。
+    """
 
     def events_for(self, agent_id: str) -> tuple[LogEvent, ...]: ...
+
+    def all_events(self) -> tuple[LogEvent, ...]: ...
 
 
 def _agent_events(
@@ -188,6 +196,89 @@ def project_budget(
     纯函数：只依赖该智能体的日志事件，不看时间、不看随机数。
     """
     return _project_from_events(log.events_for(agent_id), prices=prices)
+
+
+# --------------------------------------------------------------------------- #
+# 树级预算投影（M7-4 / ADR-0023）
+# --------------------------------------------------------------------------- #
+
+
+def _agent_child_ids(events: Iterable[LogEvent], agent_id: str) -> tuple[str, ...]:
+    """该智能体派生的全部直接子节点（从日志里的 ``AgentSpawnedEvent`` 读）。"""
+    from meteor.types import AgentSpawnedEvent
+
+    children: list[str] = []
+    for event in events:
+        if (
+            isinstance(event, AgentSpawnedEvent)
+            and event.agent_id == agent_id
+            and event.child_id not in children
+        ):
+            children.append(event.child_id)
+    return tuple(children)
+
+
+def project_tree_budget(
+    log: _BudgetLog,
+    agent_id: str,
+    *,
+    prices: PriceTable | None = None,
+) -> BudgetLedger:
+    """树级累计账本：``agent_id`` 自己 + **全部后代**的用量合计（M7-4）。
+
+    子树怎么认出来的：从日志里的 ``AgentSpawnedEvent``（记在父的事件流上，
+    ``agent_id``=父、``child_id``=子）逐层往下展开。**纯函数、只看日志**——
+    不依赖句柄树（恢复 / 分叉后的日志一样能算）。
+
+    树级总量 = 根（或任一节点）的子树累计；每节点上限仍是各节点自己的
+    ``spec.budget``（由 ``check_stop_detail`` 判定）。
+    """
+    all_events = log.all_events()
+    members = [agent_id]
+    index = 0
+    while index < len(members):
+        current = members[index]
+        for child_id in _agent_child_ids(all_events, current):
+            if child_id not in members:
+                members.append(child_id)
+        index += 1
+    members_set = set(members)
+    scoped: list[LogEvent] = []
+    for event in all_events:
+        if event.agent_id in members_set:
+            scoped.append(event)
+    return _project_from_events(scoped, prices=prices)
+
+
+def tree_stop_detail(
+    log: _BudgetLog,
+    agent_id: str,
+    *,
+    tree_budget: Budget,
+    prices: PriceTable | None = None,
+) -> BudgetStop | None:
+    """树级预算判定（M7-4）：``tree_budget`` 的 ``max_tokens`` / ``max_cost`` 与
+    该节点的**子树累计**（``project_tree_budget``）比较。
+
+    **不看 ``max_steps``**——那永远是每节点、每轮的上限（子树累计步数没有意义）。
+    返回 ``BudgetStop(limit="tree_max_tokens" / "tree_max_cost", ...)``，或 ``None``。
+    """
+    ledger = project_tree_budget(log, agent_id, prices=prices)
+    max_tokens = tree_budget.max_tokens
+    if max_tokens is not None and ledger.usage.total_tokens >= max_tokens:
+        return BudgetStop(
+            limit="tree_max_tokens",
+            used=ledger.usage.total_tokens,
+            limit_value=max_tokens,
+        )
+    max_cost = tree_budget.max_cost
+    if max_cost is not None and ledger.cost is not None and ledger.cost >= max_cost:
+        return BudgetStop(
+            limit="tree_max_cost",
+            used=_cost_fen(ledger.cost),
+            limit_value=_cost_fen(max_cost),
+        )
+    return None
 
 
 def count_consecutive_truncations(events: Iterable[LogEvent]) -> int:
@@ -379,13 +470,61 @@ def check_stop_detail(
         or bool(last_assistant.message.tool_calls)
         or last_assistant.finish_reason == "length"
     )
-    return _stop_detail(
+    stop = _stop_detail(
         ledger,
         agent.spec.budget,
         turn_steps=turn_steps,
         consecutive_truncations=count_consecutive_truncations(agent_events),
         allow_max_steps=needs_next_step and not pending_tools,
     )
+    if stop is not None:
+        return stop
+    # M7-4 树级预算：整棵子树（本节点 + 全部后代）的累计用量与树级上限比较。
+    # 每节点上限已在上面判定；这里只在**节点没超**时才看树级——节点级原因更具体。
+    tree_budget = _tree_budget_of(agent)
+    if tree_budget is not None:
+        # 树级总量看**整棵树**（从根数），不是当前节点的子树——否则兄弟的用量
+        # 和父的用量会漏算，树级上限形同虚设。
+        root = _root_agent(agent)
+        return tree_stop_detail(
+            agent.log, root.id, tree_budget=tree_budget, prices=prices
+        )
+    return None
+
+
+def _root_agent(agent: Any) -> Any:
+    """沿 ``parent`` 指针走到根（没有父指针时就是自己；带环保护）。"""
+    current = agent
+    seen: set[int] = set()
+    while True:
+        parent = getattr(current, "parent", None)
+        if parent is None or id(current) in seen:
+            return current
+        seen.add(id(current))
+        current = parent
+
+
+def _tree_budget_of(agent: _BudgetAgent) -> Budget | None:
+    """该智能体的树级预算（M7-4）：**沿 ``parent`` 指针走到根**再取——根的显式
+    ``tree_budget`` 优先；根未显式给时用根自己的 ``spec.budget`` 当树级总量
+    （根 = 树的会话累计账本）。
+
+    非根节点上的 ``tree_budget`` 只是派生时继承的副本；真正权威是根的那一份
+    （否则某一子节点的预算会被误当成整棵树的上限——子比父窄时整棵树提前停）。
+    """
+    root = _root_agent(agent)
+    explicit = getattr(root, "tree_budget", None)
+    if isinstance(explicit, Budget):
+        return explicit
+    if root is agent and getattr(agent, "parent_id", None) is not None:
+        # 孤立的非根句柄（恢复 / 分叉出的单句柄、父指针没接上）：没有树，
+        # 只用节点自己的 spec.budget 判——不能把自己的预算当成整棵树的上限。
+        return None
+    # 根没显式给 → 根自己的 spec.budget 就是树级总量（根 = 树的会话累计账本）。
+    spec = getattr(root, "spec", None)
+    if spec is not None:
+        return spec.budget
+    return None
 
 
 def check_stop(
@@ -448,6 +587,31 @@ def finish_budget_stop(
     tool_calls: tuple[ToolCallBlock, ...] = (),
 ) -> str:
     """收尾一次预算触顶：配对未执行工具的结果、写 ``BudgetExhaustedEvent``，
-    并返回日志里最后一条助手回复的正文（保留已产出文本）。"""
+    并返回日志里最后一条助手回复的正文（保留已产出文本）。
+
+    **树级触顶要整棵树停下**（M7-4）：``tree_max_tokens`` / ``tree_max_cost`` 时
+    取消整棵树的根令牌（级联到全部后代），这样兄弟节点 / 子节点也会在下一个检查点停下。
+    """
     record_budget_exhausted(agent, stop, tool_calls=tool_calls)
+    if stop.limit in ("tree_max_tokens", "tree_max_cost"):
+        _cancel_whole_tree(agent, stop.limit)
     return last_assistant_text(agent.log.events_for(agent.id))
+
+
+def _cancel_whole_tree(agent: _BudgetAgent, reason: str) -> None:
+    """取消该节点所在树的根令牌（级联到整棵树）。没有树结构时只取消自己。"""
+    current: Any = agent
+    seen: set[int] = set()
+    while True:
+        parent = getattr(current, "parent", None)
+        if parent is None or id(current) in seen:
+            break
+        seen.add(id(current))
+        current = parent
+    cancel = getattr(current, "cancel", None)
+    if cancel is not None and hasattr(cancel, "cancel"):
+        cancel.cancel(reason)
+    else:
+        own = getattr(agent, "cancel", None)
+        if own is not None and hasattr(own, "cancel"):
+            own.cancel(reason)

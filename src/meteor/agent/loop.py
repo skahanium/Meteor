@@ -21,14 +21,16 @@ import uuid
 from meteor.agent.budget import check_stop_detail, finish_budget_stop
 from meteor.agent.cleanup import abort_unfinished_turn
 from meteor.agent.handle import AgentHandle, RunResult
+from meteor.agent.steering import drain_steering, has_pending
 from meteor.agent.tool_results import record_tool_outcomes
 from meteor.cancel import CancelError
+from meteor.hooks.base import fire_and_record
 from meteor.model.base import ModelError
 from meteor.tools.base import ToolContext, ToolRegistry
 from meteor.tools.pipeline import execute_tool_call
 from meteor.types import (
-    AgentCancelledEvent, AssistantMessageEvent, ErrorEvent, Message, MessageDone,
-    ModelRequest, ReasoningDelta, ReasoningDeltaEvent, TextDelta, TextDeltaEvent,
+    AgentCancelledEvent, AssistantMessageEvent, ErrorEvent, HarnessMessageEvent, HookPayload,
+    Message, MessageDone, ModelRequest, ReasoningDelta, ReasoningDeltaEvent, TextDelta, TextDeltaEvent,
     ToolCallBlock, ToolCallDelta, ToolCallStartedEvent, ToolResultBlock, ToolResultEvent,
     TurnFinishedEvent, TurnStartedEvent, Usage,
 )
@@ -55,23 +57,33 @@ async def run_agent(agent: AgentHandle, *, turn_id: str | None = None) -> RunRes
         tool_specs = scoped_tools.specs()
         while True:
             if agent.cancel.is_cancelled:
-                return _finish(
+                return await _finish(
                     agent, tid, "", "cancelled", turn_steps, turn_usage,
                     cancelled_reason=agent.cancel.reason or "cancelled",
                 )
 
             stop = check_stop_detail(agent, turn_steps, turn_usage, agent.log.events_for(agent.id), agent.prices)
             if stop is not None:
-                return _finish(agent, tid, finish_budget_stop(agent, stop), stop.limit, turn_steps, turn_usage)
+                return await _finish(agent, tid, finish_budget_stop(agent, stop), stop.limit, turn_steps, turn_usage)
 
+            drain_steering(agent)
             turn_steps += 1
             agent.step += 1
             request = agent.assembler.assemble(agent.log, agent.id, agent.spec, tool_specs)
 
+            # M6-6 钩子点 ① before_request：装配后、发模型前；闸门型拒绝 = 本轮不请求模型。
+            deny = await fire_and_record(agent.hooks, agent.record, agent_id=agent.id, parent_id=agent.parent_id,
+                                          point="before_request", cancel=agent.cancel, payload=HookPayload(
+                                          agent_id=agent.id, point="before_request", turn_id=tid, step=agent.step))
+            if deny is not None:
+                agent.record(HarnessMessageEvent(agent_id=agent.id, parent_id=agent.parent_id, message=Message.harness(
+                    f"本轮请求被钩子拒绝：{deny}")))
+                return await _finish(agent, tid, "", "hook_denied", turn_steps, turn_usage)
+
             try:
                 reply_msg, finish_reason, step_usage = await _stream_reply(agent, request)
             except CancelError as exc:
-                return _finish(
+                return await _finish(
                     agent, tid, "", "cancelled", turn_steps, turn_usage, cancelled_reason=exc.reason
                 )
 
@@ -87,7 +99,7 @@ async def run_agent(agent: AgentHandle, *, turn_id: str | None = None) -> RunRes
             stop = check_stop_detail(agent, turn_steps, turn_usage, agent.log.events_for(agent.id), agent.prices)
             if stop is not None:
                 finish_budget_stop(agent, stop, tool_calls=tool_calls)
-                return _finish(agent, tid, reply_msg.text, stop.limit, turn_steps, turn_usage)
+                return await _finish(agent, tid, reply_msg.text, stop.limit, turn_steps, turn_usage)
 
             if finish_reason == "length":
                 # 纯文本被截断（没有工具调用）同样不当作正常结束：继续下一步，
@@ -101,12 +113,12 @@ async def run_agent(agent: AgentHandle, *, turn_id: str | None = None) -> RunRes
                     )
                 continue
 
-            if not tool_calls:
-                return _finish(agent, tid, reply_msg.text, finish_reason, turn_steps, turn_usage)
+            if not tool_calls and not has_pending(agent):
+                return await _finish(agent, tid, reply_msg.text, finish_reason, turn_steps, turn_usage)
 
             cancelled_reason = await _execute_tool_batch(agent, scoped_tools, tool_calls)
             if cancelled_reason is not None:
-                return _finish(
+                return await _finish(
                     agent, tid, "", "cancelled", turn_steps, turn_usage,
                     cancelled_reason=cancelled_reason,
                 )
@@ -124,7 +136,7 @@ async def run_agent(agent: AgentHandle, *, turn_id: str | None = None) -> RunRes
         )
         raise
     except asyncio.CancelledError:
-        result = _finish(
+        result = await _finish(
             agent, tid, "", "cancelled", turn_steps, turn_usage,
             cancelled_reason=agent.cancel.reason or "task_cancelled",
         )
@@ -214,7 +226,8 @@ async def _execute_tool_batch(
             boundary=agent.spec.boundary, engine=agent.engine, record=agent.record,
             approver=agent.approver, approval_lock=approval_lock,
             resolve_result_seq=agent.resolve_result_seq,
-            snapshot_store=agent.snapshot_store,
+            snapshot_store=agent.snapshot_store, sandbox=agent.sandbox_provider,
+            hooks=agent.hooks, parent_id=agent.parent_id, agent=agent,
         )
         result = await execute_tool_call(
             call, registry, ctx,
@@ -244,7 +257,7 @@ async def _execute_tool_batch(
     )
 
 
-def _finish(
+async def _finish(
     agent: AgentHandle,
     turn_id: str,
     text: str,
@@ -265,6 +278,11 @@ def _finish(
             agent_id=agent.id, parent_id=agent.parent_id, turn_id=turn_id, finish_reason=finish_reason, usage=usage
         )
     )
+    # M6-6 钩子点 ③ after_turn：记账后；只有观察型能注册在这里（闸门型无可拒绝的操作）。
+    await fire_and_record(agent.hooks, agent.record, agent_id=agent.id, parent_id=agent.parent_id,
+                          point="after_turn", cancel=agent.cancel, payload=HookPayload(
+                          agent_id=agent.id, point="after_turn", turn_id=turn_id, finish_reason=finish_reason,
+                          steps=steps))
     return RunResult(
         turn_id=turn_id, text=text, finish_reason=finish_reason,
         steps=steps, usage=usage, cancelled=(cancelled_reason is not None),

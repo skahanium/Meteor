@@ -13,8 +13,9 @@ from pathlib import Path
 from typing import Any
 
 from meteor.cancel import CancelToken
+from meteor.hooks.base import HookRegistry
 from meteor.tools.snapshot import SnapshotStore
-from meteor.types import AccessAction, Boundary, ToolSpec
+from meteor.types import AccessAction, Boundary, SandboxPolicy, ToolSpec
 
 __all__ = [
     "ToolContext",
@@ -37,7 +38,9 @@ class ToolAccess:
       构造 ``Tool`` 时会校验这些名字必须存在——参数名一改就静默失去路径信息，
       那是漏洞不是瑕疵；
     * ``opaque=True``：无法静态解析操作意图（如 ``bash`` 的自由文本命令）。
-      管道会按"无法解析"处理（默认 ask / 二段式显式授权），**绝不默认放行**。
+      管道会按"无法解析"处理，**绝不默认放行**——唯一的例外是 ``action="exec"``
+      （明知是执行命令、且会被沙箱包住，如 ``bash``）：没申请越界资源时在边界内放行。
+      其余 opaque（动作未知的 MCP 工具、未声明 access 的工具）默认 **ask**（M6-12）。
     """
 
     action: AccessAction
@@ -86,6 +89,21 @@ class ToolContext:
     snapshot_store: SnapshotStore | None = None
     #: 本次工具调用的 ``tool_call_id``（由管道注入）；快照引用与 ``SnapshotEvent`` 需要。
     tool_call_id: str = ""
+    #: 沙箱提供者（M6-3）；``None`` = 沙箱未接线，``bash`` 按 M5 行为原样执行。
+    #: 声明成 ``Any``：``tools/`` 不需要认识 ``sandbox/`` 的具体类型，只需要一个
+    #: ``wrap(argv, *, policy)``（与 ``engine`` / ``approver`` 同款，不反向依赖）。
+    sandbox: Any | None = None
+    #: 本次调用的沙箱策略（M6-3），由**管道在判定之后**生成——规则来自判定结论 +
+    #: ``Boundary``，工具不参与（工具自报"我要碰哪些路径"等于让模型自报边界）。
+    #: ``None`` = 不包装 argv。
+    sandbox_policy: SandboxPolicy | None = None
+    #: 钩子注册表（M6-6）；``None`` = 钩子未接线，管道跳过 ``permission`` 点。
+    hooks: HookRegistry | None = None
+    #: 所属智能体在树里的父节点（多智能体用）；``HookEvent`` 的血缘需要它。
+    parent_id: str | None = None
+    #: 调用本工具的智能体句柄（M7-5）：``delegate`` 需要它派生继承后的子智能体。
+    #: 声明为 ``Any`` 与 ``engine`` / ``approver`` 同款——工具层不反向依赖 ``agent/``。
+    agent: Any | None = None
 
 
 @dataclass(frozen=True)

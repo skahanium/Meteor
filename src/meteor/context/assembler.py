@@ -166,24 +166,50 @@ class CompactingAssembler:
         spec: AgentSpec,
         tools: tuple[ToolSpec, ...],
     ) -> ModelRequest:
-        if _writable(log):
-            if self.rule_marks:
-                _mark(log, agent_id)
-            check_livelock(log, agent_id, within_turns=self.within_turns)
-            sweep_context(
-                log,
-                agent_id,
-                trigger=self.trigger,
-                cache_read_ratio=self.cache_read_ratio,
-            )
+        self.compact_if_needed(log, agent_id)
         return self.inner.assemble(log, agent_id, spec, tools)
 
+    def compact_if_needed(
+        self, log: EventLog, agent_id: str, *, parent_id: str | None = None
+    ) -> None:
+        """压缩检查的外提入口（M7-6）：标记 → 活锁检测 → 清扫（幂等）。
 
-def _mark(log: EventLog, agent_id: str) -> None:
+        装配器仍是**唯一**触发点（``assemble()`` 会调它）；``agent/steering.py``
+        的 ``maybe_compact(agent)`` 在转向 / 子返回插入后也调它一次——同一份日志
+        重复跑是幂等的，不会重复记账。``parent_id`` 缺省从该智能体的事件血缘里取
+        （根为 ``None``），命令所有派生的标记 / 清扫 / 活锁事件都带正确的父指针。
+        """
+        if not _writable(log):
+            return
+        events = log.events_for(agent_id)
+        lineage = parent_id if parent_id is not None else _lineage_parent_id(events)
+        if self.rule_marks:
+            _mark(log, agent_id, parent_id=lineage)
+        check_livelock(
+            log, agent_id, within_turns=self.within_turns, parent_id=lineage
+        )
+        sweep_context(
+            log,
+            agent_id,
+            trigger=self.trigger,
+            cache_read_ratio=self.cache_read_ratio,
+            parent_id=lineage,
+        )
+
+
+def _lineage_parent_id(events: tuple[LogEvent, ...]) -> str | None:
+    """从该智能体的事件里取父指针（M7-6 血缘补齐）。"""
+    for event in events:
+        if event.parent_id is not None:
+            return event.parent_id
+    return None
+
+
+def _mark(log: EventLog, agent_id: str, *, parent_id: str | None = None) -> None:
     """跑确定性标记器（延迟导入：标记器不依赖装配器）。"""
     from meteor.context.marks import mark_context
 
-    mark_context(log, agent_id)
+    mark_context(log, agent_id, parent_id=parent_id)
 
 
 def _writable(log: EventLog) -> bool:

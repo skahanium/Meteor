@@ -6,7 +6,15 @@
 > 新增 `snapshots/<session_id>/`，并把会话日志目录与快照目录接入 `constitutional_extra`；
 > 2026-12-26 修订：M5 收尾审视——路径包含判定在 macOS 上按大小写不敏感比较、
 > `sessions/` 容器新建时收紧为 `0o700`、`session.json` 的 `session_id` 必须与目录一致；
-> 写明 `bash` 对宪法层的局限）
+> 写明 `bash` 对宪法层的局限；
+> 2026-12-26 修订：M6-5 兑现 read-only 推翻条件——判定器加 `readonly_enforced`，
+> 第 2 级沙箱实际生效时 `read-only` 下的 `bash` 从 ask 回到 allow（见"推翻记录"一节）；
+> 2026-12-26 修订：M6-12 MCP 工具接入——`ToolAccess` 默认 opaque（`action="unknown"`）；
+> **opaque 语义收紧**：只有 `action="exec"` 的 opaque 工具（bash）能凭"没申请越界资源"在边界内
+> 放行，其余 opaque 一律 ask（见"opaque 工具的边界内放行"一节）；
+> 2026-12-27 修订：M7-4 边界与判定沿树继承——边界收窄器 `permission/boundary.py`、
+> `PermissionEngine.derive_child`（子引擎继承父引擎、只收窄）、子边界永不更宽
+> （见"M7-4 修订：边界与判定沿树继承"一节））
 
 ## 背景
 
@@ -63,6 +71,47 @@ M3 要让 [能力边界](../boundary.md) 第一次真的执行起来。开工前
 
 M6 的操作系统沙箱能真正强制只读时，`read-only` 下的 `bash` 回到 allow——
 那时"只读"才名副其实。
+
+### opaque 工具的边界内放行（2026-12-26，M6-12 收紧）
+
+M3 起，opaque 工具（`bash`——自由文本命令）在**没有申请任何越界资源**时按"边界内"放行
+（`action="exec" + opaque`）：判定看不到命令要碰什么，但沙箱会把它包住，所以"在边界内执行"
+这句话站得住。
+
+M6-12 接入 MCP 工具时这条被收紧了：
+
+- **只有 `action="exec"`**（明知是执行命令、且会被沙箱包住）能凭"没申请越界资源"放行；
+- **其余 opaque**（MCP 工具默认 `action="unknown"`、未声明 `access` 的工具）**一律 ask**——
+  判定连它是读是写都不知道，不能凭"没申请"就当它边界内；
+- 要免批只有一条路：给工具**声明路径参数**（MCP 工具在 `config.toml` 的 `[[mcp.tools]]` 里
+  映射 `path_args`，并给 `action`）。规则文件只判有路径的操作，对 opaque 无路径的工具够不着。
+
+这与 `tools/base.py` 的 docstring（"opaque 默认 ask、绝不默认放行"）对齐；连带改了两处既有
+测试里用 `access=None` 当探针的地方（探针改成 `action="exec"`，或断言 ask）。
+
+### 推翻记录（2026-12-26，M6-5 兑现）
+
+**上面的推翻条件已兑现**：M6-3 让 `bash` 子进程跑在 macOS Seatbelt 里，
+M6-5 把 `read-only` 与它挂钩——
+
+- `PermissionEngine` 新增 `readonly_enforced: bool`（默认 `False`），由 `app/permissions.py`
+  按**实际生效**的沙箱级别（`SandboxStatus.level == 2`）设置；
+- 为 `True` 时 `read-only` 下的 `exec` **回到 allow**：沙箱在只读档位下不给任何可写根
+  （`sandbox/policy.py`），写操作在内核层被拒绝，判定不再需要逐条兜底；
+  启动横幅改为"只读由操作系统沙箱强制，bash 不再逐条询问"；
+- 为 `False`（非 macOS / `sandbox-exec` 不可用 / 探测失败 / 沙箱未接线）时
+  **保持 ask**——**降级不能放宽判定**，这是本条修订最要紧的一格；
+  `wire_sandbox` 因此必须先于 `wire_permissions`（顺序反了只会退回保守的 ask）；
+- 写原语的 deny 不变；`grant_paths` 在只读档位下**不会**变成可写根
+  （获批值只在 `workspace-write` 下进策略），所以 allow 不等于放行任何写；
+  沙箱拒绝的提示也如实写"申请授权也不会放行写"，不让模型白跑一轮审批。
+
+**新局限**（M6-5 验收时如实记录）：
+
+- 只读档位下 `git` 的**写**副作用也被拒绝（`git add` / `git commit` 建不了 `.git/index.lock`）——这是对的，但要知道：只读档位下连提交都做不了；`git status` / `git log` 不受影响；
+- 只读由操作系统强制**只在 macOS Seatbelt 上成立**；其余平台仍是"每条命令问人"；
+- 进程内原语（`read_file` / `write_file`）不经沙箱——它们的只读由判定保证（写原语 deny），
+  TOCTOU 窗口见 ADR-0022 的局限一节。
 
 ## 决定二：规则文件只支持 allow / deny，三个维度
 
@@ -223,9 +272,53 @@ M7 多智能体需要按智能体配规则时，加 `agent` 维度。
   宪法层无从知道它会碰哪个文件。在 `danger-full-access`（本就不检查）与 `workspace-write`
   （`bash` 可运行）下，模型可以用 `cat` / `rm` 触碰会话目录与快照目录。结构化工具
   （`read_file` / `write_file` / `edit_file`）的路径是参数，宪法层对它们是硬约束；
-  对 `bash` 的硬约束要靠 M6 的操作系统沙箱（让这些目录对沙箱进程不可见）。
+  对 `bash` 的硬约束靠**第 2 级操作系统沙箱**（M6-3/M6-4 已落地：这些目录在 Seatbelt
+  profile 里同时 deny 读与写，逃逸矩阵逐格验过）。**降级到第 1 级时这条不成立**——
+  横幅会如实说明"没有操作系统沙箱"。
 - 三个目录都在 `new_session()` 里校验"在工作区之外"并创建（`0o700`）；
   已有容器目录（如用户把状态目录指到 `/` 撞上系统 `/tmp`）不改权限，只收紧会话自己的目录。
+
+## M7-4 修订：边界与判定沿树继承（2026-12-27）
+
+ADR-0004 决定第 5 条里，有三件事归本 ADR 管：**子边界 = 父边界 ∩ 子规格，永远不能更宽**、
+判定器沿树派生、降级路径不放宽。M7-4 把它们变成可执行代码：
+
+- **边界收窄器** `permission/boundary.py`：`narrow_boundary(parent, child)` 逐项判——
+  工作区 `child ⊆ parent`（`is_within`）、档位按 `MODE_RANK`（`read-only` 0 <
+  `workspace-write` 1 < `danger-full-access` 2）不得更宽、`allowed_hosts ⊆ parent`；
+  `write_isolation` 不是宽窄维度（私有目录 / worktree 两种隔离方式，原样保留）。
+  **更宽直接 `BoundaryWidenError`（deny，不是 ask）**——宪法层意义上的永远禁止，
+  连申请授权的通道都不开（与"修改权限规则""读凭证"同级）。
+  `narrowed_boundary_ok` 给调用方做预检。
+- **判定器派生** `PermissionEngine.derive_child(boundary, extra_roots=, readonly_roots=,
+  readonly_enforced=)`：
+  - 继承父的 `rules` / `constitutional_extra` / `extra_roots` / `readonly_roots`——**逐项继承**；
+  - `extra_roots` 与 `readonly_roots` 只能**追加**（更保守），**不能去掉父的**
+    （去掉只读根 = 放宽写权限）；
+  - `readonly_enforced` 缺省沿用父的值，显式传 `True` 且父为 `False` 时抛 `ValueError`——
+    **不能从 False 升到 True**（没有第 2 级沙箱不能声称只读被操作系统强制）；
+  - 边界必须是父边界的子集（内部调 `narrow_boundary`，更宽 `BoundaryWidenError`）。
+- **装配入口** `app/permissions.py` 新增 `wire_child_permissions(agent,
+  parent_engine=…)`（子引擎派生；`spawn_inherited_child` 实际走它——不是死代码；
+  M7-5 起核心实现在 `agent/inheritance.py`，`app/inheritance.py` 是调用它的公开入口）；
+  `wire_permissions` 仍是新根句柄的入口。派生出的引擎保存的是收窄器返回的**规范化边界**。
+- **默认最窄**：`agent/inheritance.py`（`app/inheritance.py` 重新导出）的 `allowed_tool_names_for_child` 让子智能体
+  **不默认拿到 MCP 工具**（`mcp__*` 只在子规格显式列出时才保留），并且与父当前可用的
+  工具名**求交**（子不能用到父都没有的工具）——委派是贵的，不该默认把外部工具交出去。
+- **子预算不得比父宽**（`inherit_budget`）：`max_tokens` / `max_cost` 只能更小或相同；
+  **`None` 在子预算里的含义是"沿用父的"**（不是"无上限"——那是最隐蔽的一种放宽），
+  `max_steps` 取两者较小者。这是 M7-4 首轮测试撞出来的真缺陷（`Budget(max_steps=30)`
+  造出的子规格把父的 token 上限悄悄变成无限），已修正。
+- **撤销作用域（D18）**：撤销只作用于该智能体自己的副作用（`AgentHandle.undo`
+  按 `log.events_for(self.id)` 取事件），**不隐式级联到子树**；"撤销一次委派的全部改动"
+  是父智能体看过改动清单后的显式动作。测试两格覆盖「撤根不动子 / 撤子不动根」。
+
+**局限（写进能力边界）**：边界收窄在 `agent/inheritance.py` 的组装入口里执行
+（`app/inheritance.py` 是公开入口）——绕过它直接用 `agent.tree.spawn_child(…, child_spec=更宽)`
+不会自动被拒；"更宽"的可执行判定在 `narrow_boundary` 与 `derive_child` 这两处，
+调用方必须走 `spawn_inherited_child`（**M7-5 的 `delegate` 工具已走它**，
+`tests/test_architecture_guard.py` 守着 `delegate.py` 不得直接调 `spawn_child`）。
+**降级不放宽**：`readonly_enforced=False` 的父引擎派生出的子引擎也不可能是 `True`。
 
 ## 记账事件（M3-1 的字段依据）
 

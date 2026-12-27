@@ -129,6 +129,7 @@ def make_mark_context_tool() -> Tool:
             ctx,
             ContextMarkedEvent(
                 agent_id=ctx.agent_id,
+                parent_id=ctx.parent_id,
                 target_seq=seq,
                 kind="explicit",
                 reason=f"模型显式标记（{call_id}）：{reason}",
@@ -199,6 +200,7 @@ def make_sweep_context_tool() -> Tool:
             ctx,
             SweepRequestedEvent(
                 agent_id=ctx.agent_id,
+                parent_id=ctx.parent_id,
                 requested_seqs=seqs,
                 reason=reason,
             ),

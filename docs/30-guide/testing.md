@@ -151,7 +151,8 @@ pdm run python -m meteor.testing.capture /tmp/captures.jsonl
 
 - **前缀稳定**：第 2、3 次请求中 `[tools]` 与前面已有消息全部标为`旧（前缀）`，缓存命中率达到 82%；
 - **首轮开销在说明书上**：M1 时点 2 个内置原语占 79%，到第 3 次请求被摊薄至 53%
-  （当前默认注册 6 个工具，说明书固定成本更高——见 [原理 02](../10-concepts/02-context-assembly.md) 的现测数字）。
+  （内置原语默认注册 6 个工具、应用默认装配再追加第 7 个 ``delegate``，说明书固定成本更高——
+  见 [原理 02](../10-concepts/02-context-assembly.md) 的现测数字）。
 
 ## 测试的三个层次
 
@@ -173,6 +174,161 @@ pdm run python -m meteor.testing.compaction_experiment --cell C --task T3 --json
 
 输出每格的完成率、轮数、估算输入 token、缓存命中、标记数、活锁命中与"本格是否可用于对比"的注记。
 实验数字与结论见 [ADR-0014](../20-design/decisions/0014-context-edit-scheduling.md)。
+
+## 复跑 M6-9 的 skills 三条件实验
+
+```bash
+pdm run python -m meteor.testing.skills_experiment --all           # 3 个任务 × 4 格
+pdm run python -m meteor.testing.skills_experiment --cell A --task T3 --json
+```
+
+矩阵是 2×2：加载形态（tool result 可清扫 / 全文进 system section）× 有没有验证范围一节。
+输出每格的 `system/请求` 与 `输入/请求` token（估算）、验证一节是否进上下文、清扫次数、
+活锁命中；末尾检查生产装载器是否拒绝"缺验证一节"的技能。
+实验数字与结论见 [ADR-0021](../20-design/decisions/0021-extension-points.md)。
+
+## 跑沙箱逃逸矩阵（M6-4）
+
+逃逸矩阵**跑在真实 `sandbox-exec` 上**，不是 mock——它把"拦得住"从一句结论变成可回归的断言：
+
+```bash
+pdm run pytest -q tests/test_m6_sandbox_escape.py -v     # 32 格：28 格真实 Seatbelt + 4 格降级
+pdm run pytest -q tests/test_m6_sandbox_bash.py           # bash 接线的越界与边界内行为
+pdm run pytest -q tests/test_m6_seatbelt_profile.py       # profile 渲染与策略生成（纯函数）
+pdm run pytest -q tests/test_m6_sandbox_detect.py         # 探测与降级（任意平台可跑）
+pdm run pytest -q tests/test_m6_grants_sandbox.py         # 授权联动与 read-only 语义
+```
+
+**哪些用例会 skip、为什么**：
+
+- 只有**需要真实 Seatbelt** 的格子挂 `requires_seatbelt`（`skipif(not probe_sandbox().available)`，
+  reason 写明"本机没有可用的 Seatbelt：<探测原因>"）——没有第 2 级的机器上它们会 skip，
+  但**降级路径的格子永不 skip**（`TestDegradedPathNeverSkips` 注入平台标识，任何机器都能跑）；
+- 逃逸用例**不能放在 pytest 的 `tmp_path` 里**当"工作区外"：它在 `/private/var/folders` 下，
+  而那是策略里的**可写临时根**——"沙箱挡住写"那格会**假通过**。矩阵用 `/tmp` 下的 mkdtemp；
+- 每格都有**无沙箱反向验证**（先确认"不加沙箱时这条命令本来会成功"），
+  否则"被拒"可能只是文件不存在、权限不够或命令写错了；
+- 这条纪律由 `tests/test_m6_review_fixes.py::TestDegradedPathSkipDiscipline` 守着
+  （降级类上不许挂 marker、每个 marker 必须带 reason）；
+- "每格一个独立用例"里的**参数化算多格**：`TestProfileSemantics::test_deny_wins_regardless_of_order`
+  是 `@pytest.mark.parametrize` 两组参数（deny 在前 / 在后），算**两格**——32 格是这么数出来的。
+
+## 假 MCP 服务器（M6-10）
+
+`src/meteor/testing/fake_mcp.py` 是一个**最小 stdio MCP 服务器**：一行一条 JSON-RPC 2.0
+消息，stdout 只写 MCP 消息、日志走 stderr。它和假模型一样是"只对剧本负责"——**第 N 个请求
+（有 `id` 的消息）消耗剧本第 N 步**，通知（无 `id`）只进抓包、不消耗步骤。
+
+现行规范是 **2026-07-28**（无状态：没有 `initialize` 握手，每个请求在 `_meta` 里带协议版本，
+先 `server/discover` 再 `tools/list` → `tools/call`）；`initialize` 是 `2025-11-25` 及更早的
+legacy 做法——假服务器两代都能演（形状由 `discover_result()` / `initialize_result()` 给出）。
+
+```bash
+pdm run python -m meteor.testing.fake_mcp --script script.json --captures captures.jsonl
+```
+
+剧本每一步是三者之一：
+
+```json
+{"result": {"resultType": "complete", "supportedVersions": ["2026-07-28"], "capabilities": {"tools": {}}, "ttlMs": 3600000, "cacheScope": "public"}}
+{"error": {"code": -32602, "message": "bad params"}}
+{"type": "fault", "fault": "tool_error", "text": "boom"}
+```
+
+测试里用 `discover_result()`（modern）/ `initialize_result()`（legacy）/
+`tools_list_result(tools)` / `tool_text_result(text)` / `unsupported_version_error(...)`
+造常用回复，不必手写信封。
+
+九种可注入故障（`fake_mcp.FAULTS`）：
+
+| 故障 | 行为 | 测什么 |
+|---|---|---|
+| `handshake_error` | 回 JSON-RPC 错误（默认 -32603） | 握手失败 |
+| `unknown_method` | 回 -32601 Method not found | 客户端问了服务器不会的方法 |
+| `tool_not_found` | 回 -32602 Unknown tool | 调了不存在的工具 |
+| `tool_error` | 回 `result.isError = true`（**不是** JSON-RPC 错误） | 工具执行错误 ≠ 协议错误 |
+| `timeout` | 不回，挂住 `seconds` 秒 | 客户端超时 |
+| `crash` | 不回，记完抓包以 `exit_code` 退出 | 进程崩溃 |
+| `oversized` | 回 `size` 个字符的文本结果（默认 200 000） | 截断 |
+| `garbage_stdout` | 先写一行非 JSON，再回正常工具结果 | 行解析容错 |
+| `stderr_flood` | 先往 stderr 灌 `lines` 行（默认 2000，可带 `text`）再回正常工具结果 | 客户端**有没有在读 stderr**（不读会塞满管道、服务器卡死） |
+
+另外按 JSON-RPC 回两种协议错误：行不是 JSON → `-32700`；消息没有字符串 `method` → `-32600`
+（这两种**不消耗剧本步骤**）。剧本用完时回 `-32603 script exhausted`——大声失败，不静默。
+
+**抓包**一行一条：收到什么、回了什么（`reply`）、什么故障（`fault` / `fault_params`）、
+有没有垃圾行（`garbage_lines`）。`load_captures(path)` 读回；
+`export_script(captures)` 从抓包反推剧本，`roundtrip_check(captures, script)` 检查往返无损
+（照 `script.py` 的同名函数）。
+
+协议要点与"必选 / 可选 / 不做"的结论见
+[ADR-0021](../20-design/decisions/0021-extension-points.md)（MCP 一节）；
+服务器清单怎么写见 [配置项参考](../40-reference/config.md)。
+
+## 多智能体测试基座（M7-2）
+
+多智能体用例有两个新问题，假模型（HTTP 服务器）**不擅长**回答：
+
+1. **剧本按全局序号分配**——两个子智能体并发请求时，"哪一步属于谁"取决于谁先到达，
+   测试因此不确定；它的前缀缓存模拟也按全局上一条请求算；
+2. **组一棵树要手写十几个字段**——`tests/test_agent_loop.py:38` 的 `make_agent`
+   硬编码 `id="root"`，没有 parent / depth / 子句柄工厂。
+
+M7-2 的两个模块补上这两块（**它们不替代假模型**：HTTP 假模型测端到端，
+这两个桩测并发与确定性）：
+
+### `testing/scripted.py`：按 agent 分配剧本的进程内 ModelProvider
+
+```python
+from meteor.testing.scripted import ScriptedProvider
+from meteor.testing.script import parse_replies
+
+provider = ScriptedProvider({
+    "root": parse_replies([{"text": "开始委派"}]),
+    "child-a": parse_replies([{"text": "A 的结论"}]),
+    "child-b": parse_replies([{"text": "B 的结论"}]),
+})
+```
+
+- **身份怎么来的**：`ModelRequest.cache_key` 就是装配器填的 `agent_id`
+  （`context/assembler.py:124`）——每个 agent 读自己那条剧本，序号独立；
+- **缓存模拟按 agent 分别比对**——交错请求不会把命中算乱；
+- **大声失败**：未知 agent（`ScriptedAgentMissing`）、剧本耗尽（`ScriptExhausted`）、
+  没有 `cache_key` 的请求（`ScriptedAgentMissing`）都显式抛错；
+- **纯进程内**：没有线程、不 sleep、不读时间；`stream()` 逐块 `yield`
+  `TextDelta` / `ToolCallDelta` / `MessageDone`；
+- **确定性**：同一剧本 + 同一请求跑三次，事件序列与 token 数字**逐字段相同**
+  （`tests/test_m7_harness.py` 有断言）。
+
+### `testing/tree_harness.py`：树夹具
+
+```python
+from meteor.testing.tree_harness import AgentTree, small_tree
+
+tree = small_tree(provider, tmp_path)          # 根 + 两个子节点
+tree = AgentTree(workspace=tmp_path, provider=provider, start_depth=3)
+tree.root()
+tree.child("a")                                # parent_id="root"，max_depth=2
+tree.child("a1", parent="a")                   # parent_id="a"，max_depth=1
+```
+
+- 树里所有节点**共用同一个日志**（`tree.log`）与同一个事件流——`validate_log` 的序号连续性要求；
+- `tree.by_child(parent)` / `tree.parent_of(id)` / `tree.events_of(id)` 是只读视图；
+- **接真的父子指针**（M7-3 后）：`tree.child("a")` 会接上 `parent` / `children` / `depth`
+  与 `parent.cancel.child()`，与 `agent/tree.py` 的 `spawn_child` 同形（只是不写
+  `agent_spawned` 日志事件——树的真实派生走 `spawn_child` / `spawn_inherited_child`）；
+- `max_depth` 沿树递减（`max(0, parent - 1)`）；深度校验与 `DepthLimitError` 在
+  `agent/tree.py`；
+- `tree.log` 里子智能体的每条事件都带 `parent_id`（`small_tree` 的用例断言了这点）；
+- `ScriptedProvider` 只做正常回复：剧本里的故障步骤抛 `ScriptedFaultUnsupported`
+  （独立异常类，不与"缺剧本"的 `ScriptedAgentMissing` 混为一谈）。
+
+### 确定性比较要剔除计时字段
+
+`tests/test_m7_harness.py` 的 `_drain()` 剔除两个字段：`ts`（UTC 时间戳）与
+`duration_ms`（`ToolResultEvent` 等事件的墙钟计时）。它们**不是状态**，每次运行必然不同。
+另外注意 `tests/test_m7_harness.py` 有一条守门用例：本文件**不允许对
+`asyncio.sleep` / `time.sleep` 的调用**（AST 检查）——"不靠 sleep"不是口头约定。
 
 ## 架构守卫与回归测试
 
@@ -196,6 +352,25 @@ pdm run python -m meteor.testing.compaction_experiment --cell C --task T3 --json
 | `tests/test_m5_review_hardening.py` | M5 收尾审视的回归用例：macOS 大小写变体路径被宪法层拒绝、`session_id` 与目录一致、`sessions/` 容器权限、悬空符号链接、spill 根目录是符号链接时不跟随、清理回调反注册、`abort_unfinished_turn` 如实返回、分叉失败不删孤儿目录 |
 | `tests/test_session_budget.py` | 会话预算记录：`session.json` 的 `budget` 往返与旧文件兼容、新建 / 恢复 / 分叉的继承规则（命令行 > 会话记录 > 其余配置）、显式覆盖并更新记录、写回保持权限位、真实 CLI 下重启不再清零累计 token 上限 |
 | `tests/test_undo_conflicts.py` | 撤销不覆盖之后的改动：写入后的内容指纹、文件被改 / 被删 / 变成符号链接或目录时不还原并报告、新建文件被编辑后不删除、旧日志无指纹时保持原行为、跳过原因进 `UndoEvent.skip_reasons`、真实 CLI 的 `--undo-last` |
+| `tests/test_m6_sandbox_detect.py` | M6-2 沙箱探测与降级骨架：探测永不抛异常、降级不是错误、横幅报告**实际生效**的级别、降级记 `SandboxDegradedEvent`、恢复 / 分叉一致 |
+| `tests/test_m6_seatbelt_profile.py` | M6-3 profile 与策略生成（纯函数）：同一策略渲染同一段文本、宪法层同时 deny 读与写、只对根做 `normalize()`、三档对可写根的影响 |
+| `tests/test_m6_sandbox_bash.py` | M6-3 `bash` 接线（真实 `sandbox-exec`）：越界做不到且带"无沙箱本来会成功"的反向验证、边界内零打扰、策略只来自判定结论 + `Boundary`、降级时行为与 M5 一致 |
+| `tests/test_m6_sandbox_escape.py` | M6-4 逃逸矩阵（真实 Seatbelt，32 格）：凭证族、会话状态、写工作区外、网络、子进程、临时目录、`danger-full-access`、profile 语义（顺序无关）、降级路径永不 skip |
+| `tests/test_m6_grants_sandbox.py` | M6-5 授权联动与 read-only 语义：获批值只对本次有效、`grant_hosts` 端到端、read-only 在沙箱可用时零打扰 / 降级时仍 ask、批文件不等于批目录、恢复 / 分叉保持只读强制 |
+| `tests/test_m6_hooks.py` | M6-6 钩子契约：注册表校验（空名 / 重名 / 闸门型不能挂在 `after_turn` / **未知 `point`** / **非法 `kind`**——写错就永远不会触发或被静默当成观察型）、失效语义（闸门型拒绝 / 观察型只记日志）、取消透传、三个点在**真实 `run_agent`** 里触发、闸门型无法放宽、钩子决策不进上下文投影 |
+| `tests/test_m6_hooks_faults.py` | M6-7 故障注入矩阵（十格，全部真实 `run_agent`）：闸门型抛异常 / 超时 / 返回垃圾一律拒绝且会话继续、观察型失效无害、多钩子顺序与"任一拒绝即拒绝"、**纯 CPU 死循环被超时拦住**、取消透传、并行工具调用互不污染、恢复 / 分叉不重放历史钩子 |
+| `tests/test_m6_hooks_loading.py` | M6-7 装载：配置结构错误逐项报错、入口三种形态、装不上的点名报错、配置文件与**入口模块**都必须在工作区之外（拒绝发生在导入之前）、**每钩子 `timeout` 端到端生效**、配置里的闸门型真的能拦、CLI 装载失败退出码 2 |
+| `tests/test_m6_fake_mcp.py` | M6-10 假 MCP 服务器（**真实子进程**驱动）：discover 与 legacy 两代流程 / 通知不消耗步骤 / 九种故障各一格 / 两种 JSON-RPC 协议错误 / 剧本往返无损与失配检测 / 形状助手 / 进程内 `serve` |
+| `tests/test_m6_mcp_client.py` | M6-11 MCP 客户端内核（**真实子进程**驱动）：`server/discover` → `tools/list`（跟 `nextCursor`）→ `tools/call`、每个请求带 `_meta`、版本不匹配 / legacy 服务器、协议错 / 工具错 / 超时 / 崩溃四类分开、崩溃让在途请求立刻失败、取消优先于超时并发出 `notifications/cancelled`、stdout 垃圾行进 `stray_lines` 不致命、stderr 3000 行不死锁、单行 200k 读得到、关闭幂等 + 孙进程被清、JSON-RPC 坏帧 11 种 |
+| `tests/test_m6_review_fixes.py` | **M6-13 收尾审视**（只装这一轮新发现的）：MCP 装载期失败不留残留进程（3 格，含 CLI 与正常退出两条路径）、`--json` 的 stdout 只许有 JSONL、REPL `/fork` 共享 MCP 运行时、`create_agent` 有意不接 MCP、校验器白名单与实现一致（AST 元测试）、守卫条数与 `development.md` 一致、**确定性守卫**（钩子/MCP 矩阵第 10 行）、**降级 skip 纪律**（降级矩阵第 6 行） |
+| `tests/test_m6_mcp_tools.py` | M6-12 MCP 工具适配与权限门：命名空间化 / 一次注册 / `allowed_tools` 收窄 / 连接失败不致命 / schema 不支持的关键字装载期报错；默认 opaque 必 ask（含"看起来只读"的反向用例）、映射 `path_args` 后边界内 allow·边界外 ask·**宪法层 deny**；同一条管道（校验 → 判定 → 执行 → 截断 → 记账）、截断 + spill；真实 `run_agent` 端到端；真实 Seatbelt 下服务器进程读不到 `~/.ssh` + 无沙箱时读得到；`child_env` 收窄；`[[mcp]]` 配置解析；恢复 / 分叉工具表一致 |
+| `tests/test_m6_skills_experiment.py` | M6-9 实验脚本的契约：四格接线（A/B 有索引 + `load_skill`，C/D 全文进 system section 且无工具）、验证一节进不进上下文由自变量决定、注入形态每请求多付"全文 − 索引"、T3 的技能结果被清扫并重载且活锁命中为 0、格式约束生效、`--json` 可复跑且数字确定 |
+| `tests/test_m7_harness.py` | M7-2 测试基座：按 agent 分配剧本的进程内桩（并发归属、交错请求不串号、缓存按 agent 分别模拟、三次可复跑逐字段相同）、树夹具（真实父子指针 / `max_depth` 递减 / 共享日志通过 `validate_log`）、**不靠 sleep 的 AST 守门** |
+| `tests/test_m7_agent_tree.py` | M7-3 智能体树：派生 / 深度上限（含显式 spec 不能绕过）/ 跨分支重名拒绝 / 取消令牌 / 派生与回收事件 / 树级快照 / 父取消与异常时子节点回收 / 恢复与分叉回归 |
+| `tests/test_m7_inheritance.py` | M7-4 继承：边界收窄器与 `derive_child`（规范化边界、只收窄）、`inherit_spec` / `inherit_budget`（`None` = 沿用父的）、树级预算（以根为准、整棵树账本、触顶取消整棵树）、子预算不进 `session.json`、会话关闭沿树清理、撤销作用域 D18 |
+| `tests/test_m7_delegate.py` | M7-5 委派：三段回传（`result` / `evidence` / `changes`，含空段、非零退出 / 超时 bash 依据与嵌套子树汇总）、真实 `run_agent` 端到端、子完整上下文不进父上下文（抓包）、边界更宽被拒（工作区 / 档位 / 主机）、默认只读边界、深度上限、并行两个子智能体互不污染、父取消停子并回收且不排 inbox、模型栈 `with_agent` 把子重试事件记到子日志、恢复 / 分叉回归、`loop.py` `< 291` |
+| `tests/test_m7_inbox.py` | M7-6 收件箱：`drain_steering` 转向插进当前轮且不破坏 `tool_call_id` 配对、模型说完后仍有转向继续同轮、取消优先不吞取消、子返回只进父上下文不进子上下文、`delegate` 已给结果时不重复插消息（含按 `child_id` 匹配截断结果与 `has_pending` 忽略重复）、标记 / 清扫 / 活锁事件带父指针且 `validate_log` 通过、工具事件继承 `parent_id`、恢复 / 分叉回归、`loop.py` `< 291` 与单次调用 |
+| `tests/test_m6_skills.py` | M6-8 技能：格式逐项报错（缺验证一节 / 缺 summary / 头没闭合 / 大小写重名）、目录必须在工作区外（含符号链接与大小写变体）与 `0o700`、索引段**抓包确认**进请求且不含全文、`load_skill` 在真实 `run_agent` 里返回全文并可被标记 / 清扫、不可写三条路（`write_file` / `edit_file` / `bash`，其中 `bash` 那格用 `/tmp` 下的技能目录——pytest 的 `tmp_path` 在可写临时根里会假通过）、**装载之后目录被换成指向工作区的符号链接 / 权限被放宽，运行时仍要拦住**、`[skills]` 配置解析、恢复 / 分叉索引一致、装载失败退出码 2 |
 
 ## 前端监听器崩溃不会影响核心
 

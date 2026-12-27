@@ -4,6 +4,8 @@
 内置原语与未来自造工具（L2）、MCP 工具共用同一条执行管道。
 """
 
+from collections.abc import Iterable
+
 from meteor.tools.base import (
     Tool,
     ToolAccess,
@@ -59,14 +61,19 @@ from meteor.tools.validate import validate_args
 
 
 def create_builtin_registry(
-    shell: ShellProvider | None = None, *, context_control: bool = True
+    shell: ShellProvider | None = None,
+    *,
+    context_control: bool = True,
+    extra_tools: Iterable[Tool] = (),
 ) -> ToolRegistry:
     """创建内置原语注册表（顺序稳定——说明书前缀抖动会打掉前缀缓存）。
 
     顺序固定：``read_file`` → ``write_file`` → ``edit_file`` → ``bash``
     （核心原语，与 ADR-0016 的原语表一致），默认再追加
     ``mark_context`` → ``sweep_context``（M4 上下文控制原语）。
-    说明书顺序抖动会打掉前缀缓存。
+    ``extra_tools`` 一律追加在**最后**（M7-5：``delegate`` 由 ``app/`` 装配时
+    通过它传入；``tools/`` 不能依赖 ``agent/``，守卫规则 1）。说明书顺序抖动
+    会打掉前缀缓存，所以扩展工具的位置必须稳定。
 
     Args:
         context_control: 是否注册上下文控制原语（``mark_context`` /
@@ -89,6 +96,9 @@ def create_builtin_registry(
     )
     if context_control:
         tools = tools + (make_mark_context_tool(), make_sweep_context_tool())
+    extra = tuple(extra_tools)
+    if extra:
+        tools = tools + extra
     return ToolRegistry(tools)
 
 

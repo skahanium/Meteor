@@ -48,6 +48,8 @@ Meteor 是单人学习项目，不能让重型平台系统编程卡住 agent 主
   成本很低，从第一天坚持；
 - **M6（第 2 级沙箱按平台分批）**：定义统一的 `SandboxProvider` 接口，**先在主开发平台（macOS Seatbelt）做完整实现与逃逸测试**；
   Linux（Landlock / bubblewrap）与 Windows（受限令牌 + ACL）留作后续平台扩展，未实现平台自动降级到第 1 级（收窄）并启动时明确告知用户。
+  **修订（2026-12-26）**：主开发平台这一半**已完成**——M6-2 接口与降级骨架、M6-3 Seatbelt profile 与 `bash` 接线、
+  M6-4 逃逸矩阵（32 格）、M6-5 授权联动与 `read-only` 语义变更；Linux / Windows 仍自动降级到第 1 级。
 
 ## 代价
 

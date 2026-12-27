@@ -32,6 +32,7 @@ from meteor.types import (
     Boundary,
     ModelRequest,
     ModelStreamEvent,
+    SandboxDegradedEvent,
     SideEffectEvent,
     UndoEvent,
 )
@@ -726,7 +727,10 @@ class TestConversationDimensionForkRegression:
             events, _ = read_events_readonly(forked.info.events_path)
             assert validate_log(events) == []
             assert not any(isinstance(e, UndoEvent) for e in events)
-            assert events == (), "从第一条用户消息之前分叉得到空前缀"
+            # M6-2 之后会话日志开头有一条沙箱状态事件（会话头）。"从第一条用户消息之前
+            # 分叉"复制的是它，对话内容一条都没有——原断言的意图（不含第一次任务）不变。
+            conversation = [e for e in events if not isinstance(e, SandboxDegradedEvent)]
+            assert conversation == [], "从第一条用户消息之前分叉：只剩会话头事件"
         finally:
             forked.close()
 

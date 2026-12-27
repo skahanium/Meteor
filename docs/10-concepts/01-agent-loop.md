@@ -110,7 +110,8 @@ Meteor 的循环遵循三条：
 3. **循环只调接口**：重试、压缩、权限、截断都在别的模块。
 
 M1 已实现；M5-6 把预算判定外提到 `agent/budget.py`，M5-7 补 `try/finally` 兜底并把
-工具结果落账外提到 `agent/tool_results.py`（`loop.py` 现 271 行），骨架如下：
+工具结果落账外提到 `agent/tool_results.py`，M6-6 接两个钩子点（`before_request` 装配后、
+`after_turn` 收尾后；`permission` 点在工具管道里），M7-6 补上 `drain_steering(agent)` 一次调用——`loop.py` 现 289 行，骨架如下：
 
 ```python
 async def run_agent(agent: AgentHandle, *, turn_id: str | None = None) -> RunResult:
@@ -120,6 +121,8 @@ async def run_agent(agent: AgentHandle, *, turn_id: str | None = None) -> RunRes
         if stop := check_stop_detail(agent, steps, usage, log, prices):
             return _finish(agent, ..., stop.limit, ...)    # 步数 / token / 成本 / 截断
         request = agent.assembler.assemble(agent.log, agent.id, agent.spec, tool_specs)
+        if deny := await fire_and_record(agent.hooks, ..., point="before_request", ...):
+            return _finish(agent, ..., "hook_denied", ...)     # 闸门型拒绝：模型一次都不调用
         reply_msg, finish_reason, step_usage = await _stream_reply(agent, request)
         agent.record(AssistantMessageEvent(...))        # 先记账，再处理
         if finish_reason == "length":                   # 截断保护：不当作正常结束
@@ -145,8 +148,12 @@ async def run_agent(agent: AgentHandle, *, turn_id: str | None = None) -> RunRes
   `TurnFinishedEvent(finish_reason="error")` 并复位运行态（`agent/cleanup.py`），
   异常本身照常向上抛。
 
-M7 会在循环里再补上 `drain_steering(agent.inbox)`（转向消息 / 子节点返回）与
-`maybe_compact(agent)`（压缩检查）——它们只是循环里的一个新节点，不改变形状。
+**M7-6 已落地**：循环在装配前调用一次 `drain_steering(agent)`（定义在
+`agent/steering.py`）——把收件箱里的用户转向与子节点返回插进**当前这一轮**，
+取消优先（令牌已取消时不消费 inbox）。压缩检查 `maybe_compact(agent)` 也在
+`agent/steering.py` 里外提（它只委托 `CompactingAssembler.compact_if_needed`，
+压缩决策仍在装配器里，循环一行压缩逻辑都没有）。`loop.py` 仍只有 289 行
+（红线 300、`< 291`）。
 
 ## 动手验证
 

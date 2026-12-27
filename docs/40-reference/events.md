@@ -1,6 +1,6 @@
 # 事件类型字典
 
-> 状态：已定稿（M4 结束时补齐 M3/M2 欠账；M5 增补五类记账事件与 `SideEffectEvent.snapshot_ref`）
+> 状态：已定稿（M4 结束时补齐 M3/M2 欠账；M5 增补五类记账事件与 `SideEffectEvent.snapshot_ref`；M7-3 增补 `agent_spawned` / `agent_finished`；M7-6 补齐 `parent_id` 血缘——标记 / 清扫 / 活锁 / 工具审计事件都带正确的父指针）
 
 这一页是**查的东西**：每个事件的字段、谁产生它、它进不进模型上下文。
 事件是 Meteor 的唯一事实来源（[ADR-0008](../20-design/decisions/0008-log-is-source-of-truth.md)），
@@ -42,6 +42,13 @@
 | `BudgetExhaustedEvent` | `budget_exhausted` | 见下 | 预算判定（M5-6） | **否** |
 | `SnapshotEvent` | `snapshot` | 见下 | 写原语 / 快照存储（M5-9） | **否** |
 | `UndoEvent` | `undo` | 见下 | undo（M5-10） | **否** |
+| `SandboxDegradedEvent` | `sandbox_degraded` | 见下 | 沙箱接线（M6-2） | **否** |
+| `HookEvent` | `hook` | 见下 | 钩子注册表（M6-6） | **否** |
+| `SkillLoadedEvent` | `skill_loaded` | 见下 | `load_skill` 工具（M6-8） | **否** |
+| `McpServerEvent` | `mcp_server` | 见下 | MCP 接线（M6-12） | **否** |
+| `McpToolCallEvent` | `mcp_tool_call` | 见下 | MCP 工具适配（M6-12） | **否** |
+| `AgentSpawnedEvent` | `agent_spawned` | 见下 | 树（M7-3） | **否** |
+| `AgentFinishedEvent` | `agent_finished` | 见下 | 树（M7-3） | **否** |
 
 > **异常兜底（M5-7）**：`run_agent` 对装配器/记账/注册表等未捕获异常用 `finally` 补一条
 > `turn_finished(finish_reason="error")`（幂等，不重复写），并把当前轮尚未配对的工具调用
@@ -89,6 +96,12 @@
 
 一条"这段历史已经没用了"的标记。**标记廉价**：只追加这一条事件，
 不改写历史、不破坏前缀缓存（真正跳过内容的是清扫）。
+
+**M7-6 血缘补齐**：`mark_context(..., parent_id=)` 把父指针写进本事件
+（`CompactingAssembler` 自动从该智能体的事件血缘里取；根为 `null`，旧日志照常解码
+为 `null`）。同批补齐的还有 `CompactionSummaryEvent` / `CompactionPausedEvent` /
+`SweepRequestedEvent` 与工具管道写出的 `PermissionDecisionEvent` / `SideEffectEvent` /
+`SnapshotEvent`——子智能体的每条事件都带 `parent_id`。
 
 **不进模型上下文**：它是给清扫器用的内部信号——模型看到"某条历史被标记为无用了"
 没有意义，只会被误导。这与 `CompactionSummaryEvent` 恰好相反。
@@ -189,13 +202,18 @@
 
 | 字段 | 类型 | 含义 |
 |---|---|---|
-| `limit` | `max_steps` \| `max_tokens` \| `max_cost` \| `consecutive_truncations` | 哪个维度触顶 |
+| `limit` | `max_steps` \| `max_tokens` \| `max_cost` \| `consecutive_truncations` \| `tree_max_tokens` \| `tree_max_cost` | 哪个维度触顶（后两个是树级总量，M7-4） |
 | `used` | `int` | 已用量（`max_cost` 按"分"取整：元 × 100；其余维度为步/ token 计数） |
 | `limit_value` | `int` | 上限值（同口径） |
 
 预算判定每步开始时与每步落账后各查一次；超限时若该步带工具调用，那些工具不执行，
 并按原序为每个 `tool_call_id` 写一条 `is_error=true` 的 `tool_result`（零悬空配对），
 随后写本事件与 `turn_finished(finish_reason=<limit>)`。
+
+**树级总量（M7-4）**：`tree_max_tokens` / `tree_max_cost` 是**整棵子树**（本节点 + 全部后代，
+从日志里的 `agent_spawned` 展开）的累计用量超过树级上限——触发时取消整棵树的根令牌
+（兄弟 / 子节点在下一个检查点停下）。每节点上限仍是节点自己的 `spec.budget`，
+两者独立判定：节点先撞自己的上限就是 `max_tokens`，节点没超而子树超了才是 `tree_max_tokens`。
 
 ### `SnapshotEvent`（M5-9）
 
@@ -233,6 +251,91 @@
 | `paths` | `tuple[Path, ...]` | 涉及的目标路径 |
 | `reason` | `str` | 为什么撤销 |
 | `skip_reasons` | `tuple[str, ...]` | 与 `skipped` 一一对应的跳过原因；旧日志没有这个字段，解码为空元组 |
+
+### `SandboxDegradedEvent`（M6-2）
+
+**实际生效**的拦截级别是第 1 级时记一条。降级不是错误——会话照常进行，
+但必须留痕（ADR-0007 代价第三条点名的失败模式是"以为有沙箱其实没有"）。
+
+| 字段 | 类型 | 含义 |
+|---|---|---|
+| `platform` | `str` | 探测时的平台标识 |
+| `reason` | `str` | 为什么没有第 2 级（横幅显示的就是这一句） |
+| `level` | `int` | 实际生效的级别（`1` = 只有收窄 + 判定） |
+
+### `HookEvent`（M6-6）
+
+一个钩子在一个点上的结论。**决策不进上下文投影**——恢复 / 分叉不重放钩子。
+
+| 字段 | 类型 | 含义 |
+|---|---|---|
+| `point` | `before_request` \| `permission` \| `after_turn` | 在哪个点触发 |
+| `hook` | `str` | 钩子名（同一 `point` 下唯一） |
+| `kind` | `observer` \| `gate` | 观察型还是闸门型 |
+| `outcome` | `pass` \| `deny` \| `error` | 结论。`error` 只在钩子失效（异常 / 超时 / 返回格式错误）时出现 |
+| `reason` | `str` | 拒绝原因；观察型返回 `deny_reason` 时写明"无拒绝能力、已忽略" |
+| `error` | `str` | 失效时的错误（`TypeError: …` / `超时（5 秒）`） |
+| `duration_ms` | `int` | 钩子耗时 |
+| `tool_call_id` | `str` | `permission` 点上对应哪次工具调用（其余点为空串） |
+
+### `SkillLoadedEvent`（M6-8）
+
+一次技能全文加载。全文以**工具结果**进上下文（可被 M4 标记 / 清扫），本事件只是审计。
+
+| 字段 | 类型 | 含义 |
+|---|---|---|
+| `name` | `str` | 技能名（= 文件名主干） |
+| `bytes` | `int` | 全文**字节**数 |
+| `has_verification` | `bool` | 装载后恒为 `true`；读到 `false` 说明装载规则被绕过了 |
+
+### `McpServerEvent`（M6-12）
+
+一台 MCP 服务器的连接结果。**连不上不是致命错误**：记一条 `ok=false`，会话照常——
+只是那台服务器的工具没注册进来（与沙箱降级同款：如实记录、不静默）。
+
+| 字段 | 类型 | 含义 |
+|---|---|---|
+| `server` | `str` | 配置里 `[[mcp]]` 的 `name` |
+| `ok` | `bool` | 是否连上（`server/discover` + `tools/list` 成功） |
+| `tools` | `int` | 实际注册进工具表的工具数（`allowed_tools` 收窄之后） |
+| `error` | `str` | `ok=false` 时的原因（`类型名: 消息`） |
+| `duration_ms` | `int` | 从启动子进程到注册完成的耗时 |
+
+### `McpToolCallEvent`（M6-12）
+
+一次 MCP 工具调用。工具结果本身已经进了上下文（成功是结果、失败是错误结果），
+本事件是**审计**：谁、成没成、哪一类失败。
+
+| 字段 | 类型 | 含义 |
+|---|---|---|
+| `server` | `str` | 服务器名 |
+| `tool` | `str` | 远端的工具名（不带 `mcp__<server>__` 前缀） |
+| `ok` | `bool` | 是否成功 |
+| `error_kind` | `str` | 失败类别：`protocol` / `tool` / `timeout` / `crashed` / `cancelled` / `error` |
+| `error` | `str` | 失败原因（可读） |
+| `duration_ms` | `int` | 耗时 |
+
+### `AgentSpawnedEvent`（M7-3）
+
+一个子智能体被派生。**记在父的事件流上**（`agent_id` = 父、`parent_id` = 父的父）——
+"谁派生了谁"从一条事件就读得出来。
+
+| 字段 | 类型 | 含义 |
+|---|---|---|
+| `child_id` | `str` | 派生出的子智能体 id（整棵树里唯一） |
+| `child_name` | `str` | 子规格的 `name` |
+| `depth` | `int` | 子在树里的深度（根为 0，子 = 父 + 1） |
+| `max_depth` | `int` | **生效的**深度上限（= 子 spec 的 `max_depth`） |
+| `model` | `str` | 子用的模型名 |
+
+### `AgentFinishedEvent`（M7-3）
+
+一个子智能体结束。**记在子智能体自己的事件流上**（`agent_id` = 子、`parent_id` = 父）——
+结束是它自己的事。
+
+| 字段 | 类型 | 含义 |
+|---|---|---|
+| `reason` | `str` | 结束原因：`completed` / `cancelled` / `error` |
 
 ## 流式事件（不进日志）
 

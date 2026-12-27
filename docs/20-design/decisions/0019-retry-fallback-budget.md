@@ -5,7 +5,8 @@
 > 2026-12-25 修订：补 M5-5/M5-6 落地细节——账本/价目表、成本口径修正、会话累计语义与连续截断熔断；
 > 2026-12-26 修订：M5 收尾审视——`Retry-After` 夹到 `max_delay` 并拒绝非有限值、全部 5xx 可重试、
 > `ModelAttemptEvent` 带模型名、非有限配置值拒绝；补"语义澄清""局限"与"推翻条件"；
-> 2026-12-26 修订（收口后）：显式指定的预算上限记进 `session.json`，恢复 / 分叉时沿用）
+> 2026-12-26 修订（收口后）：显式指定的预算上限记进 `session.json`，恢复 / 分叉时沿用；
+> 2026-12-27 修订：M7-4 树级预算——`tree_max_tokens` / `tree_max_cost`、树级投影与树级触顶取消整棵树）
 
 ## 背景
 
@@ -106,8 +107,46 @@ M5 要回答：**哪些失败该重试、重试到什么时候、重试完还不
   `config.toml` / CLI 目前只能换**模型名**（同一端点、同一 Key），这种配置下 401 多半会再失败一次，
   代价是一次很快的请求。
 
+## M7-4 修订：树级预算（2026-12-27）
+
+ADR-0004 的"预算有树级总量和每节点上限"在 M5 时只落了**根节点**那一份（`max_tokens` /
+`max_cost` 是会话累计）。M7-4 把树级总量与每节点上限分开落地：
+
+- **两个新上限**（`BudgetLimit` 加两项）：`tree_max_tokens` / `tree_max_cost`——
+  **整棵子树**（本节点 + 全部后代）的累计用量 vs 树级上限。每节点上限仍是节点自己的
+  `spec.budget`（`max_tokens` / `max_cost`）；**`max_steps` 不参与树级判定**（每节点每轮）。
+- **树级投影** `agent/budget.py` 的 `project_tree_budget(log, agent_id, prices=)`：
+  从日志里的 `AgentSpawnedEvent`（记在父的事件流上，`agent_id`=父、`child_id`=子）
+  逐层展开子树，再把子树成员的事件交给 `_project_from_events` 累计——
+  **纯函数、只读日志、不读句柄树**（恢复 / 分叉后的日志一样能算）。
+  `tree_stop_detail(log, agent_id, tree_budget=, prices=)` 判这两个维度。
+  **依赖集仍是恰好 `{meteor.types}`**（守卫规则 17 不变；`_BudgetLog` Protocol 加了
+  `all_events()`——子树成员只能从整份日志里认出来）。
+- **判定顺序**（`check_stop_detail`）：先节点上限（`max_steps` / `max_tokens` / `max_cost` /
+  `consecutive_truncations`），再树级上限。节点先撞自己的上限就是节点级原因（更具体），
+  节点没超而子树超了才是 `tree_max_tokens` / `tree_max_cost`。
+- **树级触顶 = 整棵树停**（`finish_budget_stop`）：`_cancel_whole_tree(agent, limit)` 沿
+  `parent` 指针走到根并 `root.cancel.cancel(limit)`——级联到全部后代（`cancel.py` 的
+  树形令牌树）；兄弟节点在下一次 `check_stop_detail` 看到取消时停下。
+- **树级预算从哪来**：`AgentHandle.tree_budget` 字段（`Budget | None`）。**权威是根的**
+  （`agent/tree.py::effective_tree_budget` 沿 `parent` 指针走到根再取）：根的显式
+  `tree_budget` 优先，缺省 `None` 时**根用自己的 `spec.budget` 当树级总量**
+  （根 = 树的会话累计账本）；`spawn_child` / `spawn_inherited_child` 把同一份值继承给
+  子节点。`check_stop_detail` 判树级时一律从**根**投影整棵树（`project_tree_budget(log, root.id)`）——
+  非根节点更窄的 `spec.budget` 只是它的节点上限，不会变成整棵树的上限。
+- **子智能体的预算不进 `session.json`**：`SessionBudget` 记的仍是**根会话**的显式上限
+  （`max_steps` / `max_tokens` / `max_cost` 三把键）。子节点上限与 `tree_budget` 是
+  **本次运行**的规格，不落盘——否则一次子智能体的临时预算会被下一次恢复当成会话预算。
+  测试断言：`tests/test_m7_inheritance.py::TestChildBudgetNotPersisted` 两格
+  （子节点更窄的 `max_tokens` / `max_cost` 不出现在 `session.json` 里；画树后
+  `save_session_budget` 写回仍只有根那一份）。
+
 ## 局限
 
+- **树级判定的时机**（M7-4）：只在**节点自己进循环**时触发——别的节点跑到线时该节点要等
+  下一次 `check_stop_detail` 才停（根令牌立即取消，兄弟节点在下一个检查点看到取消）；
+- **树级预算不能共享一个账本**（D4）——只有自上而下分配 + 自下而上汇总；
+- **没有树结构时**（恢复 / 分叉出的单句柄）`tree_budget` 为 `None`，只按节点自己的预算判；
 - **不返回 `usage` 的后端**让 `max_tokens` / `max_cost` 永远不触发（无用量可算）；当前后端
   （Chat Completions + `include_usage`）不受影响。
 - 退避参数与连续截断阈值都是拍的，未在真实后端压测。

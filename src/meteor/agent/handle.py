@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -27,6 +28,7 @@ from meteor.context.assembler import (
     DefaultContextAssembler,
 )
 from meteor.context.log import EventLog, InMemoryLog
+from meteor.hooks.base import HookRegistry
 from meteor.model.base import ModelProvider
 from meteor.tools.base import ToolRegistry
 from meteor.tools.snapshot import SnapshotStore
@@ -35,6 +37,7 @@ from meteor.types import (
     AgentSpec,
     AgentStatus,
     HarnessMessageEvent,
+    InboxMessage,
     LogEvent,
     Message,
     PriceTable,
@@ -103,14 +106,47 @@ class AgentHandle:
     #: 写前快照存储（M5-9）：由会话接线注入 ``<state_dir>/snapshots/<session_id>/``；
     #: ``None`` 时写原语不拍快照，行为与 M4 一致。
     snapshot_store: SnapshotStore | None = None
+    #: 沙箱状态（M6-2）：探测结论 + 实际生效的提供者，由装配处注入；
+    #: ``None`` = 沙箱未接线——横幅必须按"未知"处理，**不能**声称第 2 级。
+    #: 声明为 ``Any`` 与 ``engine`` / ``approver`` 同款：句柄不反向依赖 ``sandbox/``。
+    sandbox: Any | None = None
+    #: 钩子注册表（M6-6）。默认空表——``fire`` 直接返回空元组，循环与管道不必判空。
+    #: 与 ``engine`` / ``approver`` 不同，这里**直接依赖** ``hooks/``：``agent/`` 允许依赖它。
+    hooks: HookRegistry = field(default_factory=HookRegistry)
+    #: MCP 运行时（M6-12）：启动起来的服务器客户端集合；由装配处注入，会话结束时关掉。
+    #: 声明为 ``Any`` 与 ``sandbox`` 同款：句柄不反向依赖 ``mcp/``。
+    mcp: Any | None = None
     #: 资源清理登记簿（M5-7）：会话关闭与协作取消时执行已登记的清理回调。
     cleanup: CleanupRegistry = field(default_factory=CleanupRegistry)
+    #: 父句柄（M7-3，**树结构**）：由 ``agent/tree.py`` 的 ``spawn_child`` 接上。
+    #: 只存引用、不参与比较与 ``repr``（父子互指会让 ``repr`` 无限递归）。
+    #: ``None`` = 根节点（或树尚未接上）。
+    parent: Any | None = field(default=None, repr=False, compare=False)
+    #: 直接子句柄（M7-3）：按派生顺序。存句柄而不是 id——树没有全局注册表，
+    #: 父子指针本身就能遍历（见 ``agent/tree.py``）。
+    children: list[Any] = field(default_factory=list, repr=False, compare=False)
+    #: 在树里的深度（M7-3）：根为 0，子 = 父 + 1。由 ``spawn_child`` 维护。
+    depth: int = 0
+    #: 树级预算（M7-4）：整棵子树（根 + 全部后代）共用的累计上限（``max_tokens`` /
+    #: ``max_cost``；``max_steps`` 不参与树级判定——它是每节点每轮的）。``None`` = 未设置：
+    #: 此时**根**用自己 spec 的预算当树级总量（根 = 树的会话累计账本），子的树级上限
+    #: 由 ``spawn_child`` 从父继承。
+    tree_budget: Any | None = None
+    #: 收件箱（M7-6）：用户的转向与子智能体的返回。非持久运行期队列——
+    #: 循环在下一次装配前由 ``agent/steering.py::drain_steering`` 取出并落成日志事件。
+    inbox: deque[InboxMessage] = field(default_factory=deque, repr=False, compare=False)
 
     status: AgentStatus = field(default="idle", init=False)
     step: int = field(default=0, init=False)
     active_tool_calls: tuple[str, ...] = field(default=(), init=False)
     _cleanup_unsubscribe: Callable[[], None] | None = field(
         default=None, init=False, repr=False, compare=False
+    )
+    #: 回收子节点的实现（M7-3）：``spawn_child`` 在接上父子引用时挂上
+    #: （实现是 ``agent/tree.py`` 的 ``discard_children``；句柄自己不导入 tree，
+    #: 免得与 ``tree.py`` 的 ``spawn_child`` 形成导入环）。
+    reap_hook: Callable[[str], None] | None = field(
+        default=None, repr=False, compare=False
     )
 
     def __post_init__(self) -> None:
@@ -130,13 +166,39 @@ class AgentHandle:
         """
         self.cancel = token if token is not None else CancelToken()
         self.attach_cleanup()
+        if self.reap_hook is not None:
+            # 换令牌后父取消仍要回收子树（与 attach_cleanup 同一条纪律）。
+            self.cancel.on_cancel(
+                lambda _reason, _agent=self: _agent.reap_children("cancelled")
+            )
         return self.cancel
+
+    def reap_children(self, reason: str = "cancelled") -> None:
+        """回收仍在树上的子节点（M7-3：父结束则子必须结束）。
+
+        具体实现由 ``agent/tree.py`` 的 ``spawn_child`` 接到 ``reap_hook`` 上
+        （取消令牌、摘掉父子引用、记 ``AgentFinishedEvent``）；没有子节点的单节点
+        句柄是空操作。
+        """
+        hook = self.reap_hook
+        if hook is not None and self.children:
+            hook(reason)
 
     def record(self, event: _E) -> _E:
         """先记日志再发事件，保证日志序号与对外事件严格一致。"""
         stamped = self.log.append(event)
         self.events.emit(stamped)
         return stamped
+
+    @property
+    def sandbox_provider(self) -> Any | None:
+        """实际生效的沙箱提供者（未接线时为 ``None``）。
+
+        循环把它传给 ``ToolContext.sandbox``——``bash`` 据此决定要不要包一层。
+        用 ``getattr`` 取 ``provider``：句柄不反向依赖 ``sandbox/`` 的类型
+        （与 ``engine`` / ``approver`` 字段同款）。
+        """
+        return getattr(self.sandbox, "provider", None)
 
     def resolve_result_seq(self, tool_call_id: str) -> int | None:
         """只读：某个 ``tool_call_id`` 的工具结果在日志里的序号（找不到返回 ``None``）。
@@ -158,6 +220,28 @@ class AgentHandle:
                 message=Message.user(text),
             )
         )
+
+    def steer(self, text: str) -> InboxMessage:
+        """把一条用户转向消息放进收件箱（M7-6）。
+
+        转向消息不会立刻落账：由循环在下一次装配前调用 ``drain_steering`` 插入
+        **当前这一轮**（不打断工具调用及其 ``tool_call_id`` 配对）。
+        """
+        if not text.strip():
+            raise ValueError("转向消息不能为空")
+        message = InboxMessage(kind="steering", text=text)
+        self.inbox.append(message)
+        return message
+
+    def deliver_child_return(self, child_id: str, text: str) -> InboxMessage:
+        """把子智能体的返回放进父的收件箱（M7-6）。
+
+        返回进入**父**的上下文（由 ``drain_steering`` 落成父日志上的
+        ``HarnessMessageEvent``），**不会**进入子智能体自己的上下文。
+        """
+        message = InboxMessage(kind="child_return", text=text, source_id=child_id)
+        self.inbox.append(message)
+        return message
 
     def snapshot(self) -> AgentSnapshot:
         """生成当前智能体状态快照（ADR-0011 要求 3）。"""

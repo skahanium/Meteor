@@ -26,6 +26,7 @@ __all__ = [
     "SENSITIVE_PREFIXES",
     "SENSITIVE_EXACT",
     "child_env_from",
+    "apply_sandbox",
     "ShellProvider",
     "PosixBashProvider",
     "WindowsPowerShellProvider",
@@ -123,6 +124,23 @@ def child_env_from(environ: Mapping[str, str]) -> dict[str, str]:
             continue
         result[key] = value
     return result
+
+
+def apply_sandbox(
+    argv: tuple[str, ...], sandbox: Any | None, policy: Any | None
+) -> tuple[str, ...]:
+    """可选的 argv 包装接缝（M6-3）：有沙箱且有策略时包一层，否则原样返回。
+
+    **刻意不改 ``build_argv`` / ``child_env`` / ``kill_process_tree`` 的既有语义**：
+    收窄（第 1 级）仍然是第一道——"没给的东西就用不了"；沙箱（第 2 级）是第二道——
+    "给了的也不许越界用"。两层各管一段，谁也不替代谁。
+
+    ``sandbox`` / ``policy`` 声明成 ``Any``：本模块不必认识 ``sandbox/`` 的类型，
+    只需要一个 ``wrap(argv, *, policy)``——与 ``ToolContext.engine`` 同款。
+    """
+    if sandbox is None or policy is None:
+        return tuple(argv)
+    return tuple(sandbox.wrap(argv, policy=policy))
 
 
 class PosixBashProvider:

@@ -1,4 +1,5 @@
-"""统一工具执行管道：查表 → 解析 JSON → 参数校验 → **权限判定** → 执行 → 截断 → 包装。
+"""统一工具执行管道：查表 → 解析 JSON → 参数校验 → **权限判定** → **沙箱策略** →
+**闸门型钩子** → 执行 → 截断 → 包装。
 
 安全与容错原则：
 
@@ -22,15 +23,19 @@ from pathlib import Path
 from typing import Any
 
 from meteor.cancel import CancelError
+from meteor.hooks.base import fire_and_record
 from meteor.permission import AccessRequest, Decision
 from meteor.permission.approval import ApprovalRequest, ApprovalResponse
+from meteor.sandbox.policy import policy_for
 from meteor.tools.base import Tool, ToolContext, ToolRegistry, ToolResult
 from meteor.tools.snapshot import SnapshotError, SnapshotStore
 from meteor.tools.truncate import OutputKind, max_chars_for, truncate_output
 from meteor.tools.validate import validate_args
 from meteor.types import (
+    HookPayload,
     PermissionDecisionEvent,
     PermissionVerdict,
+    SandboxPolicy,
     SideEffectEvent,
     SnapshotEvent,
     ToolCallBlock,
@@ -135,6 +140,8 @@ async def execute_tool_call(
         )
 
     # 4. 权限判定与审批（失效即拒绝，会话继续）
+    granted: tuple[str, ...] = ()
+    resolved_paths: tuple[str, ...] = ()
     if ctx.engine is not None:
         denied, granted, resolved_paths = await _authorize(
             call, tool, args, ctx, decision_timeout
@@ -145,6 +152,39 @@ async def execute_tool_call(
             # 授权与规范化路径只对这一次调用有效：换一个新上下文，
             # 不改原上下文、不落盘。
             ctx = replace(ctx, grants=granted, resolved_paths=resolved_paths)
+
+    # 4b. 沙箱策略（M6-3）：**由判定结论 + Boundary 生成**，工具不参与。
+    #     放在判定之后——被拒绝的操作根本不会执行，生成策略是白费；
+    #     放在执行之前——策略要能约束真正启动的那个进程。
+    if ctx.sandbox is not None:
+        policy = _sandbox_policy(ctx, args, granted, resolved_paths)
+        if policy is not None:
+            ctx = replace(ctx, sandbox_policy=policy)
+
+    # 4c. 闸门型钩子（M6-6）：判定之后、执行之前。钩子**只有拒绝能力**——
+    #     它救不回已被判定拒绝的操作（那些在第 4 步就返回了），只能把 allow 收紧成 deny。
+    if ctx.hooks is not None:
+        deny = await fire_and_record(
+            ctx.hooks, ctx.record, agent_id=ctx.agent_id, parent_id=ctx.parent_id,
+            point="permission", cancel=ctx.cancel, tool_call_id=call.id,
+            payload=HookPayload(
+                agent_id=ctx.agent_id, point="permission", tool_call_id=call.id,
+                tool_name=tool.name,
+                action=tool.access.action if tool.access is not None else "unknown",
+                approved=bool(granted), targets=granted or resolved_paths,
+                command=_command_text(tool, args),
+            ),
+        )
+        if deny is not None:
+            return ToolResultBlock(
+                tool_call_id=call.id,
+                content=(
+                    f"错误：操作被钩子拒绝（仅本次）：{deny}"
+                    "。请换一种做法，或把情况告诉用户——不要换个说法重试同一个操作。"
+                ),
+                is_error=True,
+                metadata={"denied_by": "hook"},
+            )
 
     # 工具需要知道本次调用的 tool_call_id（写前快照的 ref 与 SnapshotEvent 用）。
     ctx = replace(ctx, tool_call_id=call.id)
@@ -371,6 +411,7 @@ def _record_decision(
     ctx.record(
         PermissionDecisionEvent(
             agent_id=ctx.agent_id,
+            parent_id=ctx.parent_id,
             tool_call_id=call.id,
             tool_name=request.tool_name,
             action=request.action,
@@ -536,6 +577,56 @@ def _resolved_paths(decision: Decision) -> tuple[str, ...]:
     return tuple(decision.targets)
 
 
+def _split_targets(
+    targets: tuple[str, ...], requested_hosts: tuple[str, ...]
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """把 ``Decision.targets`` 拆回 ``(路径, 主机)``。
+
+    ``PermissionEngine._targets`` 把"规范化路径 + 原始主机名"拼在同一个元组里，
+    **按个数拆是错的**——越界路径会被筛掉一部分（``remaining``），个数对不上。
+    按"是不是请求里声明的主机"拆，才与引擎自己的切分一致。
+    """
+    hosts = set(requested_hosts)
+    paths = tuple(item for item in targets if item not in hosts)
+    granted_hosts = tuple(item for item in targets if item in hosts)
+    return paths, granted_hosts
+
+
+def _sandbox_policy(
+    ctx: ToolContext,
+    args: dict[str, Any],
+    granted: tuple[str, ...],
+    resolved_paths: tuple[str, ...],
+) -> SandboxPolicy | None:
+    """由判定结论 + ``Boundary`` 生成本次子进程沙箱策略（M6-3）。
+
+    **规则来自判定，不来自工具自报**：判定管"这次操作该不该做"，沙箱管"这个进程
+    实际上能碰什么"（能力边界第二节）。让工具说"我要读哪些路径"等于让模型自报边界，
+    所以这里只吃判定器已经给出的值——``args`` 只用来认出哪些 ``targets`` 是主机。
+
+    **不做第二次路径解析**（M3 修过的 TOCTOU 同源）：``policy_for`` 只对**根**
+    （工作区、边界内额外根、宪法层目标）做 ``normalize()``，被判定的值原样传下去。
+
+    ``ask`` 获批时用**实际批准的值**（``granted``），不能用判定请求的全集——
+    批准的是子集，放行全集等于没批准。
+
+    没有 ``Boundary``（管道单测不经过循环）时返回 ``None``：不包装 argv，
+    行为与 M5 完全一致。
+    """
+    boundary = getattr(ctx.engine, "boundary", None) or ctx.boundary
+    if boundary is None:
+        return None
+    _, requested_hosts = _extract_grants(args)
+    paths, hosts = _split_targets(granted if granted else resolved_paths, requested_hosts)
+    return policy_for(
+        boundary,
+        granted_paths=paths,
+        granted_hosts=hosts,
+        extra_roots=tuple(getattr(ctx.engine, "extra_roots", ())),
+        constitutional_extra=tuple(getattr(ctx.engine, "constitutional_extra", ())),
+    )
+
+
 def _command_text(tool: Tool, args: dict[str, Any]) -> str | None:
     """工具参数里的完整命令文本（``bash`` 用）。
 
@@ -579,6 +670,7 @@ def _record_side_effect(
             ctx.record(
                 SnapshotEvent(
                     agent_id=ctx.agent_id,
+                    parent_id=ctx.parent_id,
                     tool_call_id=call.id,
                     path=path,
                     ref=ref,
@@ -589,6 +681,7 @@ def _record_side_effect(
             ctx.record(
                 SideEffectEvent(
                     agent_id=ctx.agent_id,
+                    parent_id=ctx.parent_id,
                     tool_call_id=call.id,
                     tool_name=tool.name,
                     kind=kind,  # type: ignore[arg-type]
@@ -607,6 +700,7 @@ def _record_side_effect(
     ctx.record(
         SideEffectEvent(
             agent_id=ctx.agent_id,
+            parent_id=ctx.parent_id,
             tool_call_id=call.id,
             tool_name=tool.name,
             kind=kind,  # type: ignore[arg-type]

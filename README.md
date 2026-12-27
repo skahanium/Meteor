@@ -5,8 +5,9 @@
 Meteor 是一个学习项目。目标不是做出一个流行的产品，而是把一个 agent harness 的完整体系亲手实现一遍：
 循环、上下文装配、工具、权限、会话日志、多智能体、压缩、沙箱。
 
-> **当前状态：M5（可靠性）已完成（2026-12-26）——重试/退避/降级、预算三维度、中断清理、
-> 写前快照与撤销。** 下一阶段是 M6（hooks / skills / MCP 与操作系统沙箱）。
+> **当前状态：M6（扩展与沙箱）已完成（2026-12-26）——第 2 级沙箱（macOS Seatbelt）、
+> hooks、skills 与 MCP（只做 stdio、只做 tools）。**
+> M5（可靠性）已完成——重试/退避/降级、预算三维度、中断清理、写前快照与撤销。
 > 已具备最小循环与工具管道（M1 / M3）、会话落盘 / 恢复 / 分叉（M2）、上下文装配与压缩（M4）。
 > 进度见 [docs/90-roadmap.md](docs/90-roadmap.md)。
 
@@ -41,8 +42,10 @@ pdm run meteor     # 启动终端 REPL（需设置 DEEPSEEK_API_KEY）
 
 ```
 src/meteor/        源码（M0 测试台、M1 最小 harness、M2 会话日志、M3 工具管道与权限、
-                   M4 上下文装配与压缩、M5 可靠性——重试/降级、预算、中断清理、写前快照与撤销：
-                   model / permission / tools / context / agent / app / session / testing）
+                   M4 上下文装配与压缩、M5 可靠性——重试/降级、预算、中断清理、写前快照与撤销，
+                   M6 扩展与沙箱——第 2 级沙箱、hooks、skills、MCP：
+                   model / permission / tools / context / agent / app / session / testing
+                   + sandbox / hooks / skills / mcp）
 tests/             测试
 docs/              文档体系
 pyproject.toml     项目与依赖声明

@@ -342,22 +342,25 @@ class TestRealEngineIntegration:
         assert probe.calls == 0, "宪法层路径必须被拒"
         assert result.is_error is True
 
-    async def test_undeclared_access_is_opaque(self, tmp_path: Path) -> None:
-        """未声明 access 的工具按"无法静态解析"处理。
+    async def test_undeclared_access_is_opaque_and_asks(self, tmp_path: Path) -> None:
+        """未声明 access 的工具：动作类型是 ``unknown`` + opaque → **默认 ask**（M6-12）。
 
-        它**不碰路径**时不申请任何越界资源，按边界内放行；
-        但它声明的路径参数一个都没有，所以判定给不出任何 targets——
-        这正是"不知道要碰什么"的诚实后果：判定只能按整体边界放行或拒绝。
+        "没申请越界资源"不是"可以放行"的理由——判定连它是读是写都不知道。
+        只有 ``exec``（bash：明知是执行、且有沙箱包住）才能凭这一点在边界内放行。
+        没有审批回答者时 ask 即拒绝，所以工具不会被调用。
         """
         probe = CountingTool(access=None)
         engine = PermissionEngine(boundary=Boundary(workspace=tmp_path), rules=RuleSet())
         recorded: list[Any] = []
-        await execute_tool_call(
+        result = await execute_tool_call(
             call(), ToolRegistry((probe.tool,)),
             make_ctx(tmp_path, engine=engine, recorded=recorded),
         )
         assert recorded[0].action == "unknown"
+        assert recorded[0].verdict == "ask"
         assert recorded[0].targets == ()
+        assert probe.calls == 0, "ask 没有回答者 → 拒绝，工具不该被调用"
+        assert result.is_error is True
 
 
 class TestAccessRequestBuilding:

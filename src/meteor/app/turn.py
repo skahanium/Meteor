@@ -19,6 +19,8 @@ from collections.abc import Callable
 
 from meteor.agent.handle import AgentHandle, RunResult
 from meteor.agent.loop import run_agent
+from meteor.cancel import CancelError
+from meteor.types import AssistantMessageEvent, TurnStartedEvent, Usage
 
 __all__ = [
     "run_turn_with_sigint",
@@ -123,6 +125,45 @@ async def run_turn_with_sigint(
         current = asyncio.create_task(run_agent(agent))
         controller.bind_task(current)
         return await current
+    except CancelError:
+        # 取消**之后**才抛出的 CancelError 会穿出 ``run_agent``（钩子在 ``before_request``
+        # 上看到令牌已取消就 ``raise_if_cancelled()`` 是正当行为，M6-7）：令牌确实已取消时
+        # 收敛成"本轮取消"，前端不必各自再兜一层。令牌没取消却抛出 CancelError 的，照常
+        # 向上抛——不把钩子自己的 bug 伪装成取消。
+        if not agent.cancel.is_cancelled:
+            raise
+        turn_id, steps, usage = _unfinished_turn_facts(agent)
+        return RunResult(
+            turn_id=turn_id, text="", finish_reason="cancelled",
+            steps=steps, usage=usage, cancelled=True,
+        )
     finally:
         for remove in removers:
             remove()
+
+
+def _unfinished_turn_facts(agent: AgentHandle) -> tuple[str, int, Usage]:
+    """从日志还原那一轮的 ``(turn_id, 模型请求数, 用量)``。
+
+    ``abort_unfinished_turn`` 已经为它补齐了收尾事件，但 ``run_agent`` 里的局部变量
+    （``turn_steps`` / ``turn_usage``）随异常一起丢了——**如实从日志算**，不编数字：
+    步数 = 那一轮里助手消息的条数，用量 = 它们的 usage 之和。
+    """
+    events = agent.log.events_for(agent.id)
+    start = -1
+    turn_id = ""
+    for index in range(len(events) - 1, -1, -1):
+        event = events[index]
+        if isinstance(event, TurnStartedEvent):
+            start, turn_id = index, event.turn_id
+            break
+    if start < 0:
+        return "", 0, Usage()
+
+    steps = 0
+    usage = Usage()
+    for event in events[start + 1 :]:
+        if isinstance(event, AssistantMessageEvent):
+            steps += 1
+            usage = usage + event.usage
+    return turn_id, steps, usage

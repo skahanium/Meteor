@@ -359,12 +359,24 @@ class TestPermissionModeCli:
         assert [d["verdict"] for d in decisions] == ["allow"]
         assert not any(e["type"] == "tool_result" and e["result"]["is_error"] for e in events)
 
-    async def test_read_only_mode_asks_for_bash(self, tmp_path: Path) -> None:
-        """``--permission-mode read-only``：bash 每条命令 ask（D1）。
+    async def test_read_only_mode_asks_for_bash_when_degraded(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """``--permission-mode read-only`` + **降级**：bash 每条命令 ask（D1）。
 
         JSON 模式没有审批者，ask 立即按拒绝处理——但判定结论必须是 ask 而不是 deny，
         这样换成 REPL 时人就能逐条批准只读命令（``ls``、``git status``、跑测试）。
+        M6-5 之后这条只在降级时成立（沙箱可用时 read-only 由操作系统强制、exec 回到 allow），
+        所以这里把探测结论钉死成"不可用"——该测的是降级语义，不是跑测试的机器。
         """
+        from meteor.sandbox import SandboxProbe, resolve_sandbox
+
+        monkeypatch.setattr(
+            "meteor.app.sandbox_wiring.resolve_sandbox",
+            lambda: resolve_sandbox(
+                probe=SandboxProbe(available=False, platform="linux", reason="非 macOS 平台（linux）")
+            ),
+        )
         script = parse_replies(
             [
                 {"tool_calls": [{"id": "c1", "name": "bash",
@@ -386,6 +398,48 @@ class TestPermissionModeCli:
         assert decisions and decisions[0]["verdict"] == "ask"
         tool_results = [e for e in events if e["type"] == "tool_result"]
         assert tool_results and tool_results[0]["result"]["is_error"] is True
+
+    async def test_read_only_mode_lets_os_enforce_when_seatbelt_is_wired(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """``read-only`` + 第 2 级生效：判定给 allow（不再逐条问人），
+        **写操作由操作系统拒绝**——这就是 ADR-0018 推翻条件兑现后的样子。
+
+        需要真实 Seatbelt 才能验证"真的被操作系统拦住"；没有沙箱的机器上 skip。
+        """
+        from meteor.sandbox import SandboxProbe, probe_sandbox, resolve_sandbox
+
+        if not probe_sandbox().available:
+            pytest.skip(f"本机没有可用的 Seatbelt：{probe_sandbox().reason}")
+        monkeypatch.setattr(
+            "meteor.app.sandbox_wiring.resolve_sandbox",
+            lambda: resolve_sandbox(
+                probe=SandboxProbe(available=True, platform="darwin", reason="可用")
+            ),
+        )
+        script = parse_replies(
+            [
+                {"tool_calls": [{"id": "c1", "name": "bash",
+                                 "arguments": {"command": "echo x > ro.txt"}}]},
+                {"text": "只读档位下写不了，我改用只读做法。"},
+            ]
+        )
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with FakeModel(script) as fake:
+            code = await async_main(
+                ["-p", "跑个命令", "--json", "--permission-mode", "read-only",
+                 "--base-url", fake.base_url, "--workspace", str(tmp_path)],
+                stdout=stdout, stderr=stderr,
+            )
+        assert code == 0
+        events = [json.loads(line) for line in stdout.getvalue().splitlines() if line.strip()]
+        decisions = [e for e in events if e["type"] == "permission_decision"]
+        assert decisions and decisions[0]["verdict"] == "allow", "只读由操作系统强制时不再逐条问人"
+        tool_results = [e for e in events if e["type"] == "tool_result"]
+        assert tool_results and tool_results[0]["result"]["is_error"] is True
+        assert "Operation not permitted" in tool_results[0]["result"]["content"]
+        assert not (tmp_path / "ro.txt").exists(), "写操作必须真的被操作系统拒绝"
 
     async def test_invalid_permission_mode_is_rejected(self, tmp_path: Path) -> None:
         with pytest.raises(SystemExit):

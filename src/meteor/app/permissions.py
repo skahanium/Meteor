@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from pathlib import Path
 
 from meteor.agent.handle import AgentHandle
@@ -23,7 +24,12 @@ from meteor.permission.approval import Approver, DenyAllApprover
 from meteor.session import SessionInfo
 from meteor.types import AgentSpec, Boundary, SandboxMode
 
-__all__ = ["wire_permissions", "PERMISSION_MODES", "PERMISSION_MODE_HELP"]
+__all__ = [
+    "wire_permissions",
+    "wire_child_permissions",
+    "PERMISSION_MODES",
+    "PERMISSION_MODE_HELP",
+]
 
 #: 三档模式（与 ``types.SandboxMode`` 一致），CLI 用它覆盖边界档位。
 PERMISSION_MODES = ("read-only", "workspace-write", "danger-full-access")
@@ -42,6 +48,7 @@ def wire_permissions(
     rules_path: Path | None = None,
     approver: Approver | None = None,
     session: SessionInfo | None = None,
+    readonly_roots: Sequence[Path] = (),
 ) -> tuple[list[str], list[str]]:
     """给句柄装上判定器与审批器。
 
@@ -53,6 +60,13 @@ def wire_permissions(
         approver: 审批回答者；缺省 ``DenyAllApprover``（永不等待，一律拒绝）。
         session: 会话身份；提供时把会话日志目录与写前快照目录加入宪法层
             （M5-8：``danger-full-access`` 下也不可读写，规则 allow 也救不回）。
+        readonly_roots: **只读根**（M6-8 的技能目录）：边界内可读、**写一律 deny**
+            （所有档位下都拦，规则 allow 与人批准都救不回来）。
+
+    Note:
+        本函数读 ``agent.sandbox`` 决定 ``read-only`` 是否由操作系统强制（M6-5）。
+        **调用方应先 ``wire_sandbox(agent)``**；顺序反了只会得到保守的 ask
+        （``readonly_enforced=False``），不会放宽判定。
 
     Returns:
         ``(warnings, errors)``：规则文件的警告（如"这条规则事实上关掉了边界"）
@@ -102,10 +116,42 @@ def wire_permissions(
         rules=rules,
         extra_roots=tuple(extra_list),
         constitutional_extra=tuple(constitutional_extra),
+        # M6-5：只读是否由操作系统强制。**只在第 2 级实际生效时为真**——
+        # 沙箱未接线 / 探测失败时保持 False，read-only 下 bash 仍然是 ask
+        # （降级不能放宽判定）。接线顺序反了也只会退回保守的 ask，不会放宽。
+        readonly_enforced=getattr(agent.sandbox, "level", 1) == 2,
+        readonly_roots=tuple(readonly_roots),
     )
     # ``approver`` 由 run_agent 构造 ToolContext 时读取；默认永不等待、一律拒绝。
     agent.approver = approver if approver is not None else DenyAllApprover()
     return warnings, errors
+
+
+def wire_child_permissions(
+    agent: AgentHandle,
+    *,
+    parent_engine: PermissionEngine,
+    boundary: Boundary | None = None,
+    extra_roots: Sequence[Path] = (),
+    readonly_roots: Sequence[Path] = (),
+) -> None:
+    """给子智能体从**父引擎派生**判定器（M7-4 / ADR-0023）。
+
+    只收窄：继承父的规则 / 额外根 / 宪法层 / 只读根，再追加自己的
+    ``extra_roots`` / ``readonly_roots``（只能追加，不能去掉父的）；
+    边界必须是父边界的子集（``BoundaryWidenError``）；``readonly_enforced``
+    只能是父的降级（True→False），**永远不会**从 False 升到 True
+    （沙箱降级时子判定不能比父更宽）。
+
+    ``wire_permissions`` 仍是"新根句柄"的入口；这个给"树里的子节点"用——
+    调用方通常不直接调它，而是走 ``app/inheritance.spawn_inherited_child``。
+    """
+    effective = boundary if boundary is not None else agent.spec.boundary
+    agent.engine = parent_engine.derive_child(
+        boundary=effective,
+        extra_roots=tuple(extra_roots),
+        readonly_roots=tuple(readonly_roots),
+    )
 
 
 def _replace_boundary(spec: AgentSpec, boundary: Boundary) -> AgentSpec:

@@ -149,8 +149,10 @@ class TestHonestyOfLevel:
     def test_child_env_still_passes_home(self) -> None:
         """这条测试记录一个**已知局限**：传 HOME 就等于保留读 ~/.ssh 的能力。
 
-        第 1 级（收窄）防不住这个——它只能限制"没给的东西"。
-        真正的强制要等 M6 的操作系统沙箱。这条断言存在是为了让这个事实
+        第 1 级（收窄）防不住这个——它只能限制"没给的东西"。M6-3/M6-4 之后，
+        **第二道**（操作系统沙箱）会真的拒绝子进程读 ``~/.ssh``
+        （见 ``tests/test_m6_sandbox_escape.py``）；但第一道仍然必须传 HOME，
+        不传的话一半命令跑不起来。这条断言存在是为了让"两层各管一段"
         在代码里有据可查，而不是悄悄消失。
         """
         env = child_env_from({"HOME": "/home/user", "PATH": "/bin"})
@@ -161,14 +163,40 @@ class TestStartupBanner:
     """启动提示必须与实现一致——防止"以为有沙箱其实没有"（原则 3）。"""
 
     def test_banner_states_level_one(self, tmp_path: Path) -> None:
-        from meteor.app.banner import SANDBOX_LEVEL, permission_banner_lines
+        """未接线沙箱时必须如实说第 1 级，并说清收窄防不住已有权限。"""
+        from meteor.app.banner import permission_banner_lines
         from meteor.types import Boundary
 
         lines = permission_banner_lines(Boundary(workspace=tmp_path))
         text = "\n".join(lines)
-        assert f"第 {SANDBOX_LEVEL} 级" in text
-        assert "操作系统沙箱" in text, "必须说明第 2 级还没实现"
+        assert "第 1 级" in text
+        assert "沙箱未接线" in text, "必须说明沙箱没接线，不能假装有"
         assert "能读 ~/.ssh" in text, "必须说明收窄防不住已有权限"
+
+    def test_banner_reports_actual_level_not_probe(self, tmp_path: Path) -> None:
+        """显式降级时仍然必须显示第 1 级。
+
+        这是 ADR-0007 代价第三条点名的失败模式："以为有沙箱其实没有"。
+        M6-3 起 ``resolve_sandbox`` 探测通过就接第 2 级，所以这条只对
+        "有人显式塞了第 1 级提供者"的状态成立——但只要成立，横幅就不能撒谎。
+        """
+        from meteor.app.banner import permission_banner_lines
+        from meteor.sandbox import NullSandboxProvider, SandboxProbe, SandboxStatus
+        from meteor.types import Boundary
+
+        status = SandboxStatus(
+            provider=NullSandboxProvider(),
+            probe=SandboxProbe(
+                available=True,
+                platform="darwin",
+                reason="macOS Seatbelt 可用（自检通过）",
+            ),
+        )
+        lines = permission_banner_lines(Boundary(workspace=tmp_path), status)
+        text = "\n".join(lines)
+        assert "第 1 级" in lines[0]
+        assert "第 2 级（操作系统沙箱生效）" not in text, "探测可用不等于生效——不能声称第 2 级"
+        assert "第 1 级" in status.reason, "必须说明为什么还是第 1 级"
 
     def test_banner_shows_current_mode(self, tmp_path: Path) -> None:
         from meteor.app.banner import permission_banner_lines

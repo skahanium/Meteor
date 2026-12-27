@@ -69,6 +69,12 @@ ADR 是一篇短文档，记录一个**长期影响代码结构的决定**：
 | [0018](0018-permission-and-approval.md) | 权限判定、规则文件与审批接缝（`read-only` 下的 `bash`、规则只支持 allow/deny、两个超时、记账事件） | 已定稿 |
 | [0019](0019-retry-fallback-budget.md) | 重试、降级与预算（零事件才重试、显式备用端点、预算三维度与价目表） | 已定稿 |
 | [0020](0020-snapshot-and-undo.md) | 写前快照与撤销（单文件快照、宪法层、只追加 `UndoEvent`） | 已定稿 |
+| [0021](0021-extension-points.md) | 扩展点：hooks、skills 与 MCP 的边界与失败语义（只能加严、失效即拒绝、显式注册、默认 opaque） | 已定稿 |
+| [0022](0022-sandbox-level-2.md) | 第 2 级沙箱：`SandboxProvider`、Seatbelt、降级语义与 `read-only` 变更 | 已定稿 |
+| [0023](0023-agent-tree-and-delegation.md) | 智能体树、委派、回传格式与 inbox（子边界永不更宽、树级预算、回传三段） | 草稿 |
+| [0024](0024-write-isolation.md) | 两档写隔离：私有目录与 git worktree（父是唯一写主工作区的角色） | 草稿 |
+| [0025](0025-tui-frontend.md) | TUI 前端、事件泵与待批准队列（替换 REPL、队列式审批） | 草稿 |
+| [0026](0026-self-built-tools-l2.md) | 自造工具 L2：会话内注册、命令模板、数量上限与淘汰 | 草稿 |
 
 编号 0010、0012、0013、0015 曾存在，后被并入其他文档（0010→0003，
 0012 和 0015→0004，0013→0006）。**编号不复用。**

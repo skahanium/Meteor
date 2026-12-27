@@ -25,6 +25,7 @@ from meteor.agent.undo import UndoError, describe_undo_outcome
 from meteor.app.approver import TerminalApprover
 from meteor.app.banner import permission_banner_lines
 from meteor.app.permissions import wire_permissions
+from meteor.app.sandbox_wiring import wire_sandbox
 from meteor.app.session_wiring import (
     SessionStartup,
     SessionWiringError,
@@ -178,7 +179,7 @@ async def run_repl(
         + f"workspace=[dim]{ws_label}[/dim]"
     )
     # 诚实告知当前拦截级别：收窄防不住子进程用已有权限做的事（原则 3）。
-    for line in permission_banner_lines(agent.spec.boundary):
+    for line in permission_banner_lines(agent.spec.boundary, agent.sandbox):
         out.print(line, highlight=False)
     out.print(
         "[dim]命令：/snapshot 状态快照，/sessions 列会话，/fork <N> 分叉，"
@@ -314,12 +315,25 @@ def _handle_fork(
         if isinstance(agent.approver, TerminalApprover)
         else agent.approver
     )
+    # M6-2：新分支也要有自己的沙箱状态与降级留痕——不能沿用旧分支的。
+    # M6-5：**必须先于** wire_permissions（判定器按生效级别决定 read-only 语义）。
+    wire_sandbox(forked.agent)
+    # M6-7：钩子配置跟着分支走——同一份注册表（钩子本身无状态，分支之间共用安全）。
+    # 不重放历史钩子：恢复出来的事件只是数据，钩子只在新的调用点上触发。
+    forked.agent.hooks = agent.hooks
+    # M6-12：MCP 运行时**共享、不拥有**——分叉出来的分支沿用父分支那批已启动的服务器
+    # （工具对象本来就在共享的工具表里，闭包引用父分支的 client）；不重新启动、也不归它关。
+    # 会话结束时由初始句柄统一 ``close_mcp`` 一次。
+    forked.agent.mcp = agent.mcp
     warnings, errors = wire_permissions(
         forked.agent,
         workspace=forked.info.workspace,
         mode=agent.spec.boundary.mode,
         approver=approver,
         session=forked.info,
+        # M6-8：只读根（技能目录）跟着分支走——父分支的判定器已经装好了，
+        # 分支不能因为换了判定器就把"技能不可写"丢掉。
+        readonly_roots=tuple(getattr(agent.engine, "readonly_roots", ()) or ()),
     )
     for warning in warnings:
         out.print(f"[yellow]注意：{escape_markup(warning)}[/yellow]", highlight=False)

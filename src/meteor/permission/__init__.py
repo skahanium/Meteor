@@ -8,6 +8,12 @@
 判断全部在这里与管道里做。
 """
 
+from meteor.permission.boundary import (
+    MODE_RANK,
+    BoundaryWidenError,
+    narrow_boundary,
+    narrowed_boundary_ok,
+)
 from meteor.permission.engine import (
     CONSTITUTIONAL_TARGETS,
     AccessRequest,
@@ -28,6 +34,10 @@ __all__ = [
     "Decision",
     "PermissionEngine",
     "CONSTITUTIONAL_TARGETS",
+    "BoundaryWidenError",
+    "MODE_RANK",
+    "narrow_boundary",
+    "narrowed_boundary_ok",
     "Rule",
     "RuleSet",
     "RuleError",

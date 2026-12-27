@@ -6,7 +6,10 @@
 
 ``ModelStack`` 本身实现了 ``ModelProvider`` 协议，并额外提供 ``bind_agent()``：
 恢复 / 分叉 / REPL ``/fork`` 之后，同一套包装器要记到**新**智能体的日志上，
-由 ``session_wiring`` 统一重新绑定，避免事件写进旧分支。
+由 ``session_wiring`` 统一重新绑定，避免事件写进旧分支。``with_agent(agent)``
+给派生出的子智能体一份独立事件绑定的视图（M7-5）：``build_model_stack`` 构造
+的栈会按子智能体的 recorder 重建重试 / 降级包装链，子智能体的 ``model_attempt`` /
+``model_degraded`` 记到子智能体日志上，不混进父的日志。
 """
 
 from __future__ import annotations
@@ -88,10 +91,40 @@ class ModelStack:
     provider: ModelProvider
     recorder: ModelEventRecorder = field(default_factory=ModelEventRecorder)
     owners: tuple[ChatCompletionsProvider, ...] = ()
+    #: 按给定 recorder 重建包装链的工厂（``build_model_stack`` 提供）。
+    #: 外层重试 / 降级包装器的回调是在构造时绑定 recorder 的——只换
+    #: ``ModelStack.recorder`` 字段不会改掉已绑定的回调，所以 ``with_agent`` 必须
+    #: 连同 provider 包装链一起重建，才能让子智能体的事件记到子智能体日志上。
+    _provider_factory: Callable[[ModelEventRecorder], ModelProvider] | None = field(
+        default=None, repr=False, compare=False
+    )
 
     def bind_agent(self, agent: AgentHandle) -> None:
         """把后续的尝试 / 降级事件记到这个智能体的日志上（恢复、分叉后重绑）。"""
         self.recorder.bind(agent)
+
+    def with_agent(self, agent: AgentHandle) -> ModelStack:
+        """返回一个绑定到 ``agent`` 的视图（**共享**底层客户端与调用方）。
+
+        委派派生出的子智能体沿用父的模型栈时用它（``agent/inheritance.py`` 走
+        duck typing 调用）：每个智能体的尝试 / 降级事件要记到**自己的**日志上，
+        不能共用父的 ``recorder``（否则子智能体的 ``model_attempt`` 会写成父的事件）。
+        有 ``_provider_factory`` 时按子智能体的 recorder **重建整条重试/降级包装链**
+        （回调绑定在包装器内部，只换字段是假绑定）；没有工厂的手工栈只能共享
+        provider。``owners`` 仍由原栈统一关闭——这个视图不拥有它们。
+        """
+        recorder = ModelEventRecorder(agent=agent)
+        provider = (
+            self._provider_factory(recorder)
+            if self._provider_factory is not None
+            else self.provider
+        )
+        return ModelStack(
+            provider=provider,
+            recorder=recorder,
+            owners=(),
+            _provider_factory=self._provider_factory,
+        )
 
     def stream(
         self, request: ModelRequest, cancel: CancelToken
@@ -120,35 +153,44 @@ def build_model_stack(config: Config) -> ModelStack:
         harness_role=config.harness_role,
     )
     owners.append(primary_owner)
-    primary: ModelProvider = RetryingProvider(
-        primary_owner, policy, on_attempt=with_model_label(recorder, config.model)
-    )
-
-    endpoints: list[FallbackEndpoint] = []
+    fallback_owners: list[tuple[str, ChatCompletionsProvider]] = []
     for fallback_model in config.fallback_models:
         target = FallbackTarget(model=fallback_model)
         fallback_owner = _provider_for(target, config)
         owners.append(fallback_owner)
-        endpoints.append(
+        fallback_owners.append((target.model, fallback_owner))
+
+    def make_provider(rec: ModelEventRecorder) -> ModelProvider:
+        primary: ModelProvider = RetryingProvider(
+            primary_owner, policy, on_attempt=with_model_label(rec, config.model)
+        )
+        endpoints = [
             FallbackEndpoint(
-                model=target.model,
+                model=fallback_model,
                 provider=RetryingProvider(
-                    fallback_owner, policy, on_attempt=with_model_label(recorder, target.model)
+                    fallback_owner, policy, on_attempt=with_model_label(rec, fallback_model)
                 ),
             )
+            for fallback_model, fallback_owner in fallback_owners
+        ]
+        return (
+            FallbackProvider(
+                primary,
+                endpoints,
+                primary_model=config.model,
+                on_degraded=rec.on_degraded,
+            )
+            if endpoints
+            else primary
         )
 
-    provider: ModelProvider = (
-        FallbackProvider(
-            primary,
-            endpoints,
-            primary_model=config.model,
-            on_degraded=recorder.on_degraded,
-        )
-        if endpoints
-        else primary
+    provider = make_provider(recorder)
+    return ModelStack(
+        provider=provider,
+        recorder=recorder,
+        owners=tuple(owners),
+        _provider_factory=make_provider,
     )
-    return ModelStack(provider=provider, recorder=recorder, owners=tuple(owners))
 
 
 def with_model_label(

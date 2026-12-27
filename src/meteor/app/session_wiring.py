@@ -19,6 +19,7 @@ import os
 from meteor.agent.cleanup import clear_spill_dir
 from meteor.agent.fork import ForkedAgent, fork_agent
 from meteor.agent.handle import AgentHandle
+from meteor.app.inheritance import tree_cleanup
 from meteor.agent.recovery import RestoredAgent, restore_agent
 from meteor.agent.undo import (
     UndoOutcome,
@@ -101,7 +102,7 @@ class SessionStartup:
             return
         object.__setattr__(self, "_closed", True)
         try:
-            self.agent.cleanup.run("session_close")
+            tree_cleanup(self.agent, "session_close")
         finally:
             try:
                 clear_spill_dir(self.agent.full_output_dir)

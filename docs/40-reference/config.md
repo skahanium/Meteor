@@ -1,0 +1,161 @@
+# 配置项参考
+
+> 状态：索引（M6-13 收尾补上；此前只有 [events.md](events.md)）
+
+这一页是 `config.toml` 的**字典**：每个配置项是什么类型、默认值多少、非法值怎么报错、
+能不能用环境变量或命令行覆盖。实现全在 `src/meteor/config.py`（`load_config` 与
+`_parse_*`），本页只做索引。
+
+## 加载顺序与位置
+
+优先级从高到低：**CLI 参数 > 环境变量 > TOML 配置文件 > 默认值**。
+
+- 默认路径 `~/.config/meteor/config.toml`（`DEFAULT_CONFIG_PATH`）；**不存在就静默跳过**；
+- `--config <路径>` 指定时**文件必须存在**，否则启动报错（退出码 2）；
+- `METEOR_*` / `DEEPSEEK_API_KEY` 环境变量见下表"环境变量"列；
+- 三条注记（**顶层键没有未知字段校验**、三段扩展配置只能从 TOML 读、`Config.source_path`
+  不是配置项）见[第六节](#六三条必须知道的注记)。
+
+## 一、顶层键
+
+| 键 | 类型 | 默认值 | 校验（非法即启动报错） | 环境变量 | CLI |
+|---|---|---|---|---|---|
+| `api_key` | str | `""` | 无（远端端点缺它会在启动时另行报错） | `METEOR_API_KEY` → `DEEPSEEK_API_KEY` | `--api-key` |
+| `base_url` | str | `https://api.deepseek.com/v1` | 结尾 `/` 会被去掉 | `METEOR_BASE_URL` | `--base-url` |
+| `model` | str | `deepseek-chat` | 无 | `METEOR_MODEL` | `--model` |
+| `workspace` | str → Path | `.` | `expanduser().resolve()`；目录不存在时启动另行报错 | `METEOR_WORKSPACE` | `--workspace` |
+| `max_steps` | int | `30` | 必须 `> 0`（`max_steps 必须大于 0`） | `METEOR_MAX_STEPS` | `--max-steps` |
+| `timeout` | float | `60.0` | 必须是有限且 `> 0` 的秒数（拒绝 `nan` / `inf`） | `METEOR_TIMEOUT` | `--timeout` |
+| `harness_role` | str | `user_prefix` | 只能 `user_prefix` / `developer` | `METEOR_HARNESS_ROLE` | — |
+| `max_output_chars` | int \| 省略 | 省略 = 按输出类型自动分档（M4-6） | 给值时必须 `> 0` | — | `--max-output-chars`（仅 CLI 覆盖） |
+| `retry_max_attempts` | int | `3`（含第一次；`1` = 关闭重试） | 必须 `>= 1` | `METEOR_RETRY_MAX_ATTEMPTS` | `--retry-max-attempts` |
+| `retry_base_delay` | float | `0.5`（**拍的**） | 有限且 `>= 0` | `METEOR_RETRY_BASE_DELAY` | `--retry-base-delay` |
+| `fallback_models` | 字符串数组 | `()`（不降级） | 每项必须是非空字符串；空串报 `fallback_models 不能包含空字符串` | `METEOR_FALLBACK_MODELS`（逗号分隔） | `--fallback-model`（可重复） |
+| `max_tokens` | int \| 省略 | 省略 = 不启用 | `bool` 直接拒；必须可 `int()` 且 `> 0` | `METEOR_MAX_TOKENS` | `--max-tokens` |
+| `max_cost` | float \| 省略 | 省略 = 不启用（**需完整价目表才生效**） | `bool` 直接拒；有限且 `> 0`（元） | `METEOR_MAX_COST` | `--max-cost` |
+
+`max_tokens` / `max_cost` 是**会话累计**上限，从日志重算；命令行显式给过的上限会记进
+`session.json`，恢复 / 分叉时沿用（见 [ADR-0019](../20-design/decisions/0019-retry-fallback-budget.md)）。
+
+## 二、`[pricing]`（价目表，单位：**每百万 token**）
+
+| 字段 | 类型 | 默认 | 校验 |
+|---|---|---|---|
+| `input` | number | 省略 | 非 `bool`；有限；`>= 0` |
+| `cached` | number | 省略 | 同上 |
+| `cache_creation` | number | 省略 | 同上 |
+| `output` | number | 省略 | 同上 |
+
+- 未知字段报错：`pricing 含未知字段：…（可用：input、cached、cache_creation、output；单位每百万 token）`；
+- 非表报错；缺项**不报错**——`max_cost` 自然不生效（启动时会提示"成本上限已设置但价目表缺失或不完整"）。
+
+## 三、`[skills]`（技能目录，M6-8）
+
+| 字段 | 类型 | 默认 | 校验 |
+|---|---|---|---|
+| `dir` | str | 省略 = `<state_dir>/skills` | 必须是非空字符串 |
+
+- 未知字段报错（可用：`dir`）；非表报错；
+- **"必须在工作区之外"不在这里校验**——装载时与**每次 `load_skill`** 都会再校验一次
+  （目录可能被换成符号链接），目录权限要求 `0o700`。见 [原理 07](../10-concepts/07-extension-points.md)。
+
+## 四、`[[hooks]]`（钩子，M6-7）
+
+表数组，每个钩子一条：
+
+| 字段 | 类型 | 必填 | 校验 |
+|---|---|---|---|
+| `name` | str | 是 | 非空；**同一 `point` 下必须唯一** |
+| `point` | str | 是 | 只能是 `before_request` / `permission` / `after_turn` |
+| `kind` | str | 是 | 只能是 `observer` / `gate`；**`gate` 不能挂在 `after_turn`**（那个点没有可拒绝的操作） |
+| `entry` | str | 是 | 必须是 `包.模块:属性` 形式的 Python 可导入路径；**不接受 shell 命令入口** |
+| `timeout` | number | 否 | 非 `bool`；有限；`> 0`（缺省用注册表的 5 秒，**拍的**） |
+
+- 未知字段报错（可用：`name`、`point`、`kind`、`entry`、`timeout`）；不是数组报错；
+- 这里**只做结构校验**。入口导入、**配置文件必须在工作区之外**、**入口模块必须在工作区之外**
+  三条在 `app/hooks_wiring.py`——任一不满足即启动报错（退出码 2），不跳过、不默认放行。
+
+## 五、`[[mcp]]`（MCP 服务器，M6-12）
+
+表数组，每台服务器一条。**只做 stdio、只做 tools**。
+
+| 字段 | 类型 | 必填 | 校验 |
+|---|---|---|---|
+| `name` | str | 是 | 非空；**不能含空格或逗号**（会毁掉 `mcp__<server>__<tool>` 命名空间）；全局唯一 |
+| `command` | 字符串数组 | 是 | 非空数组，每项非空（如 `["python", "-m", "my_mcp_server"]`） |
+| `env` | 表（str → str） | 否 | 键值都必须是字符串；**在白名单收窄之后叠加**（是"你给的"，不是默认给它的） |
+| `allowed_tools` | 字符串数组 | 否 | 每项非空；缺省 = 注册该服务器的全部工具 |
+| `timeout` | number | 否 | 非 `bool`；有限；`> 0`（缺省用客户端默认 30 秒，**拍的**） |
+| `tools` | 表数组 `[[mcp.tools]]` | 否 | 见下 |
+
+`[[mcp.tools]]`——给某个工具**显式**声明路径语义（不写的工具保持 opaque 默认）：
+
+| 字段 | 类型 | 必填 | 校验 |
+|---|---|---|---|
+| `name` | str | 是 | 非空；同一服务器内唯一；必须是该服务器真的提供的工具 |
+| `action` | str | 否（默认 `read`） | 只能是 `read` / `write` / `exec` |
+| `path_args` | 字符串数组 | 是 | **非空**；每个名字必须存在于服务器给的 `inputSchema` 里 |
+
+- **默认 opaque**（`ToolAccess(action="unknown", opaque=True)`）：判定只能 ask / deny——
+  "看起来只读"不是放行的理由。要免批只有映射 `path_args` 这一条路；
+- **连接失败不致命**：记 `mcp_server` 事件（`ok=false`）+ 横幅说明，会话继续；
+  **工具装载失败致命**（schema 用了校验器不认识的关键字 / `path_args` 写错 / 重名 → 退出码 2）；
+- 服务器子进程与 `bash` 同类：`child_env` 白名单收窄 + `policy_for` 沙箱包装。
+
+## 六、三条必须知道的注记
+
+1. **顶层键没有未知字段校验。** `[pricing]` / `[skills]` / `[[hooks]]` / `[[mcp]]` /
+   `[[mcp.tools]]` 五处都有未知字段报错，**只有顶层没有**——把 `max_steps` 拼成
+   `max_step` 会静默走默认值 30，不会报错。
+2. **`[[hooks]]` / `[skills]` / `[[mcp]]` 只能从 TOML 读**——没有 CLI 覆盖，也没有环境变量通道。
+   其余 13 个顶层键都有 CLI 覆盖，其中 12 个还有环境变量（`max_output_chars` 只有 CLI）。
+3. `Config.source_path` **不是配置项**：它是"本次实际读取的配置文件路径"，装载钩子时用它做
+   "配置文件必须在工作区之外"的校验。
+
+## 七、一个把所有扩展点都用上的例子
+
+```toml
+model = "deepseek-chat"
+max_steps = 30
+
+[pricing]
+input = 2.0
+cached = 0.2
+output = 8.0
+
+[skills]
+dir = "~/.config/meteor/skills"
+
+[[hooks]]
+name = "no-secret-writes"
+point = "permission"
+kind = "gate"
+entry = "my_hooks.secrets:deny_secrets"
+timeout = 2.0
+
+[[hooks]]
+name = "audit-log"
+point = "after_turn"
+kind = "observer"
+entry = "my_hooks.audit:record"
+
+[[mcp]]
+name = "files"
+command = ["python", "-m", "files_mcp"]
+env = { FILES_ROOT = "/data" }
+allowed_tools = ["read_file", "list_dir"]
+timeout = 20.0
+
+  [[mcp.tools]]
+  name = "read_file"
+  action = "read"
+  path_args = ["path"]
+```
+
+## 相关
+
+- [事件类型字典](events.md)
+- [调试指南](../30-guide/debugging.md)（查 hooks / 技能 / MCP 问题各一节）
+- [ADR-0018 · 权限判定、规则文件与审批接缝](../20-design/decisions/0018-permission-and-approval.md)
+- [ADR-0021 · 扩展点](../20-design/decisions/0021-extension-points.md)
+- [ADR-0022 · 第 2 级沙箱](../20-design/decisions/0022-sandbox-level-2.md)

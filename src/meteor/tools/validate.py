@@ -16,7 +16,70 @@ from __future__ import annotations
 import math
 from typing import Any, TypeGuard
 
-__all__ = ["validate_args"]
+__all__ = [
+    "ANNOTATION_KEYWORDS",
+    "SUPPORTED_KEYWORDS",
+    "VALIDATION_KEYWORDS",
+    "unsupported_keywords",
+    "validate_args",
+]
+
+
+#: 校验器**真正会读**的关键字（``_validate_node`` 里逐一处理）。
+VALIDATION_KEYWORDS: frozenset[str] = frozenset(
+    {
+        "type", "required", "properties", "additionalProperties", "enum",
+        "minLength", "maxLength", "minimum", "maximum",
+        "exclusiveMinimum", "exclusiveMaximum",
+        "items", "minItems", "maxItems",
+    }
+)
+
+#: 注解类关键字：不影响校验结果，允许出现（说明书里写给人看的）。
+ANNOTATION_KEYWORDS: frozenset[str] = frozenset(
+    {"description", "title", "default", "examples", "$schema", "$comment"}
+)
+
+#: 校验器认识的关键字。**其余一律算"不支持"**——外部 schema（如 MCP 服务器给的）
+#: 用到了不认识的关键字时必须明确报错，不能静默放过：静默放过等于模型看到一份
+#: 与实际校验行为不符的说明书（M6-12）。
+#:
+#: ``VALIDATION_KEYWORDS`` 与 ``_validate_node`` 实际读的关键字必须**逐个对应**——
+#: 有元测试守这条（`tests/test_m6_review_fixes.py`）：白名单里列了而校验器不读，
+#: 等于告诉模型"这个约束有效"而实际不校验。
+SUPPORTED_KEYWORDS: frozenset[str] = VALIDATION_KEYWORDS | ANNOTATION_KEYWORDS
+
+
+def unsupported_keywords(schema: Any, *, path: str = "$") -> list[str]:
+    """列出 schema 里校验器**不认识**的关键字（递归进 ``properties`` / ``items``）。
+
+    Returns:
+        形如 ``"$.properties.path.oneOf"`` 的路径列表；空列表 = 全认识。
+    """
+    problems: list[str] = []
+    _collect_unsupported(schema, path, problems)
+    return problems
+
+
+def _collect_unsupported(schema: Any, path: str, problems: list[str]) -> None:
+    if not isinstance(schema, dict):
+        return
+    for key in schema:
+        if key not in SUPPORTED_KEYWORDS:
+            problems.append(f"{path}.{key}")
+    properties = schema.get("properties")
+    if isinstance(properties, dict):
+        for name, sub in properties.items():
+            _collect_unsupported(sub, f"{path}.properties.{name}", problems)
+    items = schema.get("items")
+    if isinstance(items, dict):
+        _collect_unsupported(items, f"{path}.items", problems)
+    elif isinstance(items, list):
+        # 元组形式（draft-07 的 items: [...]）校验器不支持——报出来，别当没看见
+        problems.append(f"{path}.items[]（数组形式不支持）")
+    additional = schema.get("additionalProperties")
+    if isinstance(additional, dict):
+        _collect_unsupported(additional, f"{path}.additionalProperties", problems)
 
 
 def validate_args(value: Any, schema: dict[str, Any]) -> list[str]:

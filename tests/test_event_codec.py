@@ -27,6 +27,13 @@ from meteor.types import (
     ErrorEvent,
     ModelAttemptEvent,
     ModelDegradedEvent,
+    SandboxDegradedEvent,
+    HookEvent,
+    McpServerEvent,
+    McpToolCallEvent,
+    AgentSpawnedEvent,
+    AgentFinishedEvent,
+    SkillLoadedEvent,
     SnapshotEvent,
     UndoEvent,
     HarnessMessageEvent,
@@ -190,15 +197,47 @@ def sample_events() -> list[BaseEvent]:
             agent_id="root", parent_id=None, seq=18, ts="2026-12-21T10:00:17+00:00",
             limit="max_cost", used=125, limit_value=100,
         ),
-        SnapshotEvent(
+        SandboxDegradedEvent(
             agent_id="root", parent_id=None, seq=19, ts="2026-12-21T10:00:18+00:00",
+            platform="linux", reason="非 macOS 平台（linux）：第 2 级沙箱只在 macOS Seatbelt 上实现",
+            level=1,
+        ),
+        SnapshotEvent(
+            agent_id="root", parent_id=None, seq=20, ts="2026-12-21T10:00:19+00:00",
             tool_call_id="c1", path=Path("/tmp/workspace/a.py"),
             ref="snap-a1b2", existed=True, bytes_before=128,
         ),
         UndoEvent(
-            agent_id="root", parent_id=None, seq=20, ts="2026-12-21T10:00:19+00:00",
+            agent_id="root", parent_id=None, seq=21, ts="2026-12-21T10:00:20+00:00",
             restored=(11, 12), skipped=(13,),
             paths=(Path("/tmp/workspace/a.py"),), reason="用户撤销",
+        ),
+        HookEvent(
+            agent_id="root", parent_id=None, seq=22, ts="2026-12-21T10:00:21+00:00",
+            point="permission", hook="no-write", kind="gate", outcome="deny",
+            reason="这个文件不许改", error="", duration_ms=3, tool_call_id="c1",
+        ),
+        SkillLoadedEvent(
+            agent_id="root", parent_id=None, seq=23, ts="2026-12-21T10:00:22+00:00",
+            name="writing-tests", bytes=2048, has_verification=True,
+        ),
+        McpServerEvent(
+            agent_id="root", parent_id=None, seq=24, ts="2026-12-21T10:00:23+00:00",
+            server="files", ok=True, tools=2, duration_ms=42,
+        ),
+        McpToolCallEvent(
+            agent_id="root", parent_id=None, seq=25, ts="2026-12-21T10:00:24+00:00",
+            server="files", tool="read_file", ok=False, error_kind="tool",
+            error="disk full", duration_ms=7,
+        ),
+        AgentSpawnedEvent(
+            agent_id="root", parent_id=None, seq=26, ts="2026-12-21T10:00:25+00:00",
+            child_id="child-a", child_name="child-a", depth=1, max_depth=2,
+            model="deepseek-chat",
+        ),
+        AgentFinishedEvent(
+            agent_id="child-a", parent_id="root", seq=27, ts="2026-12-21T10:00:26+00:00",
+            reason="completed",
         ),
     ]
 

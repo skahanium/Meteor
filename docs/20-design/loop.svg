@@ -84,6 +84,6 @@
     <text x="40" y="400" font-size="12" fill="#1a7f37" writing-mode="tb">下一轮</text>
 
     <rect x="60" y="784" width="800" height="44" rx="6" fill="#f6f8fa" stroke="#d0d7de"/>
-    <text x="80" y="811" font-size="12.5" fill="#1f2328">预留钩子点（M6）：⟦beforeRequest⟧ 装配后 · ⟦permission⟧ 工具管道内 · ⟦afterTurn⟧ 记账后</text>
+    <text x="80" y="811" font-size="12.5" fill="#1f2328">钩子点（M6-6 已落地）：⟦beforeRequest⟧ 装配后 · ⟦permission⟧ 工具管道内 · ⟦afterTurn⟧ 记账后</text>
   </g>
 </svg>

@@ -34,6 +34,8 @@ __all__ = [
     "BudgetLimit",
     "MarkKind",
     "MarkSource",
+    "InboxKind",
+    "InboxMessage",
     "SandboxMode",
     "WriteIsolation",
     "AgentStatus",
@@ -55,9 +57,14 @@ __all__ = [
     "MessageDone",
     "ModelStreamEvent",
     "Boundary",
+    "SandboxPolicy",
     "Budget",
     "AgentSpec",
     "AgentSnapshot",
+    "TreeNodeSnapshot",
+    "TreeSnapshot",
+    "AgentSpawnedEvent",
+    "AgentFinishedEvent",
     "BaseEvent",
     "TurnStartedEvent",
     "UserMessageEvent",
@@ -76,6 +83,14 @@ __all__ = [
     "SweepRequestedEvent",
     "ModelAttemptEvent",
     "ModelDegradedEvent",
+    "SandboxDegradedEvent",
+    "HookPoint",
+    "HookKind",
+    "HookPayload",
+    "HookEvent",
+    "SkillLoadedEvent",
+    "McpServerEvent",
+    "McpToolCallEvent",
     "BudgetExhaustedEvent",
     "SnapshotEvent",
     "UndoEvent",
@@ -100,13 +115,28 @@ PermissionVerdict = Literal["allow", "deny", "ask", "error"]
 #: 副作用种类。``reversible`` 留给 M5 的快照 / undo。
 SideEffectKind = Literal["file_write", "file_edit", "process_spawn"]
 #: 预算耗尽的原因分类（与 ``Budget`` 的字段 + 连续截断熔断对应）。
-BudgetLimit = Literal["max_steps", "max_tokens", "max_cost", "consecutive_truncations"]
+BudgetLimit = Literal[
+    "max_steps",
+    "max_tokens",
+    "max_cost",
+    "consecutive_truncations",
+    "tree_max_tokens",
+    "tree_max_cost",
+]
 #: 标记种类（ADR-0014 决定 1 的四类死内容）。
 MarkKind = Literal["superseded", "stale", "duplicate", "similar", "explicit"]
 #: 标记来源——**2×2 实验的第二个变量就靠它区分**（规则标记 vs 模型显式标记）。
 MarkSource = Literal["rule", "model"]
+#: 收件箱消息种类：用户的转向 / 子智能体的返回（M7-6）。
+InboxKind = Literal["steering", "child_return"]
 SandboxMode = Literal["read-only", "workspace-write", "danger-full-access"]
 WriteIsolation = Literal["private-dir", "git-worktree"]
+#: 钩子点（M6-6，对齐 ``docs/20-design/loop.svg`` 预留的三处）：
+#: ``before_request`` 装配后、发模型前；``permission`` 工具管道判定之后、执行之前；
+#: ``after_turn`` 记账后。**只有三个**——"钩子只在明确的几个点"（解耦地图第 4 条）。
+HookPoint = Literal["before_request", "permission", "after_turn"]
+#: 钩子类型：观察型（失效只记日志）与闸门型（失效即拒绝、只有"拒绝"这一种能力）。
+HookKind = Literal["observer", "gate"]
 AgentStatus = Literal["idle", "running", "waiting_approval", "completed", "cancelled", "error"]
 
 
@@ -162,6 +192,23 @@ class ToolResultBlock:
 
 
 ContentBlock = TextBlock | ReasoningBlock | ToolCallBlock | ToolResultBlock
+
+
+@dataclass(frozen=True)
+class InboxMessage:
+    """一条进入智能体收件箱的消息（M7-6）。
+
+    收件箱是**非持久**的运行期队列：``AgentHandle.inbox`` 里的消息在循环的合适节点
+    由 ``agent/steering.py::drain_steering`` 取出，再以日志事件进入该智能体的当前轮
+    （转向消息 → ``UserMessageEvent``；子智能体返回 → ``HarnessMessageEvent``）。
+
+    * ``steering``：用户的转向输入（智能体正在干活时又输入的话，插进**当前这一轮**）；
+    * ``child_return``：子智能体的返回（``source_id`` 是子智能体 id），只进父的上下文。
+    """
+
+    kind: InboxKind
+    text: str
+    source_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -403,6 +450,58 @@ class Boundary:
 
 
 @dataclass(frozen=True)
+class SandboxPolicy:
+    """一次子进程沙箱策略（**纯数据、零行为**）。
+
+    放在词汇表里而不是 ``sandbox/``：``Boundary`` / ``SandboxMode`` 已经在
+    ``types.py``，它是同族词汇；而 ``tools`` / ``agent`` / ``app`` 三层都要读它，
+    放这里就不必让这三层都依赖 ``sandbox/``。生成它的 ``sandbox/policy.py``
+    依赖 ``types`` + ``permission``，方向仍然向下。
+
+    **根必须是解析后的真实路径**——M6-1 实测 Seatbelt 的 ``subpath`` 按解析后的路径
+    匹配：放行 ``/tmp/...`` 无效，必须写 ``/private/tmp/...``；``/var/folders`` 同理。
+    归一化（realpath + macOS 上的大小写折叠）由生成方负责，本类只承载数据。
+
+    **谁生成它**：判定结论 + ``Boundary``，不是工具自报——判定管"这次操作该不该做"，
+    沙箱管"这个进程实际上能碰什么"（能力边界第二节）。
+    """
+
+    readable_roots: tuple[Path, ...] = ()
+    writable_roots: tuple[Path, ...] = ()
+    denied_roots: tuple[Path, ...] = ()
+    allowed_hosts: tuple[str, ...] = ()
+    #: 允许派生与执行进程。M6-1 实测：``process-exec`` 与 ``process-fork`` 必须一起放行
+    #: ——少了 fork，连 ``echo a | tr`` 都会失败（M6-3 渲染 profile 时成对处理）。
+    allow_process_exec: bool = True
+
+
+@dataclass(frozen=True)
+class HookPayload:
+    """一次钩子调用看到的上下文——**只给事实，不给能力**（M6-6）。
+
+    钩子拿不到判定器、审批器、日志或工具注册表：它能做的只有"看完事实后拒绝"。
+    三个点各填各的字段（见 ``HookPoint``），其余留默认值。
+    """
+
+    agent_id: str
+    point: HookPoint
+    turn_id: str = ""
+    step: int = 0
+    #: ``permission`` 点：这次工具调用的身份与判定给出的具体值。
+    tool_call_id: str = ""
+    tool_name: str = ""
+    action: AccessAction = "unknown"
+    #: 判定是否已经由人批准过具体值（``ask`` 获批后为真）。
+    approved: bool = False
+    targets: tuple[str, ...] = ()
+    #: ``bash`` 的完整命令文本（只有工具参数里有 ``command`` 时才有）。
+    command: str | None = None
+    #: ``after_turn`` 点：这一轮怎么结束的。
+    finish_reason: str = ""
+    steps: int = 0
+
+
+@dataclass(frozen=True)
 class Budget:
     """一个智能体的执行预算上限。
 
@@ -433,7 +532,11 @@ class AgentSpec:
 
 @dataclass(frozen=True)
 class AgentSnapshot:
-    """智能体当前运行状态快照（ADR-0011 要求 3：供前端启动或重连时拿到全貌）。"""
+    """智能体当前运行状态快照（ADR-0011 要求 3：供前端启动或重连时拿到全貌）。
+
+    **单节点**语义（M7-3 明确不改）：它描述**一个**智能体。整棵树的状态看
+    ``TreeSnapshot``（由多个 ``AgentSnapshot`` 聚合出来，不另算一套事实）。
+    """
 
     agent_id: str
     parent_id: str | None
@@ -442,6 +545,29 @@ class AgentSnapshot:
     step: int
     usage: Usage
     active_tool_calls: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class TreeNodeSnapshot:
+    """树级快照里的一个节点（M7-3）：单节点快照 + 树位置 + 每节点预算。"""
+
+    agent: AgentSnapshot
+    depth: int = 0
+    children: tuple[str, ...] = ()
+    budget: Budget = field(default_factory=Budget)
+
+
+@dataclass(frozen=True)
+class TreeSnapshot:
+    """整棵智能体树的当前状态快照（ADR-0011 要求 3；M7-3）。
+
+    ``nodes`` 按树的**先序遍历**（根在前、子节点跟在各自父节点之后）——父子的相对次序
+    由列表确定，两份快照的逐字段比较也确定。每棵树共享一个日志，根是唯一持有会话身份、
+    日志文件与关闭责任的那一个。
+    """
+
+    root_id: str
+    nodes: tuple[TreeNodeSnapshot, ...] = ()
 
 
 # --------------------------------------------------------------------------- #
@@ -756,6 +882,112 @@ class ModelDegradedEvent(BaseEvent):
 
 
 @dataclass(frozen=True, kw_only=True)
+class SandboxDegradedEvent(BaseEvent):
+    """沙箱能力探测失败、退回第 1 级（M6-2）。
+
+    **降级不是错误**：会话照常进行，但必须留痕。ADR-0007 的代价第三条点名的失败
+    模式正是"以为有沙箱其实没有"——横幅说明之外，日志里也要查得到。
+
+    ``platform`` 是探测时的平台标识，``reason`` 是**人可读**的降级原因
+    （"找不到 sandbox-exec" / "自检失败" / "探测抛异常：…"），``level`` 是降级后
+    实际生效的拦截级别。
+
+    本事件**不投影进模型上下文**。
+    """
+
+    event_type: ClassVar[str] = "sandbox_degraded"
+
+    platform: str
+    reason: str
+    level: int
+
+
+@dataclass(frozen=True, kw_only=True)
+class HookEvent(BaseEvent):
+    """一个钩子在一个点上的结论（M6-6）。
+
+    ``outcome`` 是 ``pass`` / ``deny`` / ``error``：钩子自己只返回 ``HookOutcome``，
+    ``error`` 由注册表在钩子失效（异常 / 超时 / 返回格式错误）时写入。
+    ``kind`` 说明它是观察型还是闸门型——闸门型的 ``deny`` 会拦下这次操作，
+    观察型的 ``deny`` 不影响执行（观察型没有拒绝能力）。
+
+    本事件**不投影进模型上下文**：钩子的决策只进日志，恢复 / 分叉不重放钩子。
+    """
+
+    event_type: ClassVar[str] = "hook"
+
+    point: HookPoint
+    hook: str
+    kind: HookKind
+    outcome: str
+    reason: str = ""
+    error: str = ""
+    duration_ms: int = 0
+    tool_call_id: str = ""
+
+
+@dataclass(frozen=True, kw_only=True)
+class SkillLoadedEvent(BaseEvent):
+    """一次技能全文加载（M6-8）。
+
+    ``bytes`` 是全文的**字节**数（字符数会误导——落盘与截断按字节算）；
+    ``has_verification`` 装载后恒为真（缺"怎么验证做对了"一节的技能根本装不进来），
+    字段留着是为了让日志自解释：读到一条 ``has_verification=false``，
+    就说明装载规则被绕过了。
+
+    本事件**不投影进模型上下文**：全文以**工具结果**的形式进上下文，
+    因此可被 M4 的标记 / 清扫管理（这是"全文按需加载"相对"注入系统提示"的全部理由）。
+    """
+
+    event_type: ClassVar[str] = "skill_loaded"
+
+    name: str
+    bytes: int
+    has_verification: bool = True
+
+
+@dataclass(frozen=True, kw_only=True)
+class McpServerEvent(BaseEvent):
+    """一个 MCP 服务器的连接结果（M6-12）。
+
+    ``ok=False`` 时带 ``error``——连接失败**不是**致命错误：会话照常继续，
+    只是那台服务器的工具没注册进来（与沙箱降级同款：如实记录、不静默）。
+    ``tools`` 是实际注册进工具表的工具数（收窄之后）。
+
+    本事件**不投影进模型上下文**。
+    """
+
+    event_type: ClassVar[str] = "mcp_server"
+
+    server: str
+    ok: bool
+    tools: int = 0
+    error: str = ""
+    duration_ms: int = 0
+
+
+@dataclass(frozen=True, kw_only=True)
+class McpToolCallEvent(BaseEvent):
+    """一次 MCP 工具调用（M6-12）。
+
+    ``ok=False`` 时 ``error`` 写原因、``error_kind`` 标类别——
+    与 ``mcp.errors`` 的四个子类对应：``protocol``（协议错）/ ``tool``（工具执行错误）/
+    ``timeout``（超时）/ ``crashed``（服务器崩溃）/ ``cancelled``（取消）。
+
+    本事件**不投影进模型上下文**：工具结果本身已经进了（成功是结果、失败是错误结果）。
+    """
+
+    event_type: ClassVar[str] = "mcp_tool_call"
+
+    server: str
+    tool: str
+    ok: bool
+    error_kind: str = ""
+    error: str = ""
+    duration_ms: int = 0
+
+
+@dataclass(frozen=True, kw_only=True)
 class BudgetExhaustedEvent(BaseEvent):
     """预算触顶导致本轮停止（M5-6）。
 
@@ -825,6 +1057,47 @@ class UndoEvent(BaseEvent):
 
 
 @dataclass(frozen=True, kw_only=True)
+class AgentSpawnedEvent(BaseEvent):
+    """一个子智能体被派生（M7-3）。
+
+    **记在父的事件流上**还是子的事件流上？——记在**父的日志**里（``agent_id=父``，
+    ``parent_id=父的父``，``child_id`` 是派生出的那个节点）。这样"谁派生了谁"从一条
+    事件就读得出来，不依赖再扫一遍子智能体的事件。
+    子智能体的第一条事件是它自己的 turn/消息，那时它已经存在。
+
+    ``depth`` 是子节点在树里的深度（根为 0）；``max_depth`` 是**生效的**深度上限
+    （= 子 spec 的 ``max_depth``），供审计与前端显示。
+
+    「谁记这条事件」：``agent/tree.py`` 的 ``spawn_child``。
+    本事件**不投影进模型上下文**。
+    """
+
+    event_type: ClassVar[str] = "agent_spawned"
+
+    child_id: str
+    child_name: str = ""
+    depth: int = 0
+    max_depth: int = 3
+    model: str = ""
+
+
+@dataclass(frozen=True, kw_only=True)
+class AgentFinishedEvent(BaseEvent):
+    """一个子智能体结束（M7-3）。
+
+    ``reason`` 是结束原因（``completed`` / ``cancelled`` / ``error``）。
+    记在**子智能体自己的事件流上**（``agent_id=子``，``parent_id=它的父``）——
+    结束是它自己的事；父从自己的日志里也能看到"它派生了谁、回了什么"。
+
+    本事件**不投影进模型上下文**。
+    """
+
+    event_type: ClassVar[str] = "agent_finished"
+
+    reason: str = "completed"
+
+
+@dataclass(frozen=True, kw_only=True)
 class TextDeltaEvent(BaseEvent):
     """前端实时渲染用的文本增量事件（不落持久化日志）。"""
 
@@ -859,9 +1132,16 @@ LogEvent = (
     | SweepRequestedEvent
     | ModelAttemptEvent
     | ModelDegradedEvent
+    | SandboxDegradedEvent
+    | HookEvent
+    | SkillLoadedEvent
+    | McpServerEvent
+    | McpToolCallEvent
     | BudgetExhaustedEvent
     | SnapshotEvent
     | UndoEvent
+    | AgentSpawnedEvent
+    | AgentFinishedEvent
 )
 
 #: 核心发往前端的全部事件联合类型（持久化事件 + 流式增量事件）。
@@ -1034,9 +1314,16 @@ EVENT_REGISTRY: dict[str, type[LogEvent]] = {
         SweepRequestedEvent,
         ModelAttemptEvent,
         ModelDegradedEvent,
+        SandboxDegradedEvent,
+        HookEvent,
+        SkillLoadedEvent,
+        McpServerEvent,
+        McpToolCallEvent,
         BudgetExhaustedEvent,
         SnapshotEvent,
         UndoEvent,
+        AgentSpawnedEvent,
+        AgentFinishedEvent,
     )
 }
 
@@ -1202,12 +1489,51 @@ def event_from_dict(row: Any) -> LogEvent:
         kwargs["to_model"] = _require_str(row, "to_model", raw_type)
         kwargs["reason"] = _require_str(row, "reason", raw_type)
         kwargs["attempts"] = _require_int(row, "attempts", raw_type)
+    elif cls is SandboxDegradedEvent:
+        kwargs["platform"] = _require_str(row, "platform", raw_type)
+        kwargs["reason"] = _require_str(row, "reason", raw_type)
+        kwargs["level"] = _require_int(row, "level", raw_type)
+    elif cls is HookEvent:
+        kwargs["point"] = _require_choice(
+            row, "point", raw_type, ("before_request", "permission", "after_turn")
+        )
+        kwargs["hook"] = _require_str(row, "hook", raw_type)
+        kwargs["kind"] = _require_choice(row, "kind", raw_type, ("observer", "gate"))
+        kwargs["outcome"] = _require_choice(row, "outcome", raw_type, ("pass", "deny", "error"))
+        kwargs["reason"] = _optional_str(row, "reason", raw_type, "")
+        kwargs["error"] = _optional_str(row, "error", raw_type, "")
+        kwargs["duration_ms"] = _require_int(row, "duration_ms", raw_type)
+        kwargs["tool_call_id"] = _optional_str(row, "tool_call_id", raw_type, "")
+    elif cls is SkillLoadedEvent:
+        kwargs["name"] = _require_str(row, "name", raw_type)
+        kwargs["bytes"] = _require_int(row, "bytes", raw_type)
+        kwargs["has_verification"] = _require_bool(row, "has_verification", raw_type)
+    elif cls is McpServerEvent:
+        kwargs["server"] = _require_str(row, "server", raw_type)
+        kwargs["ok"] = _require_bool(row, "ok", raw_type)
+        kwargs["tools"] = _optional_int(row, "tools", raw_type, 0)
+        kwargs["error"] = _optional_str(row, "error", raw_type, "")
+        kwargs["duration_ms"] = _optional_int(row, "duration_ms", raw_type, 0)
+    elif cls is McpToolCallEvent:
+        kwargs["server"] = _require_str(row, "server", raw_type)
+        kwargs["tool"] = _require_str(row, "tool", raw_type)
+        kwargs["ok"] = _require_bool(row, "ok", raw_type)
+        kwargs["error_kind"] = _optional_str(row, "error_kind", raw_type, "")
+        kwargs["error"] = _optional_str(row, "error", raw_type, "")
+        kwargs["duration_ms"] = _optional_int(row, "duration_ms", raw_type, 0)
     elif cls is BudgetExhaustedEvent:
         kwargs["limit"] = _require_choice(
             row,
             "limit",
             raw_type,
-            ("max_steps", "max_tokens", "max_cost", "consecutive_truncations"),
+            (
+                "max_steps",
+                "max_tokens",
+                "max_cost",
+                "consecutive_truncations",
+                "tree_max_tokens",
+                "tree_max_cost",
+            ),
         )
         kwargs["used"] = _require_int(row, "used", raw_type)
         kwargs["limit_value"] = _require_int(row, "limit_value", raw_type)
@@ -1224,6 +1550,15 @@ def event_from_dict(row: Any) -> LogEvent:
         kwargs["reason"] = _require_str(row, "reason", raw_type)
         if "skip_reasons" in row:
             kwargs["skip_reasons"] = _require_str_tuple(row, "skip_reasons", raw_type)
+
+    elif cls is AgentSpawnedEvent:
+        kwargs["child_id"] = _require_str(row, "child_id", raw_type)
+        kwargs["child_name"] = _optional_str(row, "child_name", raw_type, "")
+        kwargs["depth"] = _optional_int(row, "depth", raw_type, 0)
+        kwargs["max_depth"] = _optional_int(row, "max_depth", raw_type, 3)
+        kwargs["model"] = _optional_str(row, "model", raw_type, "")
+    elif cls is AgentFinishedEvent:
+        kwargs["reason"] = _optional_str(row, "reason", raw_type, "completed")
 
     # 未知的多余字段直接报错：日志格式是严格契约，悄悄丢弃等于伪造历史。
     known_fields = {item.name for item in fields(cls)}
