@@ -128,7 +128,7 @@ Meteor/
 pdm run pytest -v tests/test_architecture_guard.py
 ```
 
-它目前有 **29 条**，检查这些事：各层只向下依赖（`types` / `cancel` 不导入任何内部模块，
+它目前有 **31 条**，检查这些事：各层只向下依赖（`types` / `cancel` 不导入任何内部模块，
 `model` / `tools` / `context` 互不越权，`agent` 不依赖 `app`）、
 **`context/` 与 `tools/` 互不依赖**（路径信息从事件 metadata 读，记账走 `ToolContext`）、
 **压缩逻辑不得出现在 `loop.py`**（标记 / 清扫 / 活锁只在装配器里）、
@@ -150,7 +150,13 @@ pdm run pytest -v tests/test_architecture_guard.py
 （只做 stdio）、且 `tools/` 不依赖 `mcp/`**（适配在 `mcp/`，管道里没有 MCP 特殊分支）、
 **M7 的 `agent/{delegate,steering,inheritance}.py` 不依赖 `app/` / `testing/`**
 （`delegate` 走 `spawn_inherited_child`、不绕过收窄器；`steering` 不自己算压缩，
-压缩决策留在 `CompactingAssembler`）。
+压缩决策留在 `CompactingAssembler`）、
+**M7-7 写隔离不在提示里靠自觉**（`agent/private_dirs.py` 只依赖 `permission.paths`；
+判定器与沙箱策略都真的读 `boundary.write_root`；私有目录容器被符号链接占用时拒绝）、
+**M7-8 工程档（git worktree）的安全约束**（`agent/worktrees.py` 只依赖 `permission.paths`；
+创建用 `add -b` 基于 `HEAD`、合并走 `add -N` + `diff --binary` + `apply`，
+不得出现 cherry-pick / 朴素拷贝；回收顺序 `unlock` → `prune` → `branch -D`；
+容器被符号链接占用时拒绝）。
 
 
 ## 代码风格

@@ -459,3 +459,99 @@ def test_delegate_and_steering_stay_in_agent_layer_and_use_the_right_seams() -> 
         assert forbidden not in steering_source, (
             f"agent/steering.py 不应自己算压缩逻辑：{forbidden}（留给 CompactingAssembler）"
         )
+
+
+def test_private_write_isolation_never_lives_in_prompt_or_escapes_the_workspace() -> None:
+    """M7-7：默认档写隔离靠判定 + 沙箱执行，不是写进系统提示的约定。
+
+    * 私有目录模块 ``agent/private_dirs.py`` 不依赖前端 / 测试基座（``agent/`` 的通用方向规则）；
+    * 私有目录创建在工作区内 ``.meteor/agents/``，但不是宪法层——它由判定器
+      ``write_root`` 收窄写范围、由沙箱策略把可写根收成私有目录，**两处都得真的读
+      ``boundary.write_root``**（只写在系统提示里等于没有边界）；
+    * ``prepare_private_dir`` 不得无条件跟随符号链接容器（``_check_container`` 的拒绝必须存在）。
+    """
+    private_imports = _meteor_imports(Path("src/meteor/agent/private_dirs.py"))
+    for mod in private_imports:
+        assert not (mod == "meteor.app" or mod.startswith("meteor.app.")), (
+            f"架构分层违规：agent/private_dirs.py 不应导入前端 {mod}"
+        )
+        assert not (mod == "meteor.testing" or mod.startswith("meteor.testing.")), (
+            f"架构分层违规：agent/private_dirs.py 不应导入测试基座 {mod}"
+        )
+    assert private_imports <= {"meteor.permission.paths"}, (
+        "agent/private_dirs.py 只应依赖路径判定（permission.paths），"
+        f"实际：{sorted(private_imports)}"
+    )
+
+    engine_source = Path("src/meteor/permission/engine.py").read_text(encoding="utf-8")
+    policy_source = Path("src/meteor/sandbox/policy.py").read_text(encoding="utf-8")
+    assert "write_root" in engine_source and "_write_root" in engine_source, (
+        "判定器必须真的读 boundary.write_root 才能执行写隔离"
+    )
+    assert "write_root" in policy_source, (
+        "沙箱策略必须把可写根收窄到 boundary.write_root（bash 也写不了主工作区）"
+    )
+
+    private_source = Path("src/meteor/agent/private_dirs.py").read_text(encoding="utf-8")
+    assert "_check_container" in private_source and "is_symlink" in private_source, (
+        "私有目录容器被符号链接占用时必须拒绝（否则写隔离目录会指到工作区外）"
+    )
+    from meteor.agent.private_dirs import PRIVATE_AGENTS_DIR
+
+    assert not PRIVATE_AGENTS_DIR.is_absolute(), (
+        "私有目录是工作区内的相对约定目录（.meteor/agents），不是工作区外的宪法层"
+    )
+    assert PRIVATE_AGENTS_DIR.parts == (".meteor", "agents")
+    assert "constitutional" not in private_source, (
+        "私有目录不是宪法层——它靠 write_root 判定 + 沙箱策略约束，"
+        "宪法层仍是工作区之外、模型永远碰不到的那批目录"
+    )
+
+
+def test_engineering_write_isolation_uses_git_worktree_safely_and_stays_in_agent_layer() -> None:
+    """M7-8：工程档（git worktree）靠显式命令与回收顺序执行，不走拷贝 / cherry-pick。
+
+    * ``agent/worktrees.py`` 只依赖标准库与 ``permission.paths``（不依赖前端 / 测试基座）；
+    * 创建必须用 ``-b`` 且基于 ``HEAD``（``worktree add -b … HEAD``），不自动 stash；
+    * 合并必须走 ``add -N`` + ``diff --binary`` + ``apply``，不得出现朴素拷贝 / cherry-pick；
+    * 回收顺序是 ``unlock`` → ``prune`` → ``branch -D``（元数据还在时删分支会失败）；
+    * ``worktrees`` 是工作区内 ``.meteor/worktrees`` 相对约定，容器被符号链接占用时拒绝。
+    """
+    worktree_path = Path("src/meteor/agent/worktrees.py")
+    imports = _meteor_imports(worktree_path)
+    for mod in imports:
+        assert not (mod == "meteor.app" or mod.startswith("meteor.app.")), (
+            f"架构分层违规：agent/worktrees.py 不应导入前端 {mod}"
+        )
+        assert not (mod == "meteor.testing" or mod.startswith("meteor.testing.")), (
+            f"架构分层违规：agent/worktrees.py 不应导入测试基座 {mod}"
+        )
+    assert imports <= {"meteor.permission.paths"}, (
+        "agent/worktrees.py 只应依赖路径判定（permission.paths），"
+        f"实际：{sorted(imports)}"
+    )
+
+    source = worktree_path.read_text(encoding="utf-8")
+    assert '"worktree", "add", "-b"' in source, "创建必须带 -b 且基于 HEAD"
+    assert '"add", "-N"' in source, "新文件必须 add -N 才能进 diff"
+    assert '"diff", "--binary"' in source, "补丁必须带 --binary（否则二进制丢且整批失败）"
+    assert '"apply"' in source, "合并唯一路是在主工作区 git apply"
+    assert "cherry-pick" not in source and "copy2" not in source and "shutil.copy" not in source, (
+        "工程档合并不得用 cherry-pick 或朴素拷贝"
+    )
+    assert '"unlock"' in source and '"prune"' in source and '"branch", "-D"' in source, (
+        "回收必须是 unlock → prune → branch -D（顺序敏感）"
+    )
+    assert 'WORKTREES_DIR = Path(".meteor") / "worktrees"' in source
+    assert "WORKTREES_DIR.parts == (\".meteor\", \"worktrees\")" or (
+        'WORKTREES_DIR = Path(".meteor") / "worktrees"' in source
+    )
+    from meteor.agent.worktrees import WORKTREES_DIR
+
+    assert not WORKTREES_DIR.is_absolute()
+    assert WORKTREES_DIR.parts == (".meteor", "worktrees")
+    assert "is_symlink" in source, "容器 / 目标被符号链接占用时必须拒绝（否则 worktree 会指到工作区外）"
+
+    tool_source = Path("src/meteor/agent/worktree_tool.py").read_text(encoding="utf-8")
+    assert "merge_worktree" in tool_source and "WorktreeEvent" in tool_source
+    assert "git commit" not in tool_source
