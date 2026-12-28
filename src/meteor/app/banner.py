@@ -44,22 +44,36 @@ _MODE_LABELS = {
     "danger-full-access": "danger-full-access（跳过路径判定；宪法层仍然拒绝）",
 }
 _READONLY_ENFORCED = "read-only（写一律拒绝；只读由操作系统沙箱强制，bash 不再逐条询问）"
+_READONLY_ENFORCED_ISOLATION = "read-only（写一律拒绝；只读由隔离环境强制，bash 不再逐条询问）"
+#: 沙箱未接线时第 3 级的如实说明（没有隔离环境就必须说清楚）。
+_ISOLATION_UNWIRED = "第 3 级（隔离环境）：接口已留、尚未实装——本次会话没有隔离环境"
+
+
+def _level_of(sandbox: SandboxStatus | None) -> int:
+    """实际生效的级别——拿不到就按第 1 级（保守，不谎称有强制者）。"""
+    level = getattr(sandbox, "level", 1)
+    return level if isinstance(level, int) and not isinstance(level, bool) else 1
 
 
 def _mode_label(mode: str, sandbox: SandboxStatus | None) -> str:
-    """档位文案——``read-only`` 在第 2 级生效时换一句，两种都不撒谎。"""
-    if mode == "read-only" and sandbox is not None and sandbox.level == 2:
-        return _READONLY_ENFORCED
+    """档位文案——``read-only`` 在第 2 级及以上生效时换一句，两种都不撒谎。"""
+    if mode == "read-only" and _level_of(sandbox) >= 2:
+        return _READONLY_ENFORCED_ISOLATION if _level_of(sandbox) >= 3 else _READONLY_ENFORCED
     return _MODE_LABELS.get(mode, escape_markup(mode))
 
 
 def _level_line(sandbox: SandboxStatus | None) -> str:
-    """渲染拦截级别那一行——两种文案，都不撒谎。"""
+    """渲染拦截级别那一行——三种文案，都不撒谎。"""
     if sandbox is None:
         # 沙箱未接线：既不能说有沙箱，也不能说"探测失败"。
         return (
             "[dim]拦截级别：第 1 级（收窄 + 判定）——沙箱未接线，"
             "bash 子进程仍以你的身份运行，能读 ~/.ssh 等文件。[/dim]"
+        )
+    if sandbox.level >= 3:
+        return (
+            f"[dim]拦截级别：第 3 级（隔离环境生效）——{escape_markup(sandbox.reason)}。"
+            "bash 子进程在隔离环境里运行，越界做不到。[/dim]"
         )
     if sandbox.level == 2:
         return (
@@ -71,6 +85,12 @@ def _level_line(sandbox: SandboxStatus | None) -> str:
         f"{escape_markup(sandbox.reason)}。"
         "bash 子进程仍以你的身份运行，能读 ~/.ssh 等文件。[/dim]"
     )
+
+
+def _isolation_line(sandbox: SandboxStatus | None) -> str:
+    """第 3 级（隔离环境）那一行——**未实装就必须说清楚**，不能让人以为有隔离环境。"""
+    note = _ISOLATION_UNWIRED if sandbox is None else sandbox.isolation_note
+    return f"[dim]{escape_markup(note)}[/dim]"
 
 
 def permission_banner_lines(
@@ -85,6 +105,7 @@ def permission_banner_lines(
     mode = boundary.mode
     lines = [
         _level_line(sandbox),
+        _isolation_line(sandbox),
         f"[dim]当前档位：{_mode_label(mode, sandbox)}[/dim]",
     ]
     if mode == "danger-full-access":

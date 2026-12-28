@@ -67,6 +67,8 @@ __all__ = [
     "AgentSpawnedEvent",
     "AgentFinishedEvent",
     "WorktreeEvent",
+    "ToolRegisteredEvent",
+    "ToolRemovedEvent",
     "BaseEvent",
     "TurnStartedEvent",
     "UserMessageEvent",
@@ -936,14 +938,19 @@ class ModelDegradedEvent(BaseEvent):
 
 @dataclass(frozen=True, kw_only=True)
 class SandboxDegradedEvent(BaseEvent):
-    """沙箱能力探测失败、退回第 1 级（M6-2）。
+    """生效的拦截级别**低于要求的级别**（M6-2；M7-14 扩展）。
 
     **降级不是错误**：会话照常进行，但必须留痕。ADR-0007 的代价第三条点名的失败
     模式正是"以为有沙箱其实没有"——横幅说明之外，日志里也要查得到。
 
+    M6-2 起：生效级别是第 1 级（没有操作系统强制）时记一条。
+    M7-14 起：**要求**第 3 级隔离环境（``require_isolation=True``）而拿不到时也记一条
+    （此时 ``level`` 可以是 2）。默认会话不要求隔离环境，所以"第 3 级未实装"本身
+    不记事件——记了就是谎报。
+
     ``platform`` 是探测时的平台标识，``reason`` 是**人可读**的降级原因
-    （"找不到 sandbox-exec" / "自检失败" / "探测抛异常：…"），``level`` 是降级后
-    实际生效的拦截级别。
+    （"找不到 sandbox-exec" / "自检失败" / "探测抛异常：…"；要求第 3 级时同时写明
+    第 3 级为什么没生效与实际生效的是什么），``level`` 是降级后实际生效的拦截级别。
 
     本事件**不投影进模型上下文**。
     """
@@ -1175,6 +1182,50 @@ class WorktreeEvent(BaseEvent):
 
 
 @dataclass(frozen=True, kw_only=True)
+class ToolRegisteredEvent(BaseEvent):
+    """一个自造工具（L2）注册成功（M7-13 / ADR-0026）。
+
+    记在**注册它的智能体**自己的事件流上：``agent_id`` 就是作用域的拥有者——
+    该工具只有它与它的后代能用（兄弟节点看不到）。``parameters`` 是注册时交的
+    JSON Schema、``command`` 是命令模板，两者原样落账：审计要能回答
+    "这个工具当时被注册成什么样"，而不是只看现在的注册表。
+
+    ``tool_count`` 是注册后**该智能体**工具表里的工具数——说明书前缀变长的幅度
+    （注册 / 摘除都会打掉一次前缀缓存，原则 4 要求改写要算账）。
+
+    本事件**不投影进模型上下文**：模型通过 ``register_tool`` 的工具结果知道结果。
+    """
+
+    event_type: ClassVar[str] = "tool_registered"
+
+    tool_name: str
+    description: str
+    parameters: dict[str, Any]
+    command: str
+    tool_count: int = 0
+
+
+@dataclass(frozen=True, kw_only=True)
+class ToolRemovedEvent(BaseEvent):
+    """一个自造工具（L2）被摘除（M7-13 / ADR-0026）。
+
+    只在**拥有者自己的 turn 边界**发生（``reason="idle"``：连续 ``idle_turns`` 轮没被
+    调用；轮次计数整棵树共享，但别的智能体的轮次不会摘它的工具）。摘除**按对象身份**
+    移除（不会误删后代表里同名的别的工具），其余项的相对顺序不变——**不保证被摘的一定
+    在尾部**。记在**拥有者**的事件流上，``tool_count`` 是摘除后拥有者工具表里的工具数。
+
+    本事件**不投影进模型上下文**——工具消失会在下一次请求里体现为"工具不在表里"。
+    """
+
+    event_type: ClassVar[str] = "tool_removed"
+
+    tool_name: str
+    reason: str = "idle"
+    idle_turns: int = 0
+    tool_count: int = 0
+
+
+@dataclass(frozen=True, kw_only=True)
 class TextDeltaEvent(BaseEvent):
     """前端实时渲染用的文本增量事件（不落持久化日志）。"""
 
@@ -1222,6 +1273,8 @@ LogEvent = (
     | AgentSpawnedEvent
     | AgentFinishedEvent
     | WorktreeEvent
+    | ToolRegisteredEvent
+    | ToolRemovedEvent
 )
 
 #: 核心发往前端的全部事件联合类型（持久化事件 + 流式增量事件）。
@@ -1407,6 +1460,8 @@ EVENT_REGISTRY: dict[str, type[LogEvent]] = {
         AgentSpawnedEvent,
         AgentFinishedEvent,
         WorktreeEvent,
+        ToolRegisteredEvent,
+        ToolRemovedEvent,
     )
 }
 
@@ -1668,6 +1723,23 @@ def event_from_dict(row: Any) -> LogEvent:
         kwargs["branch"] = _optional_str(row, "branch", raw_type, "")
         kwargs["files"] = _require_str_tuple(row, "files", raw_type) if "files" in row else ()
         kwargs["reason"] = _optional_str(row, "reason", raw_type, "")
+    elif cls is ToolRegisteredEvent:
+        kwargs["tool_name"] = _require_str(row, "tool_name", raw_type)
+        kwargs["description"] = _require_str(row, "description", raw_type)
+        parameters = row.get("parameters")
+        if not isinstance(parameters, dict):
+            raise ValueError(
+                f"事件 {raw_type!r} 的字段 'parameters' 必须是 JSON 对象，"
+                + f"实际为 {type(parameters).__name__}"
+            )
+        kwargs["parameters"] = parameters
+        kwargs["command"] = _require_str(row, "command", raw_type)
+        kwargs["tool_count"] = _optional_int(row, "tool_count", raw_type, 0)
+    elif cls is ToolRemovedEvent:
+        kwargs["tool_name"] = _require_str(row, "tool_name", raw_type)
+        kwargs["reason"] = _optional_str(row, "reason", raw_type, "idle")
+        kwargs["idle_turns"] = _optional_int(row, "idle_turns", raw_type, 0)
+        kwargs["tool_count"] = _optional_int(row, "tool_count", raw_type, 0)
 
     # 未知的多余字段直接报错：日志格式是严格契约，悄悄丢弃等于伪造历史。
     known_fields = {item.name for item in fields(cls)}

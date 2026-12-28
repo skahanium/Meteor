@@ -44,7 +44,7 @@
 | `tools/` | 工具定义 + 执行管道：校验 → 权限 → 沙箱策略 → 闸门型钩子 → 执行 → 截断 → 记录；内置最小原语；`snapshot.py` 写前快照存储（M5-9）；`skill.py` 按需加载技能全文（M6-8） | M1 起（M5 快照，M6-3 沙箱接线、M6-6 钩子点、M6-8 技能） |
 | `permission/` | 进程内判定器 + 规则集（allow / deny）+ 审批协议，失效即拒绝（**已落地**）；`paths.py` 的包含判定在 macOS 上按大小写不敏感比较；`readonly_roots` 只读根（M6-8 技能目录：边界内可读、写一律 deny） | M3 起（M5 修正路径比较，M6-5 `readonly_enforced`，M6-8 只读根） |
 | （第 1 级收窄）`tools/shell.py` | 轻层跨平台 Shell 提供者：窄模式只放行只读管道命令；`apply_sandbox` 是 argv 包装接缝（有沙箱且有策略时包一层） | M3 起（M6-3 接第 2 级） |
-| `sandbox/` | 第 2 级操作系统沙箱：`SandboxProvider` 协议、能力探测（永不抛异常）与降级、策略生成（纯函数）、macOS Seatbelt profile 渲染与 argv 包装；宪法层目录在 profile 里 deny | M6-2 起（M6-3 Seatbelt，M6-4 逃逸矩阵） |
+| `sandbox/` | 第 2 级操作系统沙箱：`SandboxProvider` 协议、能力探测（永不抛异常）与降级、策略生成（纯函数）、macOS Seatbelt profile 渲染与 argv 包装；宪法层目录在 profile 里 deny；**第 3 级（隔离环境）接口**：`IsolationProvider` 协议 + 探测 + 3→2→1 降级链（未实装） | M6-2 起（M6-3 Seatbelt，M6-4 逃逸矩阵，M7-14 第 3 级接口） |
 | `hooks/` | 三个钩子点（`before_request` / `permission` / `after_turn`）、观察型 / 闸门型、**只有拒绝能力**、失效即拒绝；钩子跑在守护线程里（纯 CPU 死循环的超时才生效） | M6-6（M6-7 装载与线程化） |
 | `skills/` | 技能装载与格式校验：目录必须在工作区之外、`0o700`、必须含"怎么验证做对了"；只依赖路径规范化（数据层，不认识工具与循环） | M6-8 |
 | `mcp/` | MCP 客户端（只做 stdio、只做 tools）：JSON-RPC 帧、`server/discover` → `tools/list` → `tools/call`、取消 / 超时 / 崩溃检测、子进程传输（stderr 单独收、进程组清理）、工具适配（`mcp__<server>__<tool>`、默认 opaque、schema 关键字白名单） | M6-11（客户端内核）· M6-12（工具适配） |
@@ -259,7 +259,8 @@ src/meteor/
   sandbox/          第 2 级操作系统沙箱（M6-2 起）
     base.py         SandboxProvider 协议
     detect.py       能力探测（永不抛异常）
-    status.py       SandboxStatus：探测结论 + 实际生效的提供者
+    isolation.py    第 3 级（隔离环境）接口：provider 协议 + 探测（M7-14，未实装）
+    status.py       SandboxStatus：探测结论 + 实际生效的提供者（含 3→2→1 降级链）
     policy.py       策略生成（纯函数：可写根 / 宪法层 deny / 主机）
     seatbelt.py     macOS Seatbelt profile 渲染与 argv 包装
   hooks/            钩子契约（M6-6 / M6-7）

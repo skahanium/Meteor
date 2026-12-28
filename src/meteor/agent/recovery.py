@@ -33,6 +33,7 @@ from typing import Any, cast
 
 from meteor.agent.events import EventStream
 from meteor.agent.handle import AgentHandle
+from meteor.agent.self_built import strip_self_built
 from meteor.agent.tree import attach_child, effective_tree_budget
 from meteor.cancel import CancelToken
 from meteor.context.assembler import (
@@ -363,6 +364,10 @@ def rebuild_tree(
     handles: dict[str, AgentHandle] = {}
     if parent is not None:
         handles[parent.id] = parent
+    #: 自造工具（L2）不随日志重建：恢复 / 分叉出来的会话要重新注册（ADR-0026）。
+    #: 整棵树**共用这一张表**（恢复后的 wiring——技能、MCP 工具——要能传播到每个句柄）；
+    #: L2 的作用域靠注册时把共用同一张表的树外句柄拆成副本（self_built._detach_foreign）。
+    base_tools = strip_self_built(tools)
     derive_model = getattr(model, "with_agent", None)
     for current in order:
         parent_id = lineage.parent_of(current)
@@ -381,7 +386,7 @@ def rebuild_tree(
             id=current,
             spec=current_spec,
             model=model,
-            tools=tools,
+            tools=base_tools,
             parent_id=parent_handle.id if parent_handle is not None else parent_id,
             log=log,
             events=stream,

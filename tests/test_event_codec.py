@@ -34,6 +34,8 @@ from meteor.types import (
     AgentSpawnedEvent,
     AgentFinishedEvent,
     WorktreeEvent,
+    ToolRegisteredEvent,
+    ToolRemovedEvent,
     SkillLoadedEvent,
     SnapshotEvent,
     UndoEvent,
@@ -257,6 +259,23 @@ def sample_events() -> list[BaseEvent]:
             agent_id="root", parent_id=None, seq=28, ts="2026-12-21T10:00:27+00:00",
             action="created", child_id="child-a", path="/tmp/ws/.meteor/worktrees/child-a",
             branch="meteor/child-a", reason="工程档",
+        ),
+        ToolRegisteredEvent(
+            agent_id="root", parent_id=None, seq=29, ts="2026-12-21T10:00:28+00:00",
+            tool_name="count_lines",
+            description="统计一个文件的行数",
+            parameters={
+                "type": "object",
+                "properties": {"path": {"type": "string", "minLength": 1}},
+                "required": ["path"],
+                "additionalProperties": False,
+            },
+            command="wc -l {{path}}",
+            tool_count=10,
+        ),
+        ToolRemovedEvent(
+            agent_id="root", parent_id=None, seq=30, ts="2026-12-21T10:00:29+00:00",
+            tool_name="count_lines", reason="idle", idle_turns=6, tool_count=9,
         ),
     ]
 

@@ -54,9 +54,9 @@ async def run_agent(agent: AgentHandle, *, turn_id: str | None = None) -> RunRes
     agent.active_tool_calls = ()
     try:
         open_turn(agent, tid)  # 非根智能体在没有祖先 turn 开着时由父链托管续写（tree.py）
-        scoped_tools = agent.tools.narrow(agent.spec.allowed_tools)
-        tool_specs = scoped_tools.specs()
         while True:
+            scoped_tools = agent.tools.narrow(agent.spec.allowed_tools)  # 每步重取：L2 可能刚注册 / 被摘除
+            tool_specs = scoped_tools.specs()
             if agent.cancel.is_cancelled:
                 return await _finish(
                     agent, tid, "", "cancelled", turn_steps, turn_usage,

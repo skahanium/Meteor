@@ -24,8 +24,10 @@ from meteor.types import SandboxPolicy
 __all__ = ["NullSandboxProvider", "SandboxLevel", "SandboxProvider"]
 
 #: 拦截级别（ADR-0007 的"谁来强制"）。
-#: 1 = 收窄 + 判定，没有操作系统强制；2 = 操作系统沙箱生效。
-SandboxLevel = Literal[1, 2]
+#: 1 = 收窄 + 判定，没有操作系统强制；2 = 操作系统沙箱生效；
+#: 3 = **隔离环境**（容器 / 微虚拟机）——接口已留（``sandbox/isolation.py``），
+#:     本阶段**未实装**：探测到候选后端也只如实报告、不启用（ADR-0007 的"留接口，不自己实现"）。
+SandboxLevel = Literal[1, 2, 3]
 
 
 @runtime_checkable

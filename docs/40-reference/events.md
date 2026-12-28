@@ -51,6 +51,8 @@
 | `McpToolCallEvent` | `mcp_tool_call` | 见下 | MCP 工具适配（M6-12） | **否** |
 | `AgentSpawnedEvent` | `agent_spawned` | 见下 | 树（M7-3） | **否** |
 | `AgentFinishedEvent` | `agent_finished` | 见下 | 树（M7-3） | **否** |
+| `ToolRegisteredEvent` | `tool_registered` | 见下 | 自造工具 L2（M7-13） | **否** |
+| `ToolRemovedEvent` | `tool_removed` | 见下 | 自造工具 L2（M7-13） | **否** |
 
 > **异常兜底（M5-7）**：`run_agent` 对装配器/记账/注册表等未捕获异常用 `finally` 补一条
 > `turn_finished(finish_reason="error")`（幂等，不重复写），并把当前轮尚未配对的工具调用
@@ -255,16 +257,19 @@
 | `reason` | `str` | 为什么撤销 |
 | `skip_reasons` | `tuple[str, ...]` | 与 `skipped` 一一对应的跳过原因；旧日志没有这个字段，解码为空元组 |
 
-### `SandboxDegradedEvent`（M6-2）
+### `SandboxDegradedEvent`（M6-2，M7-14 扩展）
 
-**实际生效**的拦截级别是第 1 级时记一条。降级不是错误——会话照常进行，
-但必须留痕（ADR-0007 代价第三条点名的失败模式是"以为有沙箱其实没有"）。
+**生效级别低于要求的级别**时记一条：第 1 级（没有操作系统强制）照旧；M7-14 起
+**要求**第 3 级隔离环境（`require_isolation=True`）而拿不到时也记（`level=2`）。
+默认会话不要求隔离环境，所以"第 3 级未实装"本身不记事件——记了就是谎报。
+降级不是错误：会话照常进行，但必须留痕（ADR-0007 代价第三条点名的失败模式是
+"以为有沙箱其实没有"）。
 
 | 字段 | 类型 | 含义 |
 |---|---|---|
 | `platform` | `str` | 探测时的平台标识 |
-| `reason` | `str` | 为什么没有第 2 级（横幅显示的就是这一句） |
-| `level` | `int` | 实际生效的级别（`1` = 只有收窄 + 判定） |
+| `reason` | `str` | 降级原因（横幅显示的就是这一句；要求第 3 级时同时写明第 3 级为什么没生效与实际生效的是什么） |
+| `level` | `int` | **实际生效**的级别（`1` = 只有收窄 + 判定；`2` = 操作系统沙箱） |
 
 ### `HookEvent`（M6-6）
 
@@ -339,6 +344,29 @@
 | 字段 | 类型 | 含义 |
 |---|---|---|
 | `reason` | `str` | 结束原因：`completed` / `cancelled` / `error` |
+
+### `ToolRegisteredEvent`（M7-13）
+
+一个自造工具（L2）注册成功。记在**注册它的智能体**自己的事件流上（`agent_id` 就是作用域的拥有者：该工具只有它与它的后代能用，兄弟节点看不到）。`parameters` 与 `command` 原样落账——审计要能回答"当时被注册成什么样"，而不是只看现在的注册表。`tool_count` 是注册后该智能体工具表里的工具数（说明书前缀变长的幅度）。
+
+| 字段 | 类型 | 含义 |
+|---|---|---|
+| `tool_name` | `str` | 工具名 |
+| `description` | `str` | 注册时交的说明书 |
+| `parameters` | `dict` | 注册时交的参数 JSON Schema |
+| `command` | `str` | 命令模板（`{{参数名}}` 占位符） |
+| `tool_count` | `int` | 注册后该智能体工具表里的工具数 |
+
+### `ToolRemovedEvent`（M7-13）
+
+一个自造工具被摘除（只在**拥有者自己的 turn 边界**：`reason="idle"`，连续 `idle_turns` 轮没被调用；轮次计数整棵树共享，但别的智能体的轮次不会摘它的工具）。摘除**按对象身份**移除（不会误删后代表里同名的别的工具）。记在**拥有者**的事件流上；`tool_count` 是摘除后拥有者工具表里的工具数。
+
+| 字段 | 类型 | 含义 |
+|---|---|---|
+| `tool_name` | `str` | 工具名 |
+| `reason` | `str` | 摘除原因（当前只有 `idle`） |
+| `idle_turns` | `int` | 连续多少轮没被调用 |
+| `tool_count` | `int` | 摘除后拥有者工具表里的工具数 |
 
 ### `ApprovalRequestedEvent`（M7-11）
 

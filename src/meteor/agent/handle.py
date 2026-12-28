@@ -151,6 +151,10 @@ class AgentHandle:
     #: （否则提示叠在一起，人不知道自己批的是哪一次）。由 ``agent.tree.shared_approval_lock``
     #: 惰性创建；``None`` = 还没有智能体请求过审批。
     approval_lock: Any | None = field(default=None, repr=False, compare=False)
+    #: 自造工具 L2 的会话级账本（M7-13，仅根句柄使用）：注册了哪些工具、谁造的、
+    #: 上次被调用是哪一轮。由 ``agent/self_built.py`` 惰性创建；``None`` = 本会话还没有
+    #: 注册过任何自造工具。**不进日志、不随恢复 / 分叉重建**——恢复出来的会话要重新注册。
+    self_built: Any | None = field(default=None, repr=False, compare=False)
 
     status: AgentStatus = field(default="idle", init=False)
     step: int = field(default=0, init=False)

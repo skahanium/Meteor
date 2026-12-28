@@ -717,11 +717,20 @@ def _sandbox_policy(
 
 
 def _command_text(tool: Tool, args: dict[str, Any]) -> str | None:
-    """工具参数里的完整命令文本（``bash`` 用）。
+    """这次调用**实际会执行的命令文本**（审批提示 / 钩子 / 副作用记账用）。
 
     D1：``read-only`` 档位下审批提示必须展示**完整命令**——摘要会让人无法判断
-    这条命令是否只读。只取已知的 ``command`` 参数，不猜别的。
+    这条命令是否只读。默认只取已知的 ``command`` 参数（``bash`` 的形状），不猜别的；
+    工具可以用 ``Tool.command_of`` **声明**怎么从参数得到它真正要跑的命令
+    （自造工具 L2 用它给出渲染后的命令——否则人批准时看不到它真正要跑什么）。
+    声明自己抛异常时按"拿不到"处理，不影响本次调用。
     """
+    if tool.command_of is not None:
+        try:
+            declared = tool.command_of(args)
+        except Exception:  # noqa: BLE001 —— 声明只是给人看的，取不到就按没有处理
+            return None
+        return declared if isinstance(declared, str) and declared else None
     value = args.get("command")
     return value if isinstance(value, str) and value else None
 
@@ -740,8 +749,11 @@ def _record_side_effect(
     才记 ``reversible=True`` + ``snapshot_ref``，并先追加 ``SnapshotEvent``；
     无快照（``bash`` 的 ``process_spawn``、未注入 ``SnapshotStore`` 的写）仍如实记
     ``reversible=False``——提前假装可逆会让审计与 undo 失真。
+
+    工具声明 ``side_effects=False`` 时**一条都不记**（如实声明：注册类元工具不碰
+    工作区、不起进程；否则按 ``exec`` 会记一条"启动了进程"的假事实）。
     """
-    if ctx.record is None or tool.access is None:
+    if ctx.record is None or tool.access is None or not tool.side_effects:
         return
     action = tool.access.action
     metadata = result.metadata or {}

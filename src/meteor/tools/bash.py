@@ -33,7 +33,7 @@ MAX_BASH_TIMEOUT = 600.0
 #: 单次命令最多申请多少个越界值——人只该为少数几个具体值点头。
 MAX_GRANT_ITEMS = 8
 
-#: 越界被操作系统沙箱拒绝时，输出里常见的字样（小写匹配）。
+#: 越界被第 2 级（操作系统沙箱）拒绝时，输出里常见的字样（小写匹配）。
 #: Seatbelt 的拒绝表现为 ``Operation not permitted`` / ``Permission denied``；
 #: 结构性违规（缺放行项）会让进程直接被信号杀死（``returncode < 0``）。
 _SANDBOX_DENIAL_MARKERS: tuple[str, ...] = (
@@ -42,32 +42,61 @@ _SANDBOX_DENIAL_MARKERS: tuple[str, ...] = (
     "sandbox-exec",
 )
 
+#: 第 3 级（隔离环境）下常见的拒绝字样——容器 / 微虚拟机的拒绝输出不一定是 Seatbelt
+#: 那三种（M7-14：只报告、不谎报后端）。
+_ISOLATION_DENIAL_MARKERS: tuple[str, ...] = (
+    "operation not permitted",
+    "permission denied",
+    "access denied",
+    "read-only file system",
+)
+
 #: 沙箱拒绝时给模型的说明——与判定拒绝同款（可读、说清"这不是命令写错了"）。
-#: 两种文案：有申请通道的档位告诉模型"可以申请授权"，只读档位如实说"申请也不会放行写"
+#: 三种文案：有申请通道的档位告诉模型"可以申请授权"，只读档位如实说"申请也不会放行写"
 #: ——后者若也写"可以申请"，模型就会白跑一轮审批（M6-5）。
+#: ``{phrase}`` / ``{enforcer}`` 由实际生效的级别与后端填（**不能写死 macOS Seatbelt**：
+#: 第 3 级在隔离环境里跑，说成 Seatbelt 就是谎报）。
 _SANDBOX_HINT = (
-    "提示：本次命令在操作系统沙箱内执行（macOS Seatbelt）——"
-    "工作区与本次获批路径之外的读写、未获批的网络都会被操作系统直接拒绝。"
+    "提示：{phrase}——"
+    "工作区与本次获批路径之外的读写、未获批的网络都会被{enforcer}直接拒绝。"
     "这不是命令写错了。如果你确实需要访问那个路径或主机，"
     "请在调用 bash 时用 grant_paths / grant_hosts 列出**具体值**申请一次性授权"
     "（只对这一次调用有效）；否则请改用边界内的做法。"
 )
 _SANDBOX_HINT_READ_ONLY = (
-    "提示：本次命令在操作系统沙箱内执行（macOS Seatbelt），当前档位为 read-only——"
-    "只读由操作系统强制，写操作一律被拒绝。**申请授权也不会放行写**"
+    "提示：{phrase}，当前档位为 read-only——"
+    "只读由{enforcer}强制，写操作一律被拒绝。**申请授权也不会放行写**"
     "（只读档位不开放写的申请通道）；请改用只读的做法。"
 )
 _SANDBOX_HINT_WRITE_ISOLATED = (
-    "提示：本次命令在操作系统沙箱内执行（macOS Seatbelt），当前智能体启用了写隔离——"
+    "提示：{phrase}，当前智能体启用了写隔离——"
     "只能写自己的隔离目录（默认档 .meteor/agents/<agent_id>/，工程档 .meteor/worktrees/<agent_id>/），"
     "主工作区与其余路径只读。这是写隔离的预期行为；产物由父智能体审查后合并。"
 )
+
+
+def _level_of(sandbox: Any) -> int:
+    """提供者的实际级别——拿不到就按第 1 级（保守：宁可不提示，也不谎称有沙箱）。"""
+    level = getattr(sandbox, "level", 1)
+    return level if isinstance(level, int) and not isinstance(level, bool) else 1
+
+
+def _backend_phrase(sandbox: Any) -> tuple[str, str]:
+    """``(在哪一层哪个后端里跑, 谁在强制)``——提示文案的第一句必须与实际一致。"""
+    level = _level_of(sandbox)
+    name = str(getattr(sandbox, "name", "") or "未知后端")
+    if level >= 3:
+        return f"本次命令在隔离环境内执行（{name}）", "隔离环境"
+    if name == "seatbelt":
+        return "本次命令在操作系统沙箱内执行（macOS Seatbelt）", "操作系统"
+    return f"本次命令在操作系统沙箱内执行（{name}）", "操作系统"
 
 
 def _sandbox_denial_hint(
     text: str,
     exit_code: int,
     *,
+    sandbox: Any,
     read_only: bool = False,
     write_isolated: bool = False,
 ) -> str | None:
@@ -76,17 +105,21 @@ def _sandbox_denial_hint(
     只在**沙箱真的生效**时调用（第 1 级没有这回事，提示会是谎报）。
     ``read_only`` 为真时用只读档位的文案——不说"可以申请授权"，因为申请了也没用；
     ``write_isolated`` 为真时说明写隔离档：只能写私有目录，主工作区只读。
+    文案里的"在哪一层、哪个后端"按 ``sandbox`` 实际填（第 2 级 Seatbelt / 第 3 级隔离环境）。
     """
     if read_only:
-        hint = _SANDBOX_HINT_READ_ONLY
+        template = _SANDBOX_HINT_READ_ONLY
     elif write_isolated:
-        hint = _SANDBOX_HINT_WRITE_ISOLATED
+        template = _SANDBOX_HINT_WRITE_ISOLATED
     else:
-        hint = _SANDBOX_HINT
+        template = _SANDBOX_HINT
+    phrase, enforcer = _backend_phrase(sandbox)
+    hint = template.format(phrase=phrase, enforcer=enforcer)
     if exit_code < 0:  # 被信号杀死——沙箱下常见于结构性违规
         return hint
     lowered = text.lower()
-    if any(marker in lowered for marker in _SANDBOX_DENIAL_MARKERS):
+    markers = _ISOLATION_DENIAL_MARKERS if _level_of(sandbox) >= 3 else _SANDBOX_DENIAL_MARKERS
+    if any(marker in lowered for marker in markers):
         return hint
     return None
 
@@ -177,9 +210,10 @@ def make_bash_tool(
         sandboxed = False
         if sandbox is not None and ctx.sandbox_policy is not None:
             sandbox_meta = {"sandbox": sandbox.name, "sandbox_level": sandbox.level}
-            # 只有第 2 级**真的生效**时才能说"被操作系统沙箱拒绝"——
-            # 第 1 级说这句就是谎报（ADR-0007 代价第三条）。
-            sandboxed = sandbox.level == 2
+            # 只有第 2 级及以上**真的生效**时才能说"被操作系统沙箱拒绝"——
+            # 第 1 级说这句就是谎报（ADR-0007 代价第三条）。第 3 级（隔离环境）
+            # 比第 2 级更强，口径相同（">= 2"）。
+            sandboxed = _level_of(sandbox) >= 2
         argv = apply_sandbox(provider.build_argv(command), sandbox, ctx.sandbox_policy)
         proc = await asyncio.create_subprocess_exec(
             *argv,
@@ -244,6 +278,7 @@ def make_bash_tool(
                     boundary = ctx.boundary
                     hint = _sandbox_denial_hint(
                         text, exit_code,
+                        sandbox=sandbox,
                         read_only=boundary is not None and boundary.mode == "read-only",
                         write_isolated=(
                             boundary is not None

@@ -134,6 +134,18 @@ class Tool:
     parameters: dict[str, Any]
     execute: ToolExecute
     access: ToolAccess | None = None
+    #: 运行期注册的自造工具（L2，M7-13）。**不受 ``allowed_tools`` 名单限制**——
+    #: 名单在注册之前就冻结了（子智能体的名单是派生那一刻父工具名的元组），
+    #: 而自造工具是之后才存在的；作用域由树决定（拥有者 + 后代），不靠名单。
+    runtime_registered: bool = False
+    #: 成功后要不要记 ``SideEffectEvent``（默认要）。**如实声明**：注册类元工具
+    #: 不碰工作区、不起进程，声明 ``False``——否则管道会按 ``exec`` 记一条
+    #: "启动了进程"的假事实（M7-13 审查发现）。
+    side_effects: bool = True
+    #: 从参数得到"这次实际会执行的命令文本"（审批提示 / 钩子 / 副作用记账用）；
+    #: ``None`` = 按参数里的 ``command`` 字段猜（``bash`` 的形状）。自造工具用它
+    #: 给出**渲染后**的命令——否则人批准时看不到它真正要跑什么。
+    command_of: Callable[[dict[str, Any]], str | None] | None = None
 
     def __post_init__(self) -> None:
         """构造期校验 ``path_args`` 必须真的存在于参数 Schema 里。
@@ -183,16 +195,43 @@ class ToolRegistry:
     def get(self, name: str) -> Tool | None:
         return self._tools.get(name)
 
+    def copy(self) -> ToolRegistry:
+        """复制一份注册表（工具对象共享，顺序不变）。
+
+        多智能体下每个智能体要有**自己的**注册表：自造工具（L2）的作用域沿树
+        （A 造的工具只有 A 与它的后代能用），共用同一个注册表对象就会漏给兄弟节点。
+        """
+        return ToolRegistry(tuple(self._tools.values()))
+
+    def remove(self, name: str) -> Tool | None:
+        """移除一个工具并返回它（不存在返回 ``None``）。
+
+        **顺序稳定**：``dict`` 保持插入顺序，移除一项不会改动其余项的相对顺序。
+        L2 的摘除靠的就是这条（ADR-0026）——它移除的是自造工具自己那一项，
+        前面的说明书顺序不动；**不保证被移除的一定在尾部**（自造工具之后可能又
+        注册了别的工具）。
+        """
+        return self._tools.pop(name, None)
+
     def names(self) -> tuple[str, ...]:
         return tuple(self._tools.keys())
 
     def narrow(self, allowed: Iterable[str] | None) -> ToolRegistry:
-        """按允许名单收窄工具表（返回新注册表，保留原注册顺序）。"""
+        """按允许名单收窄工具表（返回新注册表，保留原注册顺序）。
+
+        **运行期注册的自造工具（L2）不参与名单过滤**：名单是注册之前冻结的，
+        而自造工具是之后才存在的；它的作用域由树决定（拥有者 + 后代），
+        不靠名单（M7-13：否则 ``delegate`` 派生的子智能体永远用不上自造工具）。
+        """
         if allowed is None:
             return ToolRegistry(tuple(self._tools.values()))
         allowed_set = set(allowed)
         return ToolRegistry(
-            tuple(tool for name, tool in self._tools.items() if name in allowed_set)
+            tuple(
+                tool
+                for name, tool in self._tools.items()
+                if name in allowed_set or tool.runtime_registered
+            )
         )
 
     def specs(self, allowed: Iterable[str] | None = None) -> tuple[ToolSpec, ...]:

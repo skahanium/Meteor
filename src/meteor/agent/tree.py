@@ -34,6 +34,7 @@ from typing import TYPE_CHECKING, Any
 
 from meteor.cancel import CancelToken
 from meteor.context.recovery import read_lineage
+from meteor.agent.self_built import begin_self_built_turn
 from meteor.types import (
     AgentFinishedEvent,
     AgentSpawnedEvent,
@@ -155,6 +156,9 @@ def spawn_child(
         id=child_id,
         spec=child_spec,
         model=parent.model if model is None else model,
+        # 子句柄沿用父的注册表**对象**（恢复后的 wiring、技能 / MCP 工具都靠这张共享表
+        # 传播）。自造工具 L2 的作用域不靠"一人一张表"，而靠注册时把共用同一张表的
+        # 树外句柄拆成副本（``agent/self_built.py::_detach_foreign``，ADR-0026）。
         tools=parent.tools if tools is None else tools,
         parent_id=parent.id,
         log=parent.log,
@@ -410,3 +414,6 @@ def open_turn(agent: AgentHandle, turn_id: str) -> None:
                 TurnStartedEvent(agent_id=ancestor, parent_id=parent_id, turn_id=host_id)
             )
     agent.record(TurnStartedEvent(agent_id=agent.id, parent_id=agent.parent_id, turn_id=turn_id))
+    # turn 边界：自造工具 L2 在这里结算"连续 N 轮没被调用"的摘除（M7-13 / ADR-0026）——
+    # 摘除会改工具说明书前缀，只在轮次边界做，轮次中间不动。
+    begin_self_built_turn(agent)

@@ -314,7 +314,7 @@ def spawn_inherited_child(
             child_id,
             spec=effective_spec,
             model=model,
-            tools=parent.tools,
+            tools=parent.tools,  # 共享注册表对象；L2 作用域靠注册时拆开（ADR-0026）
             record_event=record_event,
         )
     except Exception:

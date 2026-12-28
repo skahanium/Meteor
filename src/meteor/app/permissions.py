@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
 from meteor.agent.handle import AgentHandle
 from meteor.permission import PermissionEngine, RuleSet, load_rules
@@ -39,6 +40,17 @@ PERMISSION_MODE_HELP = (
     "workspace-write（默认，边界内零打扰）、danger-full-access（跳过路径判定，"
     "但宪法层仍然拒绝）"
 )
+
+
+def _readonly_enforced(sandbox: Any) -> bool:
+    """只读是否由第 2 级及以上的强制者保证——**拿不到级别就按第 1 级**（保守）。
+
+    ``agent.sandbox`` 声明为 ``Any``（句柄不反向依赖 ``sandbox/``），级别可能是
+    ``None`` / 字符串 / 测试塞进来的任意对象：任何拿不准的情况都退回"逐条 ask"，
+    绝不因为一次 ``>=`` 比较抛异常而把保守默认变成装配期崩溃。
+    """
+    level = getattr(sandbox, "level", 1)
+    return isinstance(level, int) and not isinstance(level, bool) and level >= 2
 
 
 def wire_permissions(
@@ -118,10 +130,11 @@ def wire_permissions(
         rules=rules,
         extra_roots=tuple(extra_list),
         constitutional_extra=tuple(constitutional_extra),
-        # M6-5：只读是否由操作系统强制。**只在第 2 级实际生效时为真**——
+        # M6-5：只读是否由操作系统强制。**只在第 2 级及以上实际生效时为真**——
         # 沙箱未接线 / 探测失败时保持 False，read-only 下 bash 仍然是 ask
         # （降级不能放宽判定）。接线顺序反了也只会退回保守的 ask，不会放宽。
-        readonly_enforced=getattr(agent.sandbox, "level", 1) == 2,
+        # M7-14：第 3 级（隔离环境）比第 2 级更强，判定口径相同（">= 2"）。
+        readonly_enforced=_readonly_enforced(agent.sandbox),
         readonly_roots=tuple(readonly_roots),
     )
     # ``approver`` 由 run_agent 构造 ToolContext 时读取；默认永不等待、一律拒绝。

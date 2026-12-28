@@ -2,7 +2,16 @@
 
 > 生命周期：M7 阶段结束时删除。结论回写 `docs/20-design/decisions/0026-self-built-tools-l2.md`、`docs/20-design/decisions/0005-self-built-tools.md`（修订）、`docs/10-concepts/03-tools.md`、`docs/40-reference/events.md`（注册 / 摘除事件）。
 
-> **状态：**（开工时回填）
+> **状态：** ✅ 已完成（2026-12-28）。`tests/test_m7_self_built_tools_l2.py` 46 用例；全量 2568 passed / 8 skipped；`basedpyright` 0 error / 0 warning；`loop.py` 290 行（行数不变：把取工具表的两行挪进循环）；守卫 31 条全过。结论已回写 ADR-0026（M7-13 落地）、ADR-0005（M7-13 修订）、`docs/10-concepts/03-tools.md`、`docs/40-reference/events.md`（两条新事件）、`docs/30-guide/testing.md`。
+>
+> 与施工单的差异：① 注册 / 摘除事件**不参与恢复**——`rebuild_tree` 会把自造工具从注册表里去掉，恢复 / 分叉出来的会话要重新注册（"日志里的命令模板在恢复时自动变成可执行工具"等于隐式授权）；② 淘汰的轮次计数是**整棵树共享**的（每个 `run_agent` 轮次 +1），不是按单个智能体算；③ 自造工具的名字在**整个会话里唯一**（兄弟节点不能各造一个同名工具——事件与账本会对不上）；④ 占位符用 `{{参数名}}`（双花括号），单花括号留给 `awk '{print $1}'` 这类命令；⑤ `ToolRegistry` 补了 `remove()` 与 `copy()`。
+>
+> **对照检查（独立审查）后修正**：① 生产 `delegate` 路径下自造工具曾被派生时冻结的
+> `allowed_tools` 挡在请求外（子智能体永远用不上）——改为 `runtime_registered` 绕过名单；
+> ② 模板引号内的占位符会让 `$(...)` 照常执行——注册期直接拒绝；③ 元工具成功注册会
+> 伪造一条 `process_spawn` 副作用——声明 `side_effects=False`；④ 作用域改回"共享注册表 +
+> 注册时拆开树外句柄"（恢复 / 分叉后的 wiring 需要传播）；⑤ 淘汰只在**拥有者自己的**
+> turn 边界结算、摘除按对象身份；⑥ 审批 / 钩子 / 记账通过 `command_of` 看到渲染后的命令。
 
 ## 一、目标
 

@@ -137,8 +137,8 @@
 | M7-10 | TUI 骨架与事件泵 | [step-10-tui-skeleton.md](m7/step-10-tui-skeleton.md) | M7-3、**M7-1** | 1000–1300 ✅（24 用例，2438 passed，守卫 31 条） |
 | M7-11 | TUI 四件套（树 / 折叠面板 / 待批准队列 / 预算仪表） | [step-11-tui-panels.md](m7/step-11-tui-panels.md) | M7-10、M7-4 | 1000–1400 ✅（10 用例，2457 passed，守卫 31 条） |
 | M7-12 | REPL 退役与命令迁移 | [step-12-repl-retirement.md](m7/step-12-repl-retirement.md) | M7-11 | 900–1200 ✅（26 用例，2457 passed，守卫 31 条） |
-| M7-13 | 自造工具 L2 | [step-13-self-built-tools-l2.md](m7/step-13-self-built-tools-l2.md) | M7-5 | 1000–1300 |
-| M7-14 | 拦截第 3 级接口 | [step-14-isolation-level-3.md](m7/step-14-isolation-level-3.md) | M7-0（可并行） | 700–1000 |
+| M7-13 | 自造工具 L2 | [step-13-self-built-tools-l2.md](m7/step-13-self-built-tools-l2.md) | M7-5 | 1000–1300 ✅（46 用例，2568 passed，守卫 31 条） |
+| M7-14 | 拦截第 3 级接口 | [step-14-isolation-level-3.md](m7/step-14-isolation-level-3.md) | M7-0（可并行） | 700–1000 ✅（40 用例，2568 passed，守卫 31 条） |
 | M7-15 | 委派成本实验 | [step-15-delegation-experiment.md](m7/step-15-delegation-experiment.md) | M7-5 | 实验 ~800 |
 | M7-16 | 收尾：定稿、文档回写、清理 | [step-16-closure.md](m7/step-16-closure.md) | 全部 | 文档 + 审计 |
 

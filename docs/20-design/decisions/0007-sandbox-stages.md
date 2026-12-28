@@ -57,6 +57,35 @@ Meteor 是单人学习项目，不能让重型平台系统编程卡住 agent 主
 - M6 阶段在非 macOS 平台上只有第 1 级收窄、没有操作系统级沙箱，必须靠醒目的降级提示保持诚实；
 - "降级"逻辑本身需要测试，否则会出现"以为有沙箱其实没有"。
 
+## M7-14 修订：第 3 级接口定形（2026-12-28）
+
+第 3 级按原决定**只留接口、不实装**（`src/meteor/sandbox/isolation.py`）：
+
+- `SandboxLevel` 从 `Literal[1, 2]` 扩成 `Literal[1, 2, 3]`；第 3 级 = **隔离环境**
+  （容器 / 微虚拟机）。本阶段**没有任何实装**；
+- **provider 协议** `IsolationProvider` 与 `SandboxProvider` **同形**（`level` 恒为 3）：
+  将来实装任一后端，`tools/shell.py::apply_sandbox` 与 `tools/bash.py` 一行都不用改；
+- **能力探测** `probe_isolation` 找候选后端（docker / podman / nerdctl / firecracker /
+  lima），**永不抛异常**（与 `probe_sandbox` 同一纪律）；候选后端**只报告、不启用**——
+  没有实装时 `IsolationProbe.available` 恒为 `False`；
+- **降级链 3 → 2 → 1**：`resolve_sandbox` 依次尝试"可用的第 3 级提供者 → Seatbelt →
+  第 1 级"，每一级都如实报告当前级别与原因；提供者自检抛异常也只降级、不掀翻启动；
+- **降级留痕**：`SandboxDegradedEvent` 的语义从"只在第 1 级时记"扩成"**生效级别低于
+  要求的级别**时记"——第 1 级照旧；**要求**第 3 级（`require_isolation=True`）而拿不到
+  时也记（`level=2`）。默认会话不要求隔离环境，所以"第 3 级未实装"本身不记事件
+  （记了就是谎报），但**横幅一定写明第 3 级尚未实装**；
+- **判定口径**：`readonly_enforced` 与 `bash` 的"被沙箱拒绝"提示都从 `== 2` 改成
+  `>= 2`——第 3 级比第 2 级更强，判定不能因为级别号变了就退回逐条 ask。
+
+**这一层换来了什么**（原则 9）：换来"隔离环境可插"——后端是已经确定会变的维度
+（容器 / 微虚拟机 / 远程执行），接口先立住。**没有实装就绝不在横幅里暗示它生效。**
+
+**审查后补的一处**：`bash` 的越界提示原先把后端写死成"macOS Seatbelt"，第 3 级
+（以及将来任何非 Seatbelt 的第 2 级后端）会**谎报后端**——现在提示按实际级别与
+`sandbox.name` 生成（第 3 级说"隔离环境"，第 3 级的拒绝字样也单独一套）。
+`readonly_enforced` 与 `sandboxed` 的 `>= 2` 比较加了防御：拿不到级别一律按第 1 级
+（保守），不会因为一次比较抛异常把"退回 ask"变成装配期崩溃。
+
 ## 相关
 
 - [能力边界 · 边界靠什么保证](../boundary.md)

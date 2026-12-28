@@ -1036,8 +1036,9 @@ class TestCliWiring:
         config = Config(workspace=ws)
         agent = create_agent(config, provider=ScriptedProvider({}))  # type: ignore[arg-type]
         names = agent.tools.names()
-        assert names[-1] == "merge_worktree"
-        assert names[-2] == "delegate"
+        assert names[-1] == "register_tool"  # M7-13：自造工具 L2 的元工具排在最后
+        assert names[-2] == "merge_worktree"
+        assert names[-3] == "delegate"
         assert names[:4] == ("read_file", "write_file", "edit_file", "bash")
 
     def test_default_tool_registry_appends_delegate_after_builtins(self) -> None:
@@ -1053,6 +1054,7 @@ class TestCliWiring:
             "sweep_context",
             "delegate",
             "merge_worktree",
+            "register_tool",
         )
 
 
