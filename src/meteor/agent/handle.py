@@ -127,6 +127,12 @@ class AgentHandle:
     children: list[Any] = field(default_factory=list, repr=False, compare=False)
     #: 在树里的深度（M7-3）：根为 0，子 = 父 + 1。由 ``spawn_child`` 维护。
     depth: int = 0
+    #: 本轮由父链托管的 turn 边界（M7-9）：``(祖先 id, 祖先的 parent_id, host turn_id)``，
+    #: 按开启顺序记；轮次结束时由 ``agent/cleanup.py`` 按相反顺序收尾。只有非根智能体在
+    #: 没有祖先 turn 开着时续写（恢复 / 分叉出的子智能体直接对话）才会用到。
+    host_turns: list[tuple[str, str | None, str]] = field(
+        default_factory=list, repr=False, compare=False
+    )
     #: 树级预算（M7-4）：整棵子树（根 + 全部后代）共用的累计上限（``max_tokens`` /
     #: ``max_cost``；``max_steps`` 不参与树级判定——它是每节点每轮的）。``None`` = 未设置：
     #: 此时**根**用自己 spec 的预算当树级总量（根 = 树的会话累计账本），子的树级上限
@@ -141,6 +147,10 @@ class AgentHandle:
     #: 本会话创建的工程档 worktree（M7-8，仅根句柄使用）：父智能体合并 / 放弃或
     #: 会话关闭时清理；异常中断后的孤儿在会话启动与下次创建前回收。
     worktrees: list[Path] = field(default_factory=list, repr=False, compare=False)
+    #: 审批锁（M7-11，仅根句柄使用）：整棵树共用一把，并行子智能体的 ``ask`` 也必须串行
+    #: （否则提示叠在一起，人不知道自己批的是哪一次）。由 ``agent.tree.shared_approval_lock``
+    #: 惰性创建；``None`` = 还没有智能体请求过审批。
+    approval_lock: Any | None = field(default=None, repr=False, compare=False)
 
     status: AgentStatus = field(default="idle", init=False)
     step: int = field(default=0, init=False)
@@ -167,7 +177,7 @@ class AgentHandle:
     def replace_cancel(self, token: CancelToken | None = None) -> CancelToken:
         """换一个新的取消令牌（下一轮对话用），并重新挂接清理回调。
 
-        直接给 ``agent.cancel`` 赋新令牌会丢失 ``on_cancel`` 挂载；REPL 每轮重置令牌时
+        直接给 ``agent.cancel`` 赋新令牌会丢失 ``on_cancel`` 挂载；前端每轮重置令牌时
         走这里，保证取消时资源清理依旧生效。
         """
         self.cancel = token if token is not None else CancelToken()

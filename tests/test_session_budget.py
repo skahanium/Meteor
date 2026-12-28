@@ -448,7 +448,7 @@ class TestForkInheritsBudget:
         ), "分叉不改动源会话"
 
     def test_repl_style_fork_with_the_running_spec_keeps_limits(self, tmp_path: Path) -> None:
-        """REPL 的 ``/fork`` 传入当前句柄的 ``spec``：其中非默认的维度视同显式指定。"""
+        """TUI 的 ``/fork`` 传入当前句柄的 ``spec``：其中非默认的维度视同显式指定。"""
         from meteor.types import AgentSpec, Boundary
 
         base = _session_with_one_turn(tmp_path)

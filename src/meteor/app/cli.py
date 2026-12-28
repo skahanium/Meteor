@@ -38,7 +38,8 @@ from meteor.app.permissions import (
     PERMISSION_MODES,
     wire_permissions,
 )
-from meteor.app.repl import ReplRenderer, run_repl
+from meteor.app.stream_render import StreamRenderer
+from meteor.app.tui import NoTtyError, QueueApprover, run_tui
 from meteor.app.sandbox_wiring import wire_sandbox
 from meteor.app.skills_wiring import resolve_skills_dir, wire_skills
 from meteor.app.session_wiring import (
@@ -218,7 +219,7 @@ def create_agent(config: Config, provider: ModelProvider) -> AgentHandle:
     wire_sandbox(agent)
     # M6-8：技能目录作为**只读根**交给判定器——边界内可读、写一律 deny。
     skills_dir = resolve_skills_dir(config)
-    # M3-4：内存入口也要装判定器，否则单次任务与 REPL 行为不一致。
+    # M3-4：内存入口也要装判定器，否则单次任务与 TUI 行为不一致。
     wire_permissions(agent, workspace=config.workspace, readonly_roots=(skills_dir,))
     # M6-7：钩子装载失败必须报错（不跳过、不默认放行），所以这里直接向上抛。
     wire_hooks(agent, config)
@@ -359,21 +360,19 @@ def _startup_for(
     )
 
 
-def _warn_if_cost_limit_inactive(
-    budget: Budget, pricing: PriceTable, err_stream: TextIO
-) -> None:
+def _cost_limit_warning(budget: Budget, pricing: PriceTable) -> str:
     """成本上限靠价目表算钱；没有价目表它永远不会触发——必须说出来，不能让用户
-    以为"上限已经设了"。
+    以为"上限已经设了"。返回要展示的那句话；不需要提示时返回空串。
 
     看的是**生效的**预算：恢复 / 分叉会话时上限可能沿用会话里的记录，
     而不是本次启动的参数。
     """
     if budget.max_cost is None or pricing.is_complete:
-        return
-    err_stream.write(
+        return ""
+    return (
         f"注意：成本上限（max_cost={budget.max_cost:g}）已设置，"
         + "但 [pricing] 价目表缺失或不完整，成本上限不会生效"
-        + "（步数与 token 上限不受影响）。\n"
+        + "（步数与 token 上限不受影响）。"
     )
 
 
@@ -546,10 +545,13 @@ async def async_main(
             err_stream.write(f"会话错误：{exc}\n")
             return 2
 
-        _warn_if_cost_limit_inactive(startup.agent.spec.budget, config.pricing, err_stream)
+        # 成本上限不生效的提示：TUI 接管终端后 stderr 会被备用屏幕盖住，改为通知区里的一行。
+        cost_warning = _cost_limit_warning(startup.agent.spec.budget, config.pricing)
+        if cost_warning and not (prompt is None and not args.json_mode):
+            err_stream.write(cost_warning + "\n")
         try:
             return await _run_with_session(
-                startup, args, prompt, out_stream, config, err_stream
+                startup, args, prompt, out_stream, config, err_stream, cost_warning=cost_warning
             )
         except HookLoadError as exc:
             # 装载期失败不静默：点名是哪个钩子、为什么装不上，退出码 2。
@@ -578,6 +580,7 @@ async def _run_with_session(
     out_stream: TextIO,
     config: Config,
     err_stream: TextIO,
+    cost_warning: str = "",
 ) -> int:
     """会话路径：先声明自己在哪条分支上，再跑任务。
 
@@ -589,12 +592,18 @@ async def _run_with_session(
     agent = startup.agent
 
     # M3-4 装配：判定器总是装；审批器按前端选——JSON 模式永不弹窗，
-    # 单次任务模式与 REPL 用终端审批（可被 Ctrl-C 取消）。
+    # 单次任务模式（-p）用终端审批（可被 Ctrl-C 取消）。
     console_for_permissions = Console(file=out_stream)
     #: 诊断信息写哪里：JSON 模式下必须是 stderr（stdout 是 JSONL，混进一行就坏了）。
     diagnostics = Console(file=err_stream) if args.json_mode else console_for_permissions
+    # M7-12：不带 -p 的交互模式进 TUI（REPL 已退役）；TUI 用队列式审批器——
+    # 等回答时界面不卡住，人用 F1 / F2 回答队头。-p 单次模式仍用终端审批器。
+    use_tui = prompt is None and not args.json_mode
+    notices: list[str] = []
     approver: object | None = None
-    if not args.json_mode:
+    if use_tui:
+        approver = QueueApprover()
+    elif not args.json_mode:
         approver = TerminalApprover(console=console_for_permissions, cancel=agent.cancel)
     # M6-2：新建 / 恢复 / 分叉三条路径都要装沙箱状态——降级时记一条事件，
     # 横幅报告实际生效的级别。M6-5：**必须先于** wire_permissions（见 create_agent）。
@@ -616,22 +625,34 @@ async def _run_with_session(
     # M6-12：按 [[mcp]] 启动 MCP 服务器并一次性注册工具。连接失败不致命——记事件、
     # 横幅说清、会话照常；服务器子进程与 bash 同款（child_env 收窄 + 沙箱包装）。
     mcp_runtime = await wire_mcp(agent, config)
-    for warning in mcp_runtime.warnings:
-        diagnostics.print(f"[yellow]注意：{escape_markup(warning)}[/yellow]", highlight=False)
-    for warning in permission_warnings:
-        diagnostics.print(f"[yellow]注意：{escape_markup(warning)}[/yellow]", highlight=False)
-    for error in permission_errors:
-        diagnostics.print(f"[bold red]权限配置错误：{escape_markup(error)}[/bold red]",
-                          highlight=False)
-    if not args.json_mode:
-        for line in permission_banner_lines(agent.spec.boundary, agent.sandbox):
-            console_for_permissions.print(line, highlight=False)
-        for line in hook_banner_lines(agent.hooks):
-            console_for_permissions.print(line, highlight=False)
-        for line in skill_banner_lines(skills, skills_dir):
-            console_for_permissions.print(line, highlight=False)
-        for line in mcp_banner_lines(agent.mcp):
-            console_for_permissions.print(line, highlight=False)
+    if use_tui:
+        # TUI 接管整个终端：诊断信息不能打印到 stdout（会被备用屏幕盖住），改为通知区里的行。
+        if cost_warning:
+            notices.append(cost_warning)
+        notices.extend(f"注意：{warning}" for warning in mcp_runtime.warnings)
+        notices.extend(f"注意：{warning}" for warning in permission_warnings)
+        notices.extend(f"权限配置错误：{error}" for error in permission_errors)
+        notices.extend(permission_banner_lines(agent.spec.boundary, agent.sandbox))
+        notices.extend(hook_banner_lines(agent.hooks))
+        notices.extend(skill_banner_lines(skills, skills_dir))
+        notices.extend(mcp_banner_lines(agent.mcp))
+    else:
+        for warning in mcp_runtime.warnings:
+            diagnostics.print(f"[yellow]注意：{escape_markup(warning)}[/yellow]", highlight=False)
+        for warning in permission_warnings:
+            diagnostics.print(f"[yellow]注意：{escape_markup(warning)}[/yellow]", highlight=False)
+        for error in permission_errors:
+            diagnostics.print(f"[bold red]权限配置错误：{escape_markup(error)}[/bold red]",
+                              highlight=False)
+        if not args.json_mode:
+            for line in permission_banner_lines(agent.spec.boundary, agent.sandbox):
+                console_for_permissions.print(line, highlight=False)
+            for line in hook_banner_lines(agent.hooks):
+                console_for_permissions.print(line, highlight=False)
+            for line in skill_banner_lines(skills, skills_dir):
+                console_for_permissions.print(line, highlight=False)
+            for line in mcp_banner_lines(agent.mcp):
+                console_for_permissions.print(line, highlight=False)
 
     if args.json_mode:
         assert prompt is not None
@@ -646,19 +667,34 @@ async def _run_with_session(
         return exit_code
 
     console = Console(file=out_stream)
-    sid_label = escape_markup(startup.info.session_id)
-    console.print(
-        f"[dim]会话 {sid_label}"
+    session_line = (
+        f"会话 {startup.info.session_id}"
         + (f"（{startup.kind}，{startup.restored_events} 条事件）" if startup.kind != "new" else "")
-        + "[/dim]",
-        highlight=False,
     )
+    if use_tui:
+        notices.append(session_line)
+        notices.extend(f"注意：{warning}" for warning in startup.warnings)
+        if startup.budget_note:
+            notices.append(startup.budget_note)
+        notices.append("命令：/help 帮助，/snapshot 快照，/sessions 会话，/fork <N> 分叉，/undo [N] 撤销，/exit 退出。")
+        try:
+            return await run_tui(
+                agent,
+                approver=approver if isinstance(approver, QueueApprover) else None,
+                session_info=startup.info,
+                state_dir=args.state_dir,
+                notices=tuple(notices),
+            )
+        except NoTtyError as exc:
+            console.print(f"[bold red]错误：{exc}[/bold red]", highlight=False)
+            return 2
+    console.print(f"[dim]{session_line}[/dim]", highlight=False)
     for warning in startup.warnings:
         console.print(f"[yellow]注意：{escape_markup(warning)}[/yellow]", highlight=False)
     if startup.budget_note:
         console.print(f"[dim]{escape_markup(startup.budget_note)}[/dim]", highlight=False)
     if prompt is not None:
-        renderer = ReplRenderer(console)
+        renderer = StreamRenderer(console)
         unsubscribe = agent.events.add_listener(renderer)
         try:
             agent.add_user_message(prompt)
@@ -670,12 +706,7 @@ async def _run_with_session(
         finally:
             unsubscribe()
 
-    return await run_repl(
-        agent,
-        console=console,
-        state_dir=args.state_dir,
-        session_info=startup.info,
-    )
+    return 0
 
 
 def main(argv: Sequence[str] | None = None) -> int:

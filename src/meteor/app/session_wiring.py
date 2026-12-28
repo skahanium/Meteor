@@ -1,11 +1,11 @@
 """会话接线：把"新建 / 恢复 / 分叉"收敛成一个前端可调用的入口（ADR-0011）。
 
 **前端只调这里的公开函数，不读日志内部**——这是 M2-6 的核心纪律。
-REPL 的 ``/sessions``、``/fork`` 与 CLI 的 ``--resume`` / ``--fork-at`` 都走这里，
+TUI 的 ``/sessions``、``/fork`` 与 CLI 的 ``--resume`` / ``--fork-at`` 都走这里，
 于是"前端为了会话功能去碰 ``FileSessionLog`` 私有结构"这种耦合从结构上就不会发生。
 
-为什么单独一个模块而不是塞进 ``cli.py``：REPL 也要用（``/fork <N>``），
-而 ``cli.py`` 是入口、REPL 是前端，两者平级；把共享逻辑放在第三个模块里，
+为什么单独一个模块而不是塞进 ``cli.py``：TUI 也要用（``/fork <N>``），
+而 ``cli.py`` 是入口、TUI 是前端，两者平级；把共享逻辑放在第三个模块里，
 谁都不必导入谁。
 """
 
@@ -31,7 +31,7 @@ from meteor.agent.undo import (
 )
 from meteor.context.fork import ForkPoint
 from meteor.context.log import FileSessionLog, read_events_readonly
-from meteor.context.recovery import validate_log
+from meteor.context.recovery import read_lineage, validate_log
 from meteor.model.base import ModelProvider
 from meteor.session import (
     SessionBudget,
@@ -74,7 +74,7 @@ class SessionWiringError(Exception):
 class SessionStartup:
     """一次启动的会话结果：句柄 + 身份 + 诊断信息。
 
-    统一三种来源（新建 / 恢复 / 分叉），让 CLI 与 REPL 用同一套代码处理，
+    统一三种来源（新建 / 恢复 / 分叉），让 CLI 与 TUI 用同一套代码处理，
     而不是各写一遍"如果是恢复就…如果是分叉就…"的分支。
     """
 
@@ -337,11 +337,21 @@ def resume_session(
     strict: bool = True,
     allow_truncated_tail: bool = True,
     fallback_budget: Budget | None = None,
+    engine: object | None = None,
+    approver: object | None = None,
+    sandbox: object | None = None,
+    hooks: object | None = None,
+    mcp: object | None = None,
+    parent: AgentHandle | None = None,
 ) -> SessionStartup:
     """按 ID 恢复会话（``--session <id>``）。
 
     预算上限的优先级：本次显式指定（``max_*`` / ``spec``）> 会话里记录的 >
     ``fallback_budget``（本次启动的其余配置）。显式指定的新上限会写回会话。
+
+    ``engine`` / ``approver`` / ``sandbox`` / ``hooks`` / ``mcp`` / ``parent`` 是多智能体
+    恢复的父链装配（M7-9），原样交给 ``restore_agent``：整棵句柄树按日志血缘重建，
+    判定器沿树逐级收窄，其余装配整树沿用。
     """
     try:
         info = load_session(session_id, state_dir=state_dir)
@@ -367,13 +377,21 @@ def resume_session(
             workspace_override=workspace_override,
             budget=budget,
         ),
+        explicit_spec=spec is not None,
         agent_id=agent_id,
         max_output_chars=max_output_chars,
         pricing=pricing,
         strict=strict,
         allow_truncated_tail=allow_truncated_tail,
         pins=pins,
+        budget=budget,
         budget_note=_budget_note("restored", info.budget, pins),
+        engine=engine,
+        approver=approver,
+        sandbox=sandbox,
+        hooks=hooks,
+        mcp=mcp,
+        parent=parent,
     )
 
 
@@ -395,10 +413,16 @@ def resume_latest_session(
     strict: bool = True,
     allow_truncated_tail: bool = True,
     fallback_budget: Budget | None = None,
+    engine: object | None = None,
+    approver: object | None = None,
+    sandbox: object | None = None,
+    hooks: object | None = None,
+    mcp: object | None = None,
+    parent: AgentHandle | None = None,
 ) -> SessionStartup:
     """恢复最近一个会话（``--resume``）；没有会话时报清晰错误。
 
-    预算上限的规则与 ``resume_session`` 相同。
+    预算上限的规则与 ``resume_session`` 相同；父链装配参数（M7-9）也原样转发。
     """
     sessions = list_sessions(state_dir=state_dir, workspace=workspace)
     if not sessions:
@@ -428,13 +452,21 @@ def resume_latest_session(
             workspace_override=workspace_override,
             budget=budget,
         ),
+        explicit_spec=spec is not None,
         agent_id=agent_id,
         max_output_chars=max_output_chars,
         pricing=pricing,
         strict=strict,
         allow_truncated_tail=allow_truncated_tail,
         pins=pins,
+        budget=budget,
         budget_note=_budget_note("restored", info.budget, pins),
+        engine=engine,
+        approver=approver,
+        sandbox=sandbox,
+        hooks=hooks,
+        mcp=mcp,
+        parent=parent,
     )
 
 
@@ -451,18 +483,36 @@ def _restore(
     pricing: PriceTable | None = None,
     pins: SessionBudget | None = None,
     budget_note: str = "",
+    explicit_spec: bool = True,
+    budget: Budget | None = None,
+    engine: object | None = None,
+    approver: object | None = None,
+    sandbox: object | None = None,
+    hooks: object | None = None,
+    mcp: object | None = None,
+    parent: AgentHandle | None = None,
 ) -> SessionStartup:
     recover_orphan_worktrees(spec.boundary.workspace)
     restored: RestoredAgent = restore_agent(
         info,
         model=provider,
         tools=tools,
-        spec=spec,
+        # 恢复根智能体时用会话记录 + 本次配置合并出的规格；恢复子智能体且调用方
+        # 没有显式给规格时交给 restore_agent 按日志血缘重建（子规格的深度额度 /
+        # 写隔离档位来自 agent_spawned / worktree 事件，不是会话元信息）。
+        spec=spec if (explicit_spec or agent_id == "root") else None,
+        budget=budget,
         agent_id=agent_id,
         max_output_chars=max_output_chars,
         prices=pricing,
         strict=strict,
         allow_truncated_tail=allow_truncated_tail,
+        engine=engine,
+        approver=approver,
+        sandbox=sandbox,
+        hooks=hooks,
+        mcp=mcp,
+        parent=parent,
     )
     _bind_provider(provider, restored.agent)
     current = info
@@ -499,11 +549,18 @@ def fork_session(
     max_cost: float | None = None,
     pricing: PriceTable | None = None,
     fallback_budget: Budget | None = None,
+    engine: object | None = None,
+    approver: object | None = None,
+    sandbox: object | None = None,
+    hooks: object | None = None,
+    mcp: object | None = None,
+    parent: AgentHandle | None = None,
 ) -> SessionStartup:
     """从 ``base`` 分叉出一条新会话（``--fork-at <N>``）。
 
     预算上限的优先级：本次显式指定 > ``base`` 会话里记录的 > ``fallback_budget``。
     新会话继承 ``base`` 的预算记录（分叉复制了前缀，累计用量也包含前缀的那部分）。
+    父链装配参数（M7-9）原样交给 ``fork_agent``：新分支按前缀血缘重建整棵句柄树。
     """
     budget, pins = _merge_budget(
         base.budget,
@@ -527,13 +584,20 @@ def fork_session(
         point,
         model=provider,
         tools=tools,
-        spec=resolved,
+        spec=resolved if (spec is not None or agent_id == "root") else None,
         agent_id=agent_id,
         max_output_chars=max_output_chars,
         prices=pricing,
         state_dir=state_dir,
         session_id=session_id,
         session_budget=pins,
+        budget=budget,
+        engine=engine,
+        approver=approver,
+        sandbox=sandbox,
+        hooks=hooks,
+        mcp=mcp,
+        parent=parent,
     )
     assert forked.session is not None  # new_session=True 时必然有
     _bind_provider(provider, forked.agent)
@@ -610,6 +674,8 @@ def undo_session(
             f"until_seq={until_seq} 超过会话日志最大 seq={max_seq}"
         )
     scoped = tuple(event for event in events if event.agent_id == agent_id)
+    #: 非根智能体追加的事件必须带父指针（否则违反"非根智能体必须带 parent_id"不变量）。
+    scope_parent = read_lineage(events).parent_of(agent_id)
     if events and not scoped:
         raise SessionWiringError(
             f"会话 {info.session_id!r} 的日志里没有智能体 {agent_id!r} 的事件，无法撤销。"
@@ -624,7 +690,7 @@ def undo_session(
     next_seq = (events[-1].seq if events else 0) + 1
     event = UndoEvent(
         agent_id=agent_id,
-        parent_id=None,
+        parent_id=scope_parent,
         seq=next_seq,
         restored=outcome.restored_seqs,
         skipped=outcome.skipped_seqs,
@@ -638,7 +704,7 @@ def undo_session(
     else:
         harness = HarnessMessageEvent(
             agent_id=agent_id,
-            parent_id=None,
+            parent_id=scope_parent,
             seq=next_seq + 1,
             message=Message.harness(notice),
         )

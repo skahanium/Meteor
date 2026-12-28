@@ -15,10 +15,8 @@ from typing import Any
 import json
 from pathlib import Path
 
-from rich.console import Console
 
 from meteor.app.cli import async_main
-from meteor.app.repl import run_repl
 from meteor.session import list_sessions
 from meteor.testing.fake_model import FakeModel
 from meteor.cancel import CancelToken
@@ -278,177 +276,14 @@ class TestListSessions:
         assert "没有会话" in out.getvalue()
 
 
-class TestReplSessionCommands:
-    async def test_sessions_command_lists_sessions(self, tmp_path: Path) -> None:
-        from meteor.app.session_wiring import start_new_session
-        from meteor.tools import create_builtin_registry
-        from meteor.types import AgentSpec, Boundary
-
-        provider = _NullProvider()
-
-        startup = start_new_session(
-            model="deepseek-chat",
-            workspace=_ws(tmp_path),
-            provider=provider,
-            tools=create_builtin_registry(),
-            spec=AgentSpec(
-                name="root", model="deepseek-chat", boundary=Boundary(workspace=_ws(tmp_path))
-            ),
-            state_dir=_state(tmp_path),
-        )
-        try:
-            buffer = io.StringIO()
-            console = Console(file=buffer, width=200)
-            code = await run_repl(
-                startup.agent,
-                console=console,
-                session=_ScriptedSession(["/sessions", "/exit"]),
-                state_dir=_state(tmp_path),
-                session_info=startup.info,
-            )
-            assert code == 0
-            rendered = buffer.getvalue()
-            assert startup.info.session_id in rendered
-        finally:
-            startup.close()
-
-    async def test_fork_command_switches_branch(self, tmp_path: Path) -> None:
-        from meteor.app.session_wiring import start_new_session
-        from meteor.tools import create_builtin_registry
-        from meteor.types import AgentSpec, Boundary
-
-        provider = _NullProvider()
-
-        startup = start_new_session(
-            model="deepseek-chat",
-            workspace=_ws(tmp_path),
-            provider=provider,
-            tools=create_builtin_registry(),
-            spec=AgentSpec(
-                name="root", model="deepseek-chat", boundary=Boundary(workspace=_ws(tmp_path))
-            ),
-            state_dir=_state(tmp_path),
-        )
-        startup.agent.add_user_message("第一问")
-        try:
-            buffer = io.StringIO()
-            console = Console(file=buffer, width=200)
-            await run_repl(
-                startup.agent,
-                console=console,
-                session=_ScriptedSession(["/fork 1", "/exit"]),
-                state_dir=_state(tmp_path),
-                session_info=startup.info,
-            )
-            rendered = buffer.getvalue()
-            assert "已分叉" in rendered
-            assert len(list_sessions(state_dir=_state(tmp_path))) == 2
-        finally:
-            startup.close()
-
-    async def test_fork_without_session_info_explains(self, tmp_path: Path) -> None:
-        from meteor.agent import AgentHandle
-        from meteor.tools import create_builtin_registry
-        from meteor.types import AgentSpec, Boundary
-
-        provider = _NullProvider()
-
-        agent = AgentHandle(
-            id="root",
-            spec=AgentSpec(
-                name="root", model="deepseek-chat", boundary=Boundary(workspace=_ws(tmp_path))
-            ),
-            model=provider,
-            tools=create_builtin_registry(),
-        )
-        buffer = io.StringIO()
-        console = Console(file=buffer, width=200)
-        await run_repl(
-            agent,
-            console=console,
-            session=_ScriptedSession(["/fork 1", "/exit"]),
-        )
-        assert "没有落盘" in buffer.getvalue()
-
-
 class _NullProvider:
-    """符合 ModelProvider 协议的占位实现（REPL 的会话命令不调模型）。"""
+    """符合 ModelProvider 协议的占位实现（会话接线用例不调模型）。"""
 
     def stream(self, request: ModelRequest, cancel: CancelToken) -> AsyncIterator[ModelStreamEvent]:
-        raise AssertionError("会话命令不应调用模型")
+        raise AssertionError("这些用例不应调用模型")
 
-
-class _ScriptedSession:
-    """按预设序列返回输入的假 PromptSession。"""
-
-    def __init__(self, inputs: list[str]) -> None:
-        self._inputs = list(inputs)
-
-    async def prompt_async(self, _message: str = "") -> str:
-        if not self._inputs:
-            raise EOFError
-        return self._inputs.pop(0)
 
 class TestReviewRegressions:
-    async def test_repl_fork_rebinds_renderer_and_writes_new_branch(
-        self, tmp_path: Path
-    ) -> None:
-        """REPL 执行 /fork 1 后继续对话：新分支输出能正常渲染、写入新日志、原日志不动。"""
-        from meteor.app.session_wiring import start_new_session
-        from meteor.model import ChatCompletionsProvider
-        from meteor.tools import create_builtin_registry
-        from meteor.types import AgentSpec, Boundary
-
-        ws = _ws(tmp_path)
-        state = _state(tmp_path)
-        script = parse_replies(
-            [
-                {"text": "原分支第一答"},
-                {"text": "新分支的回答"},
-            ]
-        )
-        with FakeModel(script) as fake:
-            async with ChatCompletionsProvider(base_url=fake.base_url) as provider:
-                startup = start_new_session(
-                    model="deepseek-chat",
-                    workspace=ws,
-                    provider=provider,
-                    tools=create_builtin_registry(),
-                    spec=AgentSpec(
-                        name="root", model="deepseek-chat", boundary=Boundary(workspace=ws)
-                    ),
-                    state_dir=state,
-                )
-                try:
-                    buffer = io.StringIO()
-                    console = Console(file=buffer, width=200)
-                    code = await run_repl(
-                        startup.agent,
-                        console=console,
-                        session=_ScriptedSession(
-                            ["第一问", "/fork 1", "分支上的提问", "/exit"]
-                        ),
-                        state_dir=state,
-                        session_info=startup.info,
-                    )
-                    assert code == 0
-                    rendered = buffer.getvalue()
-                    assert "原分支第一答" in rendered
-                    assert "已分叉" in rendered
-                    # 关键：若没有重新绑定 renderer 到新分支的 EventStream，这句根本不会打印出来。
-                    assert "新分支的回答" in rendered
-                finally:
-                    startup.close()
-
-            captures = list(fake.captures)
-        assert len(captures) == 2
-        branch_sent = json.dumps(captures[1].request["messages"], ensure_ascii=False)
-        assert "第一问" not in branch_sent
-        assert "分支上的提问" in branch_sent
-
-        sessions = list_sessions(state_dir=state)
-        assert len(sessions) == 2
-
     async def test_cli_resume_preserves_session_model_and_cli_overrides_it(
         self, tmp_path: Path
     ) -> None:
@@ -546,26 +381,18 @@ class TestReviewRegressions:
         assert code == 2
         assert "会话错误" in err.getvalue()
 
-    async def test_cli_passes_session_info_and_state_dir_to_repl(
+    async def test_cli_passes_session_info_and_state_dir_to_tui(
         self, tmp_path: Path, monkeypatch: Any
     ) -> None:
-        """从 CLI 启动 REPL 时，必须传入 session_info 与 state_dir，否则 /fork 永远报未落盘。"""
+        """从 CLI 启动 TUI 时，必须传入 session_info 与 state_dir，否则 /fork 永远报未落盘（M7-12）。"""
         captured: dict[str, Any] = {}
 
-        async def _fake_run_repl(
-            agent: Any,
-            *,
-            console: Any = None,
-            session: Any = None,
-            state_dir: Any = None,
-            session_info: Any = None,
-        ) -> int:
+        async def _fake_run_tui(agent: Any, **kwargs: Any) -> int:
             captured["agent"] = agent
-            captured["state_dir"] = state_dir
-            captured["session_info"] = session_info
+            captured.update(kwargs)
             return 0
 
-        monkeypatch.setattr("meteor.app.cli.run_repl", _fake_run_repl)
+        monkeypatch.setattr("meteor.app.cli.run_tui", _fake_run_tui)
         with FakeModel([]) as fake:
             code = await async_main(
                 [*_argv(tmp_path, fake)],

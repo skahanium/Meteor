@@ -56,6 +56,7 @@ __all__ = [
     "stop_reason",
     "check_stop",
     "check_stop_detail",
+    "tree_budget_of",
     "finish_budget_stop",
     "record_budget_exhausted",
 ]
@@ -525,6 +526,15 @@ def _tree_budget_of(agent: _BudgetAgent) -> Budget | None:
     if spec is not None:
         return spec.budget
     return None
+
+
+def tree_budget_of(agent: _BudgetAgent) -> Budget | None:
+    """公开入口：该智能体的树级预算——与 ``check_stop`` 判定用**同一份口径**
+    （前端预算仪表用它显示上限，免得显示一个判定端并不强制的数）。
+
+    孤立句柄（``parent_id`` 有值但 ``parent`` 没接上）没有树，返回 ``None``。
+    """
+    return _tree_budget_of(agent)
 
 
 def check_stop(

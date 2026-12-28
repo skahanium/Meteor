@@ -1,4 +1,4 @@
-"""M5-10 撤销端到端：真实循环多步写后还原、不可逆跳过、只追加日志与 CLI/REPL。"""
+"""M5-10 撤销端到端：真实循环多步写后还原、不可逆跳过、只追加日志与 CLI 入口（TUI ``/undo`` 的用例在 ``tests/test_m7_tui_commands.py``）。"""
 
 from __future__ import annotations
 
@@ -9,12 +9,10 @@ from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 
-from rich.console import Console
 
 from meteor.agent import fork_agent
 from meteor.agent.undo import describe_undo_outcome
 from meteor.app.cli import async_main
-from meteor.app.repl import run_repl
 from meteor.app.session_wiring import (
     fork_session,
     resume_session,
@@ -43,111 +41,6 @@ class _NullProvider:
         self, request: ModelRequest, cancel: CancelToken
     ) -> AsyncIterator[ModelStreamEvent]:
         raise AssertionError("本测试不应调用模型")
-
-
-class _ScriptedSession:
-    def __init__(self, inputs: list[str]) -> None:
-        self._inputs = list(inputs)
-
-    async def prompt_async(self, _message: str = "") -> str:
-        if not self._inputs:
-            raise EOFError
-        return self._inputs.pop(0)
-
-
-def _ws(tmp_path: Path) -> Path:
-    ws = tmp_path / "ws"
-    ws.mkdir(exist_ok=True)
-    return ws
-
-
-def _state(tmp_path: Path) -> Path:
-    return tmp_path / "state"
-
-
-def _argv(tmp_path: Path, fake: FakeModel, *extra: str) -> list[str]:
-    return [
-        "--base-url",
-        fake.base_url,
-        "--workspace",
-        str(_ws(tmp_path)),
-        "--state-dir",
-        str(_state(tmp_path)),
-        *extra,
-    ]
-
-
-def _digest(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
-
-
-def _json_lines(text: str) -> list[dict[str, Any]]:
-    return [json.loads(line) for line in text.splitlines() if line.strip()]
-
-
-def _multi_step_script() -> Any:
-    """create -> edit -> overwrite 三步写，再回复完成。"""
-    return parse_replies(
-        [
-            {
-                "tool_calls": [
-                    {
-                        "id": "c1",
-                        "name": "write_file",
-                        "arguments": {"path": "new.txt", "content": "created\n"},
-                    }
-                ]
-            },
-            {
-                "tool_calls": [
-                    {
-                        "id": "c2",
-                        "name": "write_file",
-                        "arguments": {"path": "existing.txt", "content": "v1\n"},
-                    }
-                ]
-            },
-            {
-                "tool_calls": [
-                    {
-                        "id": "c3",
-                        "name": "edit_file",
-                        "arguments": {
-                            "path": "existing.txt",
-                            "old_string": "v1",
-                            "new_string": "v2",
-                        },
-                    }
-                ]
-            },
-            {
-                "tool_calls": [
-                    {
-                        "id": "c4",
-                        "name": "write_file",
-                        "arguments": {"path": "existing.txt", "content": "v3\n"},
-                    }
-                ]
-            },
-            {"text": "三步都写完了"},
-        ]
-    )
-
-
-async def _run_writes(tmp_path: Path) -> tuple[str, str]:
-    """跑真实 CLI 会话，返回 (session_id, 起始 existing.txt 的哈希)。"""
-    ws = _ws(tmp_path)
-    existing = ws / "existing.txt"
-    existing.write_text("ORIGINAL\n", encoding="utf-8")
-    original_digest = _digest(existing)
-    with FakeModel(_multi_step_script()) as fake:
-        out = io.StringIO()
-        code = await async_main(
-            ["-p", "多步写", "--json", *_argv(tmp_path, fake)], stdout=out
-        )
-    assert code == 0, out.getvalue()
-    session = list_sessions(state_dir=_state(tmp_path))[0]
-    return session.session_id, original_digest
 
 
 class TestMultiStepUndoRestoresByteExact:
@@ -610,99 +503,99 @@ class TestCliUndoMode:
         assert "没有可撤销的会话" in err.getvalue()
 
 
-class TestReplUndo:
-    async def test_repl_undo_command_restores_and_prints(self, tmp_path: Path) -> None:
-        ws = _ws(tmp_path)
-        target = ws / "a.txt"
-        target.write_text("old\n", encoding="utf-8")
-        script = parse_replies(
-            [
-                {
-                    "tool_calls": [
-                        {
-                            "id": "c1",
-                            "name": "write_file",
-                            "arguments": {"path": "a.txt", "content": "new\n"},
-                        }
-                    ]
-                },
-                {"text": "写好了"},
-            ]
-        )
-        buffer = io.StringIO()
-        console = Console(file=buffer, force_terminal=False, width=160, markup=False)
-        with FakeModel(script) as fake:
-            from meteor.app.model_wiring import build_model_stack
-            from meteor.config import load_config
+def _ws(tmp_path: Path) -> Path:
+    ws = tmp_path / "ws"
+    ws.mkdir(exist_ok=True)
+    return ws
 
-            config = load_config(
-                overrides={
-                    "base_url": fake.base_url,
-                    "workspace": str(ws),
-                    "model": "deepseek-chat",
-                },
-                env={},
-                config_path=None,
-            )
-            stack = build_model_stack(config)
-            startup = start_new_session(
-                model=config.model,
-                workspace=ws,
-                provider=stack.provider,
-                tools=create_builtin_registry(),
-                spec=AgentSpec(
-                    name="root", model=config.model, boundary=Boundary(workspace=ws)
-                ),
-                state_dir=_state(tmp_path),
-            )
-            try:
-                code = await run_repl(
-                    startup.agent,
-                    console=console,
-                    session=_ScriptedSession(["写 a.txt", "/undo", "/exit"]),
-                    state_dir=_state(tmp_path),
-                    session_info=startup.info,
-                )
-            finally:
-                startup.close()
-                await stack.aclose()
-        assert code == 0
-        rendered = buffer.getvalue()
-        assert "已还原 1 项" in rendered
-        assert target.read_text(encoding="utf-8") == "old\n"
-        info = list_sessions(state_dir=_state(tmp_path))[0]
-        events, _ = read_events_readonly(info.events_path)
-        assert validate_log(events) == []
-        undo_events = [e for e in events if isinstance(e, UndoEvent)]
-        assert len(undo_events) == 1
-        assert undo_events[0].reason == "REPL /undo 1"
 
-    async def test_repl_undo_bad_usage_keeps_session_alive(self, tmp_path: Path) -> None:
-        ws = _ws(tmp_path)
-        startup = start_new_session(
-            model="deepseek-chat",
-            workspace=ws,
-            provider=_NullProvider(),  # type: ignore[arg-type]
-            tools=create_builtin_registry(),
-            spec=AgentSpec(name="root", model="deepseek-chat", boundary=Boundary(workspace=ws)),
-            state_dir=_state(tmp_path),
+def _state(tmp_path: Path) -> Path:
+    return tmp_path / "state"
+
+
+def _argv(tmp_path: Path, fake: FakeModel, *extra: str) -> list[str]:
+    return [
+        "--base-url",
+        fake.base_url,
+        "--workspace",
+        str(_ws(tmp_path)),
+        "--state-dir",
+        str(_state(tmp_path)),
+        *extra,
+    ]
+
+
+def _digest(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _json_lines(text: str) -> list[dict[str, Any]]:
+    return [json.loads(line) for line in text.splitlines() if line.strip()]
+
+
+def _multi_step_script() -> Any:
+    """create -> edit -> overwrite 三步写，再回复完成。"""
+    return parse_replies(
+        [
+            {
+                "tool_calls": [
+                    {
+                        "id": "c1",
+                        "name": "write_file",
+                        "arguments": {"path": "new.txt", "content": "created\n"},
+                    }
+                ]
+            },
+            {
+                "tool_calls": [
+                    {
+                        "id": "c2",
+                        "name": "write_file",
+                        "arguments": {"path": "existing.txt", "content": "v1\n"},
+                    }
+                ]
+            },
+            {
+                "tool_calls": [
+                    {
+                        "id": "c3",
+                        "name": "edit_file",
+                        "arguments": {
+                            "path": "existing.txt",
+                            "old_string": "v1",
+                            "new_string": "v2",
+                        },
+                    }
+                ]
+            },
+            {
+                "tool_calls": [
+                    {
+                        "id": "c4",
+                        "name": "write_file",
+                        "arguments": {"path": "existing.txt", "content": "v3\n"},
+                    }
+                ]
+            },
+            {"text": "三步都写完了"},
+        ]
+    )
+
+
+async def _run_writes(tmp_path: Path) -> tuple[str, str]:
+    """跑真实 CLI 会话，返回 (session_id, 起始 existing.txt 的哈希)。"""
+    ws = _ws(tmp_path)
+    existing = ws / "existing.txt"
+    existing.write_text("ORIGINAL\n", encoding="utf-8")
+    original_digest = _digest(existing)
+    with FakeModel(_multi_step_script()) as fake:
+        out = io.StringIO()
+        code = await async_main(
+            ["-p", "多步写", "--json", *_argv(tmp_path, fake)], stdout=out
         )
-        try:
-            buffer = io.StringIO()
-            console = Console(file=buffer, force_terminal=False, width=160, markup=False)
-            code = await run_repl(
-                startup.agent,
-                console=console,
-                session=_ScriptedSession(["/undo 0", "/undo x", "/undo", "/exit"]),
-                state_dir=_state(tmp_path),
-                session_info=startup.info,
-            )
-        finally:
-            startup.close()
-        assert code == 0
-        rendered = buffer.getvalue()
-        assert "用法：/undo" in rendered
-        assert "没有可撤销的副作用" in rendered
+    assert code == 0, out.getvalue()
+    session = list_sessions(state_dir=_state(tmp_path))[0]
+    return session.session_id, original_digest
 
 
 class TestConversationDimensionForkRegression:

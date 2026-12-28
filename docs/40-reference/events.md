@@ -32,6 +32,8 @@
 | `AgentCancelledEvent` | `agent_cancelled` | `reason` | 循环 | 否 |
 | `ErrorEvent` | `error` | `code`、`message` | 循环 / 事件流 | 否 |
 | `PermissionDecisionEvent` | `permission_decision` | 见下 | 管道（M3） | 否 |
+| `ApprovalRequestedEvent` | `approval_requested` | 见下 | 管道（M7-11） | 否 |
+| `ApprovalResolvedEvent` | `approval_resolved` | 见下 | 管道（M7-11） | 否 |
 | `SideEffectEvent` | `side_effect` | 见下 | 管道（M3） | 否 |
 | `ContextMarkedEvent` | `context_marked` | 见下 | 标记器 / 模型（M4） | **否**（内部信号） |
 | `CompactionSummaryEvent` | `compaction_summary` | 见下 | 清扫（M4） | **是**（ADR-0014 要求"让模型知道"） |
@@ -101,7 +103,8 @@
 （`CompactingAssembler` 自动从该智能体的事件血缘里取；根为 `null`，旧日志照常解码
 为 `null`）。同批补齐的还有 `CompactionSummaryEvent` / `CompactionPausedEvent` /
 `SweepRequestedEvent` 与工具管道写出的 `PermissionDecisionEvent` / `SideEffectEvent` /
-`SnapshotEvent`——子智能体的每条事件都带 `parent_id`。
+`SnapshotEvent`——子智能体的每条事件都带 `parent_id`。M7-11 的 `ApprovalRequestedEvent` /
+`ApprovalResolvedEvent` 同样带 `parent_id`。
 
 **不进模型上下文**：它是给清扫器用的内部信号——模型看到"某条历史被标记为无用了"
 没有意义，只会被误导。这与 `CompactionSummaryEvent` 恰好相反。
@@ -336,6 +339,38 @@
 | 字段 | 类型 | 含义 |
 |---|---|---|
 | `reason` | `str` | 结束原因：`completed` / `cancelled` / `error` |
+
+### `ApprovalRequestedEvent`（M7-11）
+
+一次审批请求**已经发出、正在等人回答**。与 `PermissionDecisionEvent` 的分工：判定事件记
+"判了什么、最后怎样"（事后可查，含 `approve_ms`）；本事件在**发出请求的那一刻**落账——
+前端不必等回答就能把请求放进待批准队列，并把该智能体显示为 `waiting_approval`。
+记在发起请求的智能体自己的事件流上（带 `parent_id`）。
+只有在**拿到共享审批锁之后**才落账：等锁期间被取消时请求还没发出，这条事件与对应的
+`approval_resolved` 都不记（不留孤儿）。
+
+| 字段 | 类型 | 含义 |
+|---|---|---|
+| `tool_call_id` | `str` | 对应的工具调用 |
+| `tool_name` | `str` | 工具名 |
+| `action` | `str` | 请求批准的动作：`read` / `write` / `exec` / `network` / `unknown` |
+| `targets` | `tuple[str, ...]` | 请求批准的**具体值**（规范化后的路径 / 主机；opaque 工具可为空） |
+| `reason` | `str` | 判定给出的原因（为什么需要人点头） |
+
+### `ApprovalResolvedEvent`（M7-11）
+
+一次审批请求**得到了回答**。`approved=False` 既可能是人拒绝、等待被打断
+（`approver="cancelled"`），也可能是审批器自己出了错（`approver="error"`）——对工具调用来说
+结果一样（按拒绝收尾），审计上要分得清。
+与 `approval_requested` 成对出现（`tool_call_id` 相同）：请求一旦发出就一定有回答。
+
+| 字段 | 类型 | 含义 |
+|---|---|---|
+| `tool_call_id` | `str` | 对应的工具调用 |
+| `tool_name` | `str` | 工具名 |
+| `approved` | `bool` | 是否批准 |
+| `targets` | `tuple[str, ...]` | 实际批准的目标（以回答为准；等待被打断时为空） |
+| `approver` | `str` | 谁回答的：审批器自报的名字（队列式审批器为 `tui`）；等待被打断时为 `cancelled`；审批器自身抛异常时为 `error` |
 
 ## 流式事件（不进日志）
 

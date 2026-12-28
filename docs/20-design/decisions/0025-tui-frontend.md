@@ -1,6 +1,6 @@
 # ADR-0025：TUI 前端、事件泵与待批准队列
 
-> 状态：草稿（M7 开工时写，M7 收尾定稿）
+> 状态：草稿（M7-10～M7-12 已落地；M7 收尾定稿）
 > 日期：2026-12-26
 
 ## 背景
@@ -73,6 +73,95 @@ M7 要补的是它没定的三件事：
 
 - **主动把 `app/tui/**` 纳入两条前端守卫**（不访问核心私有属性、不直接引用 `FileSessionLog`）；
 - 守卫条数同步 `docs/30-guide/development.md`（有元测试守这条）。
+
+**M7-10 落地（2026-12-28）**：TUI 骨架与事件泵落地，REPL 退役仍留给 M7-12——
+
+- **`src/meteor/app/tui/`**（新建）：`pump.py` 事件泵 = `EventStream.add_listener` → 攒批
+  （16 条一批；不满一批的在事件循环下一拍投递）→ `app.post_message(EventBatch)`，缓冲区
+  取放都在锁内、调度用 `call_soon_threadsafe`——任意线程 emit 都不丢、不乱序；
+  `approver.py` 队列式审批器 `QueueApprover`（第三个实现，不依赖 Textual）：FIFO、等待者被
+  取消时从队列摘除、退出时 `deny_all()`；`app.py` `MeteorApp`：挂载时先从 **树级快照**
+  （`tree_snapshot`）重放全貌，再把增量事件按 `agent_id` 分流到各智能体的面板；两态 Ctrl-C
+  自己覆盖 `Binding("ctrl+c", "cancel_turn", priority=True)`（Textual 默认是 `help_quit`）：
+  有 turn 在跑 → `agent.cancel.cancel()` 协作取消（沿树级联），没有 → 清空当前输入行
+  （退出靠 `/exit` / Ctrl-Q / Ctrl-D）；
+  `turn_runner.py` 的 `run_tui_turn` 用 `tui_signal_installer` 让 `run_turn_with_sigint`
+  **不装 SIGINT** 处理器（Ctrl-C 是按键事件，不是 SIGINT），SIGTERM 照常装（外部终止仍走
+  协作取消），`require_tty` 在无 TTY 时抛 `NoTtyError` 并指向 `-p` / `--json`；
+- **守卫**：两条前端守卫改为按 glob 纳入 `app/tui/**`（`_frontend_renderer_files()`），
+  条数不变（31）；守卫按源码文本查 `FileSessionLog`，连 TUI 文档字符串里的提法都会被抓到——
+  TUI 源码里不能出现这个字面量；
+- **测试**：`tests/test_m7_tui_skeleton.py`（20 用例）：1000 条增量不丢不乱序且按批投递、
+  跨线程 emit、审批 FIFO / 取消摘除 / 退出拒绝、审批等待期间泵照常、挂载时快照重放、
+  按 `agent_id` 分流、真实 `run_agent` 的 Ctrl-C 协作取消与两态退出、无 TTY 出路、守卫覆盖。
+  测试同步原语用计数 + `asyncio.Event`（`MeteorApp.wait_handled` / `wait_for_event_type`），
+  不用 `pilot.pause()`；
+- **依赖**：`textual>=8.2`（实测 8.2.8）进 `pyproject.toml` 与 `pdm.lock`，ADR-0003 库表加一行。
+- **对照检查补修（2026-12-28）**：
+  - 事件泵的**顺序纪律**：跨线程 emit 的满批不能就地 `post_message`（循环线程外的投递是延迟
+    入队，会排到先前已排队批次的后面）——排进有序队列，由 `_flush` 在循环线程按序送出；只有
+    在循环线程里且队列为空时才就地投递；
+  - 队列式审批器 **fail-closed**：`resolve(targets=…)` 传入的目标与请求毫无交集时按拒绝收尾
+    （绝不产出"批准了空集"）；队头已被取消时跳到下一条；`pending` 不再列出已取消的请求。
+
+**M7-10 局限（已在 M7-11 / M7-12 补齐）**：本步只是骨架——输入框、斜杠命令、待批准面板与
+预算仪表见下面「M7-11 落地」；CLI 入口接入与 REPL 退役见「M7-12 落地」。
+
+**M7-11 落地（2026-12-28）**：四件套 + 审批事件 + 共享审批锁——
+
+- **`approval_requested` / `approval_resolved` 事件**（`tools/pipeline.py` 在 `ask` 前后落账，
+  `LOG_FORMAT_VERSION` 仍为 1）：前端在人还没回答时就能把请求放进待批准队列；等待被打断时
+  `approval_resolved.approver="cancelled"`，审计上与人拒绝分得清（字段见事件字典）；
+- **`AgentStatus.waiting_approval` 定形**：管道在 `ask` 期间把智能体状态置为 `waiting_approval`、
+  回答后恢复 `running`（ADR-0018 决定六的搁置到此结束）；
+- **跨智能体共享一把审批锁**：`agent/tree.py::shared_approval_lock` 把锁挂在根句柄上，
+  `loop.py` 换用它（+1 行导入，289 → 290）——并行子智能体的 `ask` 串行，待批准队列任何
+  时刻最多一条在等；
+- **四件套**（`app/tui/app.py`）：
+  - 智能体树面板——从 `tree_snapshot` 渲染父子与深度，派生 / 结束 / turn 时刷新，并按
+    `approval_requested` / `approval_resolved` 标出"等待批准"；
+  - 可折叠子智能体面板——根展开、子默认折叠；折叠期间内容照常记进面板历史（Textual 的
+    `RichLog` 隐藏时不渲染，所以面板自带 `history` + `Static`），展开即可见；`Ctrl-O` 切换全部子面板；
+  - 待批准队列——`F1` 批准队头、`F2` 拒绝队头。输入框始终聚焦，可打印字符都会进输入框，
+    所以不用 `y` / `n` 而用功能键；队列显示工具名、动作、目标与 opaque 工具的命令；
+  - 预算仪表——数字直接来自 `project_tree_budget` / `project_budget`（与账本同一份投影），
+    树级合计 = 根的会话累计账本，并显示树级上限；只在事件到达时刷新，不轮询。
+- **测试**：`tests/test_m7_tui_panels.py`（10 用例）：并发输出按 agent 归类不混、折叠不刷屏 /
+  展开可见、等批准时另一个智能体照常推进、拒绝记账、共享锁串行化（队列峰值为 1）、
+  预算仪表与 `budget.py` 投影逐项对账。
+- **对照检查补修（2026-12-28）**：
+  - 审批事件的成对边界：等锁期间被取消**不记任何事件**（请求还没发出）；审批器自身抛异常记
+    `approval_resolved(approved=False, approver="error")`；等锁与等回答一样能被协作取消打断；
+  - 树面板的"等待批准"按审批事件自身的批次刷新（不再依赖别的批次顺带触发）；
+  - 预算仪表只在账本会变的事件（助手消息 / 派生 / 结束）到达时重算；
+  - 树级上限与判定同口径（`tree_budget_of`：孤儿句柄没有树级上限，不显示）。
+
+**M7-12 落地（2026-12-28）**：REPL 退役——
+
+- `src/meteor/app/repl.py` 删除、`prompt-toolkit` 依赖移除（`pyproject.toml` / `pdm.lock` / ADR-0003）；
+  `meteor` 无 `-p` 时默认 TUI，无 TTY 时退出码 2 并指向 `-p` / `--json`；
+- 斜杠命令迁到 `app/tui/commands.py`（`/snapshot` `/sessions` `/fork <N>` `/undo [N]` `/help` `/exit`），
+  命令实现只返回要显示的行；`/fork` 沿用"新分支要重装什么"模板（沙箱 → 钩子 → MCP → 判定 → 审批器），
+  切分支后重接事件泵；
+- 两态 Ctrl-C：运行态经 `run_turn_with_sigint(..., controller=)` 注入的同一个 `TurnSignals` 处理
+  （第一次协作取消、第二次强制中断）；输入态清空当前行；退出靠 `/exit` / Ctrl-Q / Ctrl-D，
+  退出时若还有一轮在跑直接强制中断（循环补齐配对事件，不留悬空 `tool_call_id`）；
+- `ReplRenderer` 搬到 `app/stream_render.py`（`StreamRenderer`），`-p` 单次非 JSON 模式仍用它；
+  `TerminalApprover` 保留（`-p` 模式用）；前端守卫的文件列表 = `json_mode` + `stream_render` + `app/tui/**`；
+- 测试：`tests/test_m7_tui_commands.py`（26 用例，含真实 HTTP 假模型端到端）；REPL 侧被删用例与
+  TUI 侧等价用例的对照表见 `notes/m7/step-12-repl-retirement.md`。
+- **对照检查补修（2026-12-28）**：
+  - **提交时机**：`enter` 绑定在按键冒泡到屏幕之后才触发，一次读入的多行会被拼成一行
+    （`/snapshot/exit`）——输入框自己拦下回车并在 `_on_key` 里提交（先清空再发 `Submitted`），
+    连续两行逐行提交，`/exit` 不再被并掉；多行粘贴保留每一行（拼成一行文本，不再只取首行）；
+  - 轮次运行中拒绝 `/undo` / `/fork`（等它结束或 Ctrl-C 取消后再用）；命令执行抛异常时把错误
+    写进通知区（不再静默失败）；
+  - **分支代数**：切分支后旧分支在途的批次按 `epoch` 丢弃（不会画到新分支的面板上），面板 id
+    用单调序号（同一智能体在不同分支各有一个面板）；
+  - TUI 只装 SIGTERM（见上）；成本上限不生效的提示进通知区（TUI 接管终端后 stderr 会被
+    备用屏幕盖住）；
+  - 真实伪终端冒烟：`tests/test_m7_tui_pty.py`（默认跳过，`METEOR_PTY_SMOKE=1` 显式执行）覆盖
+    连发两行、连发含 `/exit`、真实一轮 + 输入态 Ctrl-C、运行态 Ctrl-C 取消、无 TTY 出路。
 
 ## 理由
 

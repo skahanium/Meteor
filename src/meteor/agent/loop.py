@@ -23,6 +23,7 @@ from meteor.agent.cleanup import abort_unfinished_turn
 from meteor.agent.handle import AgentHandle, RunResult
 from meteor.agent.steering import drain_steering, has_pending
 from meteor.agent.tool_results import record_tool_outcomes
+from meteor.agent.tree import open_turn, shared_approval_lock
 from meteor.cancel import CancelError
 from meteor.hooks.base import fire_and_record
 from meteor.model.base import ModelError
@@ -32,7 +33,7 @@ from meteor.types import (
     AgentCancelledEvent, AssistantMessageEvent, ErrorEvent, HarnessMessageEvent, HookPayload,
     Message, MessageDone, ModelRequest, ReasoningDelta, ReasoningDeltaEvent, TextDelta, TextDeltaEvent,
     ToolCallBlock, ToolCallDelta, ToolCallStartedEvent, ToolResultBlock, ToolResultEvent,
-    TurnFinishedEvent, TurnStartedEvent, Usage,
+    TurnFinishedEvent, Usage,
 )
 
 __all__ = ["run_agent"]
@@ -52,7 +53,7 @@ async def run_agent(agent: AgentHandle, *, turn_id: str | None = None) -> RunRes
     agent.status = "running"
     agent.active_tool_calls = ()
     try:
-        agent.record(TurnStartedEvent(agent_id=agent.id, parent_id=agent.parent_id, turn_id=tid))
+        open_turn(agent, tid)  # 非根智能体在没有祖先 turn 开着时由父链托管续写（tree.py）
         scoped_tools = agent.tools.narrow(agent.spec.allowed_tools)
         tool_specs = scoped_tools.specs()
         while True:
@@ -216,8 +217,8 @@ async def _execute_tool_batch(
 
     agent.active_tool_calls = tuple(call.id for call in tool_calls)
     batch_cancel = agent.cancel.child()
-    # 同一批并行工具共用一把锁：多个 ask 必须串行，否则终端提示会叠在一起。
-    approval_lock = asyncio.Lock()
+    # 审批锁整棵树共用（M7-11）：同一批并行工具、乃至并行的子智能体，多个 ask 必须串行。
+    approval_lock = shared_approval_lock(agent)
 
     async def run_one(call: ToolCallBlock) -> tuple[ToolResultBlock, int]:
         started = time.perf_counter()

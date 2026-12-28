@@ -58,9 +58,22 @@ def test_only_model_layer_and_testing_import_httpx() -> None:
         )
 
 
+def _frontend_renderer_files() -> list[str]:
+    """受两条前端守卫约束的文件：JSON 渲染器、``-p`` 单次模式的流式渲染器，以及 **TUI 的全部文件**。
+
+    ``app/tui/`` 按 glob 整目录纳入（M7-10 / D14）——只枚举几个文件名的守卫对新增目录形同虚设。
+    M7-12 起 REPL 已退役，它的渲染器搬到 ``stream_render.py``（仍受守卫约束）。
+    """
+    files = ["src/meteor/app/json_mode.py", "src/meteor/app/stream_render.py"]
+    files.extend(
+        str(path) for path in sorted(Path("src/meteor/app/tui").rglob("*.py"))
+    )
+    return files
+
+
 def test_app_renderers_do_not_access_private_agent_internals() -> None:
-    """ADR-0011：前端渲染器（json_mode / repl）不得触碰核心循环私有函数或日志内部结构。"""
-    for rel in ("src/meteor/app/json_mode.py", "src/meteor/app/repl.py"):
+    """ADR-0011：前端渲染器（json_mode / stream_render / tui）不得触碰核心循环私有函数或日志内部结构。"""
+    for rel in _frontend_renderer_files():
         source = Path(rel).read_text(encoding="utf-8")
         tree = ast.parse(source)
         for node in ast.walk(tree):
@@ -107,8 +120,8 @@ def test_fork_layers_respect_architecture_boundaries() -> None:
 
 
 def test_app_renderers_do_not_import_file_session_log_directly() -> None:
-    """M2-6：前端渲染器只调公开会话接线 API，不直接碰 FileSessionLog。"""
-    for rel in ("src/meteor/app/json_mode.py", "src/meteor/app/repl.py"):
+    """M2-6：前端渲染器（含 ``app/tui/``）只调公开会话接线 API，不直接碰 FileSessionLog。"""
+    for rel in _frontend_renderer_files():
         source = Path(rel).read_text(encoding="utf-8")
         assert "FileSessionLog" not in source, f"{rel} 不应直接引用 FileSessionLog"
 
@@ -207,12 +220,17 @@ def test_terminal_approver_lives_in_app_not_permission() -> None:
 
 
 def test_approval_protocol_has_second_implementation() -> None:
-    """解耦地图 #7：审批接缝值得存在，是因为已经有第二个实现（终端 vs 无人值守）。"""
+    """解耦地图 #7：审批接缝值得存在，是因为已经有第二个实现（终端 vs 无人值守）。
+
+    M7-11 起是第三个：队列式审批器（TUI 用，等回答时界面不卡住）也满足同一协议。
+    """
     from meteor.app.approver import TerminalApprover
+    from meteor.app.tui.approver import QueueApprover
     from meteor.permission.approval import Approver, DenyAllApprover
 
     assert isinstance(DenyAllApprover(), Approver)
     assert isinstance(TerminalApprover(console=None), Approver)
+    assert isinstance(QueueApprover(), Approver)
 
 
 def _meteor_imports(path: Path) -> set[str]:

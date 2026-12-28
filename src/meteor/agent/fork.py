@@ -18,22 +18,28 @@ turn 边界（``before_user_message``）。
 
 复制源严格只读（走 ``read_events_readonly``，连尾部半行都不修改原文件）；
 复制后再校验一次并与原前缀逐条比对，漏事件或顺序错都会当场发现。
+
+**多智能体（M7-9）**：整棵树共用一个日志，复制的前缀天然包含子智能体的事件
+（不按 ``agent_id`` 过滤）；复制完按前缀里的血缘重建整棵句柄树，新分支上
+``parent_id`` 与原分支逐条一致，父链装配与恢复同款（见 ``agent/recovery.py``）。
 """
 
 from __future__ import annotations
 
 import shutil
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 from meteor.agent.events import EventStream
 from meteor.agent.handle import AgentHandle
+from meteor.agent.recovery import TreeAssembly, rebuild_tree
 from meteor.context.assembler import (
     CompactingAssembler,
     ContextAssembler,
     DefaultContextAssembler,
 )
-from meteor.context.fork import ForkError, ForkPoint, ForkView
+from meteor.context.fork import ForkError, ForkPoint, ForkView, root_agent_id
 from meteor.context.log import FileSessionLog, read_events_readonly
 from meteor.context.recovery import validate_log
 from meteor.model.base import ModelProvider
@@ -48,7 +54,7 @@ from meteor.session import (
 )
 from meteor.tools.base import ToolRegistry
 from meteor.tools.snapshot import SnapshotStore
-from meteor.types import AgentSpec, AssistantMessageEvent, Boundary, LogEvent, PriceTable
+from meteor.types import AgentSpec, Boundary, Budget, LogEvent, PriceTable
 
 __all__ = ["ForkedAgent", "fork_agent"]
 
@@ -71,6 +77,8 @@ class ForkedAgent:
     copied_events: int
     #: 打开日志时产生的告警（尾部半行等）。
     warnings: tuple[str, ...] = ()
+    #: 按复制出的前缀重建的整棵句柄树（M7-9：分叉保留整棵树），按 agent_id 索引。
+    handles: dict[str, AgentHandle] = field(default_factory=dict)
 
     @property
     def agent_id(self) -> str:
@@ -110,16 +118,29 @@ def fork_agent(
     state_dir: Path | None = None,
     session_id: str | None = None,
     session_budget: SessionBudget | None = None,
+    budget: Budget | None = None,
+    engine: Any | None = None,
+    approver: Any | None = None,
+    sandbox: Any | None = None,
+    hooks: Any | None = None,
+    mcp: Any | None = None,
+    parent: AgentHandle | None = None,
 ) -> ForkedAgent:
     """从 ``base`` 会话分叉出一条新路径。
 
+    **分叉保留整棵树（M7-9）**：复制的是整棵树在该分叉点之前的前缀（不按 ``agent_id``
+    过滤子智能体的事件），复制完再按前缀里的血缘重建整棵句柄树——新分支上根写的
+    事件 ``parent_id`` 仍为空、子写的仍指向父，血缘与原分支逐条一致。
+
     Args:
         base: 源会话身份（原日志不会被修改）。
-        fork_point: 分叉点（按 ``seq`` 或按第 N 条用户消息）。
+        fork_point: 分叉点（按 ``seq``、按第 N 条用户消息，或按某个智能体的第 N 条用户消息）。
         model: 模型提供者。
         tools: 工具注册表。
         spec: 智能体规格；缺省时沿用源会话的 model / workspace。
-        agent_id: 分叉出的智能体 id。
+        budget: 本次生效的预算（接线层按 显式 > 会话记录 > 本次启动配置 算好传入）；
+            分叉非根智能体时脚手架与子句柄都靠它沿用会话的预算上限。缺省用默认预算。
+        agent_id: 分叉出的智能体 id（新分支上要继续对话的那个节点；整棵树都会重建）。
         events: 事件流；缺省新建。
         assembler: 上下文投影器；缺省**带压缩的** ``CompactingAssembler``
             （与 ``AgentHandle`` 默认一致；只读分叉视图上它自动跳过记账）。
@@ -129,13 +150,22 @@ def fork_agent(
             为假时只返回一个只读视图上的句柄，不落盘。
         state_dir: 新会话的状态目录；缺省沿用源会话所在的状态目录。
         session_id: 显式指定新会话 id；缺省自动生成。
+        engine: 目标句柄的判定器（M7-9）；它的后代从它逐级 ``derive_child``。
+        approver: 审批器，整棵重建的树沿用。
+        sandbox: 沙箱状态，整棵重建的树沿用。
+        hooks: 钩子注册表，整棵重建的树沿用；缺省用句柄自带的空注册表。
+        mcp: MCP 运行时（共享、不拥有），整棵重建的树沿用。
+        parent: 把新分支的目标句柄接到一个现存的父句柄之下；日志里记录的父智能体
+            必须与它一致（用法与 ``restore_agent`` 相同）。
 
     Returns:
         ``ForkedAgent``：``.agent`` 是可继续对话的句柄，``.session`` 是新会话身份
-        （未落盘时为 None）。用 ``with`` 或 ``.close()`` 关闭新日志。
+            （未落盘时为 None），``.handles`` 是重建出的整棵树。用 ``with`` 或 ``.close()``
+            关闭新日志。
 
     Raises:
         ForkError: 分叉点越界，或前缀不干净（截断在 turn 中间）。
+        RecoveryError: ``parent`` 与前缀里的血缘不一致，或子判定器无法从父引擎派生。
         meteor.session.SessionError: 新会话 id 已被占用，或会话目录落在工作区之内。
         meteor.context.log.SessionLogError: 源日志格式版本不匹配或中间行损坏。
     """
@@ -148,37 +178,56 @@ def fork_agent(
     _reject_unclean_prefix(prefix, base=base, fork_point=fork_point)
     warnings = tuple(source_warnings)
 
-    resolved_spec = spec if spec is not None else _spec_from_base(base, agent_id)
+    resolved_spec = spec if spec is not None else _spec_from_base(base, agent_id, budget=budget)
     stream = events if events is not None else EventStream()
     ctx = (
         assembler
         if assembler is not None
         else CompactingAssembler(inner=DefaultContextAssembler())
     )
+    assembly = TreeAssembly(
+        engine=engine, approver=approver, sandbox=sandbox, hooks=hooks, mcp=mcp
+    )
+    root_id = root_agent_id(prefix) or agent_id
+    root_spec = (
+        resolved_spec
+        if agent_id == root_id
+        else _spec_from_base(base, root_id, budget=budget)
+    )
+
+    def build(log: Any, copied: tuple[LogEvent, ...], *, full_output_dir: Path | None,
+              snapshot_store: SnapshotStore | None) -> dict[str, AgentHandle]:
+        return rebuild_tree(
+            copied,
+            agent_id=agent_id,
+            log=log,
+            stream=stream,
+            tools=tools,
+            model=model,
+            # 没给 spec 时交给 rebuild_tree 按血缘重建（目标是子智能体时不能套根规格）。
+            spec=spec,
+            root_spec=root_spec,
+            workspace=Path(root_spec.boundary.workspace),
+            assembler=ctx,
+            max_output_chars=max_output_chars,
+            full_output_dir=full_output_dir,
+            prices=prices,
+            snapshot_store=snapshot_store,
+            assembly=assembly,
+            parent=parent,
+        )
 
     if not new_session:
         view = ForkView(prefix)
-        handle = AgentHandle(
-            id=agent_id,
-            spec=resolved_spec,
-            model=model,
-            tools=tools,
-            log=view,
-            events=stream,
-            assembler=ctx,
-            max_output_chars=max_output_chars,
-            prices=prices,
-        )
-        handle.step = sum(
-            1 for event in view.events_for(agent_id) if isinstance(event, AssistantMessageEvent)
-        )
+        handles = build(view, prefix, full_output_dir=None, snapshot_store=None)
         return ForkedAgent(
-            agent=handle,
+            agent=handles[agent_id],
             session=None,
             base_session_id=base.session_id,
             fork_point=fork_point,
             copied_events=len(prefix),
             warnings=warnings,
+            handles=handles,
         )
 
     preexisting = _preexisting_sibling_dirs(
@@ -195,8 +244,15 @@ def fork_agent(
     try:
         log = FileSessionLog(info.events_path)
         _copy_prefix(log, prefix, base=base, fork_point=fork_point)
+        # 复制完按新日志里的血缘重建整棵树（M7-9）：失败同样回滚，不留半成品会话目录。
+        handles = build(
+            log,
+            log.all_events(),
+            full_output_dir=session_temp_dir(info),
+            snapshot_store=SnapshotStore(info.snapshot_dir),
+        )
     except BaseException:
-        # 建日志或复制前缀失败都不能留下半成品会话目录（含 M5-8 的 tmp/ 与 snapshots/）：
+        # 建日志、复制前缀或重建句柄树失败都不能留下半成品会话目录（含 M5-8 的 tmp/ 与 snapshots/）：
         # 那会被 list_sessions 当成有效会话，或留下无主的临时/快照目录。
         # 分叉**之前就已存在**的孤儿目录不动——与 new_session 的失败回滚同一口径。
         if log is not None:
@@ -212,29 +268,14 @@ def fork_agent(
                 pass
         raise
 
-    handle = AgentHandle(
-        id=agent_id,
-        spec=resolved_spec,
-        model=model,
-        tools=tools,
-        log=log,
-        events=stream,
-        assembler=ctx,
-        max_output_chars=max_output_chars,
-        full_output_dir=session_temp_dir(info),
-        prices=prices,
-        snapshot_store=SnapshotStore(info.snapshot_dir),
-    )
-    handle.step = sum(
-        1 for event in log.events_for(agent_id) if isinstance(event, AssistantMessageEvent)
-    )
     return ForkedAgent(
-        agent=handle,
+        agent=handles[agent_id],
         session=info,
         base_session_id=base.session_id,
         fork_point=fork_point,
         copied_events=len(prefix),
         warnings=warnings,
+        handles=handles,
     )
 
 
@@ -328,10 +369,11 @@ def _copy_prefix(
         )
 
 
-def _spec_from_base(base: SessionInfo, agent_id: str) -> AgentSpec:
-    """沿用源会话记录的 model / workspace 重建规格。"""
+def _spec_from_base(base: SessionInfo, agent_id: str, *, budget: Budget | None = None) -> AgentSpec:
+    """沿用源会话记录的 model / workspace 重建规格；``budget`` 是本次生效的预算。"""
     return AgentSpec(
         name=agent_id,
         model=base.model,
         boundary=Boundary(workspace=base.workspace),
+        budget=budget if budget is not None else Budget(),
     )

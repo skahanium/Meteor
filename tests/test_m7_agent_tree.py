@@ -243,14 +243,20 @@ class TestFinishAndEvents:
         _ = b
 
     def test_lineage_is_valid_after_spawn(self, tmp_path: Path) -> None:
-        """派生后 ``validate_log`` 通过：``parent_id`` 指向的智能体出现得更早。"""
+        """派生后 ``validate_log`` 通过：``parent_id`` 指向的智能体出现得更早。
+
+        子的 turn 嵌在父的 turn 内（M7-9 不变量 8）——与 ``delegate`` 在父的工具
+        调用里执行子循环的真实形态一致。
+        """
         provider = _provider()
         root = _root(provider, tmp_path)
         root.add_user_message("根问")
         a = spawn_child(root, "a")
+        root.record(TurnStartedEvent(agent_id="root", turn_id="t-root"))
         a.add_user_message("A 问")
         a.record(TurnStartedEvent(agent_id="a", parent_id="root", turn_id="t-a"))
         a.record(TurnFinishedEvent(agent_id="a", parent_id="root", turn_id="t-a", finish_reason="stop"))
+        root.record(TurnFinishedEvent(agent_id="root", turn_id="t-root", finish_reason="stop"))
 
         problems = validate_log(root.log.all_events())
         assert problems == [], f"派生后日志不合法：{problems}"
@@ -463,9 +469,13 @@ class TestRunAgentEndToEnd:
         root_result = await run_agent(root, turn_id="t-root")
         assert root_result.text == "根完成"
 
+        # 子 turn 嵌在父 turn 内（M7-9 不变量 8）：与 delegate 在父的工具调用里
+        # 执行子循环同形——父的 turn 打开期间子智能体才跑。
+        root.record(TurnStartedEvent(agent_id="root", turn_id="t-root-2"))
         child.add_user_message("子问")
         child_result = await run_agent(child, turn_id="t-child")
         assert child_result.text == "子完成"
+        root.record(TurnFinishedEvent(agent_id="root", turn_id="t-root-2", finish_reason="stop"))
 
         problems = validate_log(root.log.all_events())
         assert problems == [], f"共享日志不合法：{problems}"

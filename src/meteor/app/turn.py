@@ -1,7 +1,8 @@
 """单轮执行辅助：把 Ctrl-C / SIGTERM 映射为协作取消（M5-7 信号升级）。
 
-放在这里而不是 ``repl.py``，是为了让 JSON 模式与 CLI 单次模式也能复用同一套
-取消语义，而不必为了一个信号处理函数去加载 ``prompt_toolkit``（见解耦地图）。
+放在这里而不是某个前端里，是为了让 JSON 模式、CLI 单次模式与 TUI 都能复用同一套
+取消语义（TUI 把 Ctrl-C 当按键事件，经 ``controller`` 注入走同一套两态逻辑），
+而不必为了一个信号处理函数去加载任何前端库（见解耦地图）。
 
 三条信号纪律：
 
@@ -26,6 +27,7 @@ __all__ = [
     "run_turn_with_sigint",
     "TurnSignals",
     "SignalInstaller",
+    "install_signal_handler",
     "CTRL_C_REASON",
     "FORCE_CANCEL_REASON",
     "SIGTERM_REASON",
@@ -84,7 +86,7 @@ class TurnSignals:
             task.cancel()
 
 
-def _install_signal_handler(
+def install_signal_handler(
     loop: asyncio.AbstractEventLoop,
     sig: signal.Signals,
     handler: Callable[[], None],
@@ -104,18 +106,21 @@ async def run_turn_with_sigint(
     agent: AgentHandle,
     *,
     installer: SignalInstaller | None = None,
+    controller: TurnSignals | None = None,
 ) -> RunResult:
     """运行一轮 ``run_agent``，期间把 Ctrl-C / SIGTERM 映射为协作取消。
 
     ``installer`` 可注入（端到端测试用它捕获 handler，手动触发信号而不发给真实进程）。
+    ``controller`` 可注入（TUI 用：Textual 把 Ctrl-C 当按键事件交给自己的绑定，
+    再调用这个控制器的 ``sigint()``——与信号路径共用同一套两态逻辑，M7-12）。
     """
     loop = asyncio.get_running_loop()
-    controller = TurnSignals(agent)
-    install = installer if installer is not None else _install_signal_handler
+    signals = controller if controller is not None else TurnSignals(agent)
+    install = installer if installer is not None else install_signal_handler
     removers: list[Callable[[], None]] = []
     for sig, handler in (
-        (signal.SIGINT, controller.sigint),
-        (signal.SIGTERM, controller.sigterm),
+        (signal.SIGINT, signals.sigint),
+        (signal.SIGTERM, signals.sigterm),
     ):
         remove = install(loop, sig, handler)
         if remove is not None:
@@ -123,7 +128,7 @@ async def run_turn_with_sigint(
 
     try:
         current = asyncio.create_task(run_agent(agent))
-        controller.bind_task(current)
+        signals.bind_task(current)
         return await current
     except CancelError:
         # 取消**之后**才抛出的 CancelError 会穿出 ``run_agent``（钩子在 ``before_request``

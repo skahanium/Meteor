@@ -27,17 +27,23 @@
 
 from __future__ import annotations
 
+import asyncio
+from collections.abc import Iterable, Sequence
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 from meteor.cancel import CancelToken
+from meteor.context.recovery import read_lineage
 from meteor.types import (
     AgentFinishedEvent,
     AgentSpawnedEvent,
     AgentSpec,
     Budget,
+    LogEvent,
     TreeNodeSnapshot,
     TreeSnapshot,
+    TurnFinishedEvent,
+    TurnStartedEvent,
 )
 
 if TYPE_CHECKING:  # pragma: no cover - 类型检查用
@@ -47,6 +53,7 @@ __all__ = [
     "TreeError",
     "DepthLimitError",
     "spawn_child",
+    "attach_child",
     "check_spawnable",
     "finish_child",
     "discard_subtree",
@@ -57,6 +64,8 @@ __all__ = [
     "depth_of",
     "root_of",
     "effective_tree_budget",
+    "shared_approval_lock",
+    "open_turn",
     "tree_snapshot",
 ]
 
@@ -152,18 +161,7 @@ def spawn_child(
         events=parent.events,
         cancel=parent.cancel.child() if cancel is None else cancel,
     )
-    child.parent = parent
-    child.depth = parent.depth + 1
-    child.tree_budget = effective_tree_budget(parent)
-    parent.children.append(child)
-    if parent.reap_hook is None:
-        # 父结束 → 子必须结束（ADR-0023）：每个父只挂一次「取消即回收子树」的回调
-        # （不往 loop.py 加行）；回收钩子给异常路径（``abort_unfinished_turn``）复用，
-        # ``replace_cancel`` 换令牌时会重新挂到新令牌上（见 ``AgentHandle.replace_cancel``）。
-        parent.reap_hook = lambda reason: discard_children(parent, reason=reason)
-        parent.cancel.on_cancel(
-            lambda _reason, _parent=parent: _parent.reap_children("cancelled")
-        )
+    attach_child(parent, child)
 
     if record_event:
         parent.record(
@@ -178,6 +176,32 @@ def spawn_child(
             )
         )
     return child
+
+
+def attach_child(parent: AgentHandle, child: AgentHandle) -> None:
+    """把一个已构造好的子句柄接到 ``parent`` 之下——**不记** ``AgentSpawnedEvent``。
+
+    与 ``spawn_child`` 的"接父子引用"是同一段接线，只写一遍：父指针 / 子列表 / 深度 /
+    树级预算，以及"父结束 → 子必须结束"的取消级联与回收钩子（每个父只挂一次）。
+    重复接到同一个父上是幂等的（不会在 ``children`` 里出现两次）。
+
+    恢复与分叉（M7-9）从日志血缘重建句柄树时用它：那时 ``AgentSpawnedEvent`` 早已在
+    日志里，不能再记一条；取消令牌由调用方在构造子句柄时传 ``parent.cancel.child()``。
+    """
+    child.parent_id = parent.id
+    child.parent = parent
+    child.depth = parent.depth + 1
+    child.tree_budget = effective_tree_budget(parent)
+    if not any(existing is child for existing in parent.children):
+        parent.children.append(child)
+    if parent.reap_hook is None:
+        # 父结束 → 子必须结束（ADR-0023）：每个父只挂一次「取消即回收子树」的回调
+        # （不往 loop.py 加行）；回收钩子给异常路径（``abort_unfinished_turn``）复用，
+        # ``replace_cancel`` 换令牌时会重新挂到新令牌上（见 ``AgentHandle.replace_cancel``）。
+        parent.reap_hook = lambda reason: discard_children(parent, reason=reason)
+        parent.cancel.on_cancel(
+            lambda _reason, _parent=parent: _parent.reap_children("cancelled")
+        )
 
 
 def finish_child(
@@ -310,6 +334,21 @@ def effective_tree_budget(agent: AgentHandle) -> Budget:
     return root.spec.budget
 
 
+def shared_approval_lock(agent: AgentHandle) -> asyncio.Lock:
+    """整棵树共用的审批锁（M7-11）：挂在根句柄上、首次用到时创建。
+
+    M3 时每批并行工具一把锁就够（只有根一个智能体）；多智能体之后，两个子智能体
+    同时 ``ask`` 会让提示叠在一起——锁的粒度必须是**整棵树**。非根节点沿 ``parent``
+    走到根再取，和树级预算同一口径（恢复 / 分叉重建的树也成立）。
+    """
+    root = root_of(agent)
+    lock = root.approval_lock
+    if not isinstance(lock, asyncio.Lock):
+        lock = asyncio.Lock()
+        root.approval_lock = lock
+    return lock
+
+
 def tree_snapshot(agent: AgentHandle) -> TreeSnapshot:
     """从单节点 ``AgentSnapshot`` **聚合**出整棵树的 ``TreeSnapshot``（D5）。
 
@@ -333,3 +372,41 @@ def tree_snapshot(agent: AgentHandle) -> TreeSnapshot:
 
     visit(root)
     return TreeSnapshot(root_id=root.id, nodes=tuple(nodes))
+
+
+def _has_open_turn(events: Sequence[LogEvent], agent_ids: Iterable[str]) -> bool:
+    """这些智能体里有没有哪一个的 turn 还开着（按日志顺序配对开始 / 收尾）。"""
+    wanted = set(agent_ids)
+    open_turns: dict[str, str] = {}
+    for event in events:
+        if isinstance(event, TurnStartedEvent):
+            if event.agent_id in wanted:
+                open_turns[event.agent_id] = event.turn_id
+        elif isinstance(event, TurnFinishedEvent):
+            if open_turns.get(event.agent_id) == event.turn_id:
+                open_turns.pop(event.agent_id, None)
+    return bool(open_turns)
+
+
+def open_turn(agent: AgentHandle, turn_id: str) -> None:
+    """记一条 ``TurnStartedEvent``；非根智能体在没有祖先 turn 开着时，由父链托管续写。
+
+    子智能体正常只在父的循环里跑（``delegate`` 在父的工具调用里执行子的 ``run_agent``），
+    所以子的 turn 开始时一定有祖先的 turn 开着（``validate_log`` 不变量 8）。但**恢复 /
+    分叉出的非根智能体**可以直接续写——那时所有 turn 都已收尾，续写出来的日志会被严格
+    恢复拒绝。这里在祖先链上按 根 → 父 的顺序各开一个 ``host-<turn_id>-<祖先 id>``
+    边界，把续写托管给父链；轮次结束时由 ``agent/cleanup.py`` 按相反顺序收尾（见
+    ``abort_unfinished_turn``）。正常委派（祖先 turn 已开着）不会多记任何事件。
+    """
+    events = agent.log.all_events()
+    lineage = read_lineage(events)
+    ancestors = lineage.ancestors(agent.id)
+    if ancestors and not _has_open_turn(events, ancestors):
+        for ancestor in reversed(ancestors):  # 根 → … → 直接父
+            parent_id = lineage.parent_of(ancestor)
+            host_id = f"host-{turn_id}-{ancestor}"
+            agent.host_turns.append((ancestor, parent_id, host_id))
+            agent.record(
+                TurnStartedEvent(agent_id=ancestor, parent_id=parent_id, turn_id=host_id)
+            )
+    agent.record(TurnStartedEvent(agent_id=agent.id, parent_id=agent.parent_id, turn_id=turn_id))

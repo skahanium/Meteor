@@ -507,11 +507,14 @@ class TestSteeringEndToEnd:
 
 
 def _seed_child_log(tmp_path: Path) -> tuple[InMemoryLog, Path]:
-    """造一份子智能体的日志：重复读同一路径 → 可被规则标记 / 清扫 / 触发活锁。"""
+    """造一份子智能体的日志：重复读同一路径 → 可被规则标记 / 清扫 / 触发活锁。
+
+    子的 turn 嵌在父的 turn 内（M7-9 不变量 8）：父的 ``t0`` 在这里打开，
+    使用方写完子的事件后用 ``_close_parent_turn`` 收尾。
+    """
     log = InMemoryLog()
     a_py = tmp_path / "a.py"
     log.append(TurnStartedEvent(agent_id="root", turn_id="t0"))
-    log.append(TurnFinishedEvent(agent_id="root", turn_id="t0", finish_reason="stop"))
     log.append(UserMessageEvent(agent_id="child", parent_id="root", message=Message.user("子任务")))
     log.append(TurnStartedEvent(agent_id="child", parent_id="root", turn_id="t1"))
     big = "内容" * 3000
@@ -583,6 +586,11 @@ def _seed_child_log(tmp_path: Path) -> tuple[InMemoryLog, Path]:
         )
     log.append(TurnFinishedEvent(agent_id="child", parent_id="root", turn_id="t1", finish_reason="stop"))
     return log, a_py
+
+
+def _close_parent_turn(log: InMemoryLog) -> None:
+    """收尾 ``_seed_child_log`` 打开的父 turn——子的 turn 必须完整嵌在父 turn 内。"""
+    log.append(TurnFinishedEvent(agent_id="root", turn_id="t0", finish_reason="stop"))
 
 
 class TestLineageParentId:
@@ -702,6 +710,7 @@ class TestLineageParentId:
             if isinstance(e, HarnessMessageEvent) and e.parent_id == "root"
         ]
         assert notices, "活锁提示也要带父指针"
+        _close_parent_turn(log)
         assert validate_log(log.all_events()) == [], "血缘不变量仍要通过"
 
     def test_assembler_derive_parent_id_from_events_when_not_passed(

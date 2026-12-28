@@ -8,7 +8,8 @@
 
 * **默认 ``DenyAllApprover``**：``--json``、无 TTY、CI 一律不弹窗——
   ``ask`` 立即拒绝，模型收到可读说明后换做法；
-* **只有 REPL 显式装 ``TerminalApprover``**：它能监听取消，Ctrl-C 不会卡在输入上；
+* **审批器按前端选**（M7-12 起 TUI 取代 REPL）：``-p`` 单次任务模式显式装 ``TerminalApprover``
+  （能监听取消，Ctrl-C 不会卡在输入上）；TUI 装 ``app/tui/approver.py`` 的队列式 ``QueueApprover``；
 * **``engine`` 默认总是装**：M3-3 的过渡态（``engine is None``）到此结束，
   真实会话从此启用判定。
 """

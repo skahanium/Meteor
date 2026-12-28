@@ -35,6 +35,7 @@ __all__ = [
     "CleanupRegistry",
     "clear_spill_dir",
     "abort_unfinished_turn",
+    "close_host_turns",
 ]
 
 _ABORTED_TOOL_MESSAGE = "错误：本轮因未捕获异常中断，该工具调用没有产生结果。"
@@ -196,7 +197,45 @@ def _discard_children_on_error(agent: _TurnAgent) -> None:
         pass
 
 
+def close_host_turns(agent: _TurnAgent) -> None:
+    """收尾这一轮由父链托管的 turn 边界（父 → 根；幂等）；没有托管边界时什么都不做。
+
+    ``agent/tree.py::open_turn`` 在非根智能体没有祖先 turn 开着时，按 根 → 父 的顺序开
+    ``host-…`` 边界并记在句柄上；这里按相反顺序收尾——否则日志会留下"交叉收尾"，
+    严格恢复会拒绝。
+    """
+    hosted: list[tuple[str, str | None, str]] = list(getattr(agent, "host_turns", ()))
+    pending = getattr(agent, "host_turns", None)
+    if isinstance(pending, list):
+        pending.clear()
+    for ancestor, parent_id, host_id in reversed(hosted):
+        agent.record(
+            TurnFinishedEvent(
+                agent_id=ancestor,
+                parent_id=parent_id,
+                turn_id=host_id,
+                finish_reason="host",
+                usage=Usage(),
+            )
+        )
+
+
 def abort_unfinished_turn(agent: _TurnAgent, turn_id: str, usage: Usage) -> bool:
+    """给未收尾的 turn 补 ``TurnFinishedEvent``、复位状态，并收尾父链托管的 host 边界。
+
+    每轮必经（循环的 ``finally``）：本轮已收尾时只收尾托管边界——恢复出的子智能体续写时
+    由父链开的 ``host-…`` 边界必须在子 turn 之后按相反顺序关上。
+    """
+    try:
+        return _abort_unfinished_turn(agent, turn_id, usage)
+    finally:
+        try:
+            close_host_turns(agent)
+        except Exception:  # noqa: BLE001 - 托管边界收尾失败不能覆盖原始异常
+            pass
+
+
+def _abort_unfinished_turn(agent: _TurnAgent, turn_id: str, usage: Usage) -> bool:
     """给未收尾的 turn 补一条 ``TurnFinishedEvent(finish_reason="error")`` 并复位状态。
 
     只在日志里**确实没有**该 turn 的收尾事件时动作（幂等）：正常返回、取消、模型错误

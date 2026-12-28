@@ -9,7 +9,7 @@ M6 各步自查轮修的问题**已有回归测试**（散在 `test_m6_*.py` 里
    三格：直接调 `wire_mcp`、真实 `async_main` 的失败路径、真实 `async_main` 的正常退出。
 2. `TestJsonModeKeepsStdoutPure`——**真 bug**：`--json` 模式下接线期的警告（MCP 连不上等）
    写进了 JSONL，一行 rich 文本就把事件流写坏；现在诊断一律走 stderr。
-3. `TestReplForkSharesMcpRuntime`——REPL `/fork` 的 MCP 语义此前没写进代码：
+3. `TestTuiForkSharesMcpRuntime`——`/fork`（原 REPL；M7-12 起是 TUI 的 `fork_branch`）的 MCP 语义此前没写进代码：
    分叉分支**共享、不拥有**父分支的运行时，关一次就够。
 4. `TestCreateAgentDoesNotStartMcp`——`create_agent`（同步内存入口）**有意**不接 MCP，
    钉住"这是有意的、不是漏接"。
@@ -38,15 +38,14 @@ from pathlib import Path
 from typing import Any, cast
 
 import pytest
-from rich.console import Console
 
 from meteor.agent import AgentHandle
 from meteor.app.cli import async_main, create_agent
 from meteor.app.mcp_wiring import close_mcp, wire_mcp
 from meteor.app.permissions import wire_permissions
-# 分叉的 MCP 语义只在 `_handle_fork` 里落地（公开入口 `run_repl` 的 /fork 走的就是它）；
-# 这里直接测那个接缝，避免为了一次分叉去搭一整套 prompt session。
-from meteor.app.repl import _handle_fork  # pyright: ignore[reportPrivateUsage]
+# 分叉的 MCP 语义只在 `fork_branch` 里落地（TUI 的 /fork 走的就是它，M7-12 起）；
+# 这里直接测那个接缝，避免为了一次分叉去启动整套界面。
+from meteor.app.tui.commands import fork_branch
 from meteor.app.session_wiring import start_new_session
 from meteor.config import Config, McpServerConfig
 from meteor.mcp.tools import McpToolRegistrationError, namespaced_name
@@ -228,7 +227,7 @@ def _toml_array(items: tuple[str, ...]) -> str:
 
 
 # --------------------------------------------------------------------------- #
-# 2. REPL /fork 的 MCP 语义：共享、不拥有
+# 2. /fork（TUI `fork_branch`）的 MCP 语义：共享、不拥有
 # --------------------------------------------------------------------------- #
 
 
@@ -271,7 +270,7 @@ class TestJsonModeKeepsStdoutPure:
         assert "broken" in err.getvalue(), "连接失败的警告要出现在 stderr"
 
 
-class TestReplForkSharesMcpRuntime:
+class TestTuiForkSharesMcpRuntime:
     async def test_fork_shares_the_runtime_and_closes_once(self, tmp_path: Path) -> None:
         good, good_pid = _server(tmp_path, "good", _GOOD_TOOLS)
         workspace = tmp_path / "ws"
@@ -289,10 +288,8 @@ class TestReplForkSharesMcpRuntime:
             runtime = await wire_mcp(agent, Config(mcp=(good,), workspace=workspace))
             agent.add_user_message("第一轮")
 
-            forked = _handle_fork(
-                agent, startup.info, "/fork 1", Console(file=io.StringIO()), tmp_path / "state"
-            )
-            assert forked is not None
+            forked, lines = fork_branch(agent, startup.info, "1", state_dir=tmp_path / "state")
+            assert forked is not None and any("已分叉" in line for line in lines)
             assert forked.agent.mcp is agent.mcp, "分叉分支共享父分支的运行时（不重新启动）"
             assert namespaced_name("good", "echo") in forked.agent.tools.names()
 

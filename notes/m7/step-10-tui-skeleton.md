@@ -2,8 +2,9 @@
 
 > 生命周期：M7 阶段结束时删除。结论回写 `docs/20-design/decisions/0025-tui-frontend.md`、`docs/20-design/decisions/0011-frontend-architecture.md`（修订）、`docs/20-design/decisions/0003-python-and-dependencies.md`（库表）、`docs/30-guide/development.md`（依赖与守卫条数）。
 
-> **状态：** 探路已完成（M7-1），本施工单的二·五节按实测写死；下面状态块在实现时回填。
-> 落地：待填 | 新增测试：待填 | 与施工单不同的地方：待填 | 局限：待填
+> **状态：** ✅ 已完成（2026-12-28）。落地：`src/meteor/app/tui/`（`pump.py` 事件泵 / `approver.py` 队列式审批器 / `app.py` `MeteorApp` / `entry.py` 入口与 TTY 检查 / `turn_runner.py` 轮次与信号）；`textual>=8.2` 进依赖；两条前端守卫按 glob 纳入 `app/tui/**`（条数仍 31）。新增测试：`tests/test_m7_tui_skeleton.py`（24 用例）。与施工单不同的地方：守卫条数不变（扩展既有两条守卫的文件范围，而不是新增规则）；TUI 未接 CLI 入口（默认入口切换属于 M7-12）。当时的局限（输入框 / 斜杠命令 / 待批准面板 / 预算仪表 / 审批事件与 `waiting_approval` 语义）已在 M7-11、M7-12 补齐。
+>
+> **对照检查补修（2026-12-28）**：跨线程 emit 的满批按序排队投递（就地投递会排到已排队批次之后）；队列式审批器收窄目标 fail-closed（与请求无交集按拒绝收尾）、跳过已取消的队头；TUI 只装 SIGTERM（SIGINT 是按键事件）；恒真断言改实断言、Ctrl-C 用例名与行为对齐。
 
 ## 一、目标
 

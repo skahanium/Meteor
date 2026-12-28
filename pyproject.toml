@@ -8,7 +8,7 @@ license = { text = "MIT" }
 dependencies = [
     "httpx>=0.27",          # HTTP 客户端：同步 + 异步 + 流式
     "rich>=13.7",           # 终端渲染
-    "prompt-toolkit>=3.0",  # 行编辑与历史（跨平台）
+    "textual>=8.2",        # 终端界面（TUI，M7-10 起；基于 rich）
 ]
 
 [dependency-groups]
@@ -32,3 +32,6 @@ distribution = true         # 把本项目以可编辑方式装进环境（src �
 testpaths = ["tests"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
+
+[tool.basedpyright]
+exclude = [".meteor"]  # 子智能体的私有目录与 worktree 副本（M7-7/M7-8）：不是本仓库的源码

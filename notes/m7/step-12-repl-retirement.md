@@ -2,7 +2,37 @@
 
 > 生命周期：M7 阶段结束时删除。结论回写 `docs/20-design/decisions/0011-frontend-architecture.md`（修订：REPL 退役）、`docs/20-design/decisions/0003-python-and-dependencies.md`（移除 prompt-toolkit）、`docs/30-guide/testing.md`、`docs/30-guide/debugging.md`、根 `README.md`（前端说明）。
 
-> **状态：**（开工时回填）
+> **状态：** ✅ 已完成（2026-12-28）。`tests/test_m7_tui_commands.py` 26 用例；完成时全量 2457 passed / 3 skipped，对照检查后 2480 passed / 8 skipped；
+> `basedpyright` 0 error / 0 warning；`loop.py` 290 行（< 291）；守卫 31 条全过（前端枚举 = `json_mode` +
+> `stream_render` + `app/tui/**`）。`src/meteor/app/repl.py` 已删，`prompt-toolkit` 已从 `pyproject.toml` /
+> `pdm.lock` / ADR-0003 库表移除，`app/permissions.py` 等处的注释已改正。结论已回写 ADR-0011（M7-12 修订）、
+> ADR-0025（M7-12 落地）、README、开发 / 调试 / 测试指南、总览与解耦地图、术语表、`architecture.svg`。
+>
+> **覆盖对照表**（被删的 REPL 用例 → TUI 侧等价用例）：
+>
+> | 被删的 REPL 用例 | TUI 侧等价用例 |
+> |---|---|
+> | `test_app_cli::test_repl_runs_turns_snapshot_help_ctrl_c_and_exit` | `test_m7_tui_commands::TestRunAgentEndToEnd::test_turn_snapshot_help_ctrl_c_and_exit_over_http` |
+> | `test_app_cli::test_repl_renderer_escapes_rich_markup_…` | `test_app_cli::test_stream_renderer_escapes_rich_markup_in_tool_and_error_events`（渲染器搬到 `stream_render.py`，用例留在原文件） |
+> | `test_app_cli::test_repl_turn_completes_and_pairs_events` | `TestRunAgentEndToEnd::test_turn_completes_and_pairs_events` |
+> | `test_session_wiring::TestReplSessionCommands`（`/sessions`） | `TestSlashCommands::test_sessions_lists_sessions` |
+> | `TestReplSessionCommands`（`/fork` 切分支、新分支写新日志） | `TestSlashCommands::test_fork_switches_branch_and_new_branch_writes_new_log` |
+> | `TestReplSessionCommands`（无 `session_info` 时 `/fork`） | `TestSlashCommands::test_fork_without_session_info_explains` |
+> | `test_session_wiring::test_repl_fork_rebinds_renderer_and_writes_new_branch` | `TestSlashCommands::test_fork_switches_branch_and_new_branch_writes_new_log`（切分支后重接事件泵 + 写新日志） |
+> | `test_session_wiring::test_cli_passes_session_info_and_state_dir_to_repl` | `test_session_wiring::test_cli_passes_session_info_and_state_dir_to_tui` |
+> | `test_m1_review_fixes::test_repl_refuses_non_tty_stdin` | `TestNoTty::test_cli_without_tty_refuses_tui_and_points_to_prompt_mode` |
+> | `test_m1_review_fixes::TestFrontendDecoupling`（REPL 渲染器不碰核心私有属性） | 同名类改为检查 `json_mode` / `app.turn` 不加载 Textual；私有属性与 `FileSessionLog` 字面量由架构守卫（按 glob 覆盖 `app/tui/**`）与 `test_m7_tui_skeleton::test_tui_reads_only_public_core_api` 守 |
+> | `test_undo_end_to_end::TestReplUndo`（`/undo` 还原 + 记事件） | `TestSlashCommands::test_undo_restores_file_and_records_undo_event` |
+> | `TestReplUndo`（用法错误不退出） | `TestSlashCommands::test_undo_bad_usage_keeps_session_alive` |
+> | `test_m6_review_fixes::TestReplForkSharesMcpRuntime` | 改名 `TestTuiForkSharesMcpRuntime`，经 `fork_branch` 验证同一语义（共享、不拥有） |
+>
+> 施工单之外补上的：`/fork` 与 `/undo` 的用法错误各有解释、未知命令有提示、`/exit` 退出、
+> 运行中退出不留悬空 `tool_call_id`。
+>
+> **对照检查补修（2026-12-28）**：回车提交时机（连续两行各自提交，`/exit` 不再被并进上一行）、
+> 多行粘贴保留每一行、轮次运行中拒绝 `/undo` / `/fork`、命令异常写进通知区、切分支后旧分支在途
+> 批次按 `epoch` 丢弃、面板 id 用单调序号、`-p` 取消有输出、成本上限提示进通知区；
+> 另加默认跳过的真实伪终端冒烟 `tests/test_m7_tui_pty.py`（`METEOR_PTY_SMOKE=1` 显式执行）。
 
 ## 一、目标
 

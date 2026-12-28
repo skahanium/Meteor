@@ -103,7 +103,12 @@ M1 的 `read_file` 正是靠 `metadata["path"]` 给 M4 的活锁检测供路径�
    撤销改了磁盘上的文件，它的记账必须先落盘：日志说"没撤销"而文件已经还原，
    比反过来更糟。
 4. **恢复是一次不变量校验**：读回日志后逐条检查 `seq` 连续、
-   `tool_call_id` 全部配对、`TurnStarted` / `TurnFinished` 成对、血缘自洽。
+   `tool_call_id` 全部配对、`TurnStarted` / `TurnFinished` 成对、血缘自洽；
+   多智能体日志还要满足四条加强不变量（M7-9）：非根智能体必须带 `parent_id`
+   （一棵树只有一个根）、血缘无环、深度 ≤ `max_depth`、子 turn 嵌在父 turn 内。
+   单智能体的旧日志没有子智能体，加强不变量对它无事可查，照常可恢复。
+   恢复出的子智能体直接续写时日志里没有祖先打开的 turn——由父链补 `host-…` 托管边界
+   （收尾时 `finish_reason="host"`），这条不变量对续写的子智能体同样成立。
    有问题就报告，不让它带着病继续跑。
    实现上分成两半：纯校验 `validate_log()` 在 `context/recovery.py`（只依赖日志层），
    重建句柄的 `restore_agent()` 在 `agent/recovery.py`（要构造 `AgentHandle`，

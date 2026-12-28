@@ -35,7 +35,7 @@ pdm run pytest       # 跑测试
 
 # 跑起来（M1 起可用；需要先设置 API Key）
 export DEEPSEEK_API_KEY=sk-...
-pdm run meteor                              # 交互式 REPL（需要终端）
+pdm run meteor                              # 交互式 TUI（需要终端；无终端用 -p / --json）
 pdm run meteor -p "看看目录里有什么"          # 单次任务，输出到终端
 pdm run meteor -p "看看目录里有什么" --json   # 单次任务，输出 JSONL 事件流
 ```
@@ -61,7 +61,7 @@ pdm run meteor -p "看看目录里有什么" --json   # 单次任务，输出 JS
 | `pdm run pytest` | 在项目环境里跑测试 |
 | `pdm run basedpyright` | 全项目类型检查（提交前要求 0 errors / 0 warnings） |
 | `pdm run pytest -v tests/test_agent_loop.py` | 只跑一个测试文件 |
-| `pdm run meteor` | 启动终端 REPL（等价于 `pdm run python -m meteor`） |
+| `pdm run meteor` | 启动终端 TUI（需要 TTY；等价于 `pdm run python -m meteor`） |
 | `pdm run meteor -p "任务"` | 单次任务模式 |
 | `pdm run meteor -p "任务" --json` | 单次任务 + JSONL 事件流（脚本与 CI 用） |
 | `pdm run python docs/30-guide/check_svg.py` | 校验 `docs/20-design/*.svg`（改过架构图后必跑） |
@@ -133,7 +133,7 @@ pdm run pytest -v tests/test_architecture_guard.py
 **`context/` 与 `tools/` 互不依赖**（路径信息从事件 metadata 读，记账走 `ToolContext`）、
 **压缩逻辑不得出现在 `loop.py`**（标记 / 清扫 / 活锁只在装配器里）、
 业务代码中只有 `model/` 允许导入 `httpx`（原则 5：所有外部通信走一个门）、
-前端渲染器不访问核心私有属性（ADR-0011）、
+前端渲染器（`json_mode` / `stream_render` / **`app/tui/` 整目录**，按 glob 纳入）不访问核心私有属性、不直接引用会话日志实现类（ADR-0011）、
 **`permission/` 只依赖 `types.py`**（判定器谁都不认识才能被单独测试）、
 **`context/` 不依赖 `permission`**（审计不该知道规则怎么写）、
 **`TerminalApprover` 必须在 `app/`**（权限层不认识终端）、
@@ -201,8 +201,8 @@ A：那是 `~/.npm/_npx/` 里留下了一份**没下完的残缺包**（标准�
 **Q：怎么临时加一个依赖试试，不写进 `pyproject.toml`？**
 A：`pdm run pip install <包名>`（仅用于试验；确定要用就 `pdm add`）。
 
-**Q：`pdm run meteor` 报"REPL 需要交互式终端"？**
-A：stdin 不是 TTY（被管道、CI 或重定向接管）。改用单次任务模式
+**Q：`pdm run meteor` 报"…不是终端（TTY），无法启动 TUI"（退出码 2）？**
+A：stdin 或 stdout 不是 TTY（被管道、CI 或重定向接管）。改用单次任务模式
 `pdm run meteor -p "任务"`，或加 `--json` 输出事件流。
 
 **Q：不想花真实 API 费用，怎么端到端跑一遍？**

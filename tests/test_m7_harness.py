@@ -37,6 +37,7 @@ from meteor.types import (
     MessageDone,
     ModelRequest,
     TextDelta,
+    TurnFinishedEvent,
     TurnStartedEvent,
     Usage,
 )
@@ -437,9 +438,12 @@ class TestTreeHarness:
         child = tree.agents["a"]
         root.add_user_message("根问")
         await run_agent(root, turn_id="t-root")
-        # 子智能体的事件必须在父之后出现（血缘不能倒置）
+        # 子智能体的事件必须在父之后出现（血缘不能倒置）；子 turn 嵌在父 turn 内
+        # （M7-9 不变量 8）——与 delegate 在父的工具调用里执行子循环同形。
+        root.record(TurnStartedEvent(agent_id="root", turn_id="t-root-2"))
         child.add_user_message("A 问")
         await run_agent(child, turn_id="t-a")
+        root.record(TurnFinishedEvent(agent_id="root", turn_id="t-root-2", finish_reason="stop"))
 
         problems = validate_log(tree.log.all_events())
         assert problems == [], f"共享日志不合法：{problems}"
@@ -690,12 +694,16 @@ class TestRestoreAndForkRegression:
 
         root.add_user_message("根问")
         await run_agent(root, turn_id="t-root")
+        # 两个子智能体的 turn 都嵌在父的同一个 turn 内（M7-9 不变量 8）；
+        # 兄弟之间交错是允许的——各自都完整嵌在祖先的 turn 里。
+        root.record(TurnStartedEvent(agent_id="root", turn_id="t-root-2"))
         a.add_user_message("A 问")
         b.add_user_message("B 问")
         await asyncio.gather(
             run_agent(a, turn_id="t-a"),
             run_agent(b, turn_id="t-b"),
         )
+        root.record(TurnFinishedEvent(agent_id="root", turn_id="t-root-2", finish_reason="stop"))
 
         problems = validate_log(tree.log.all_events())
         assert problems == [], f"交错子智能体后共享日志不合法：{problems}"

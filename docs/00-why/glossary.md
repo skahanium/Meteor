@@ -261,7 +261,8 @@ Meteor 的第二个前端消费者：把每条事件序列化成一行 JSONL 写
 它存在的意义是**验证事件契约**——有第二个消费者时，前端解耦才不是一句口号（[ADR-0011](../20-design/decisions/0011-frontend-architecture.md)）。
 
 **REPL（Read-Eval-Print Loop，读-求值-打印循环）**
-终端里"你输入一行、程序处理一行、显示结果"的交互方式。Meteor 最初的界面就是这种。
+终端里"你输入一行、程序处理一行、显示结果"的交互方式。Meteor 最初的界面就是这种，
+M7-12 起由 TUI 取代（REPL 已退役，见 TUI 条）。
 
 ---
 
@@ -309,7 +310,7 @@ Meteor 的核心工具就是"让模型运行一条 shell 命令"——因为模�
 追加一条 `UndoEvent`，不改写原前缀。还原之前会比对文件现在的内容与那次写入的结果，
 不一致（被改过、被删除）就不动它并报告，不覆盖之后的改动。
 入口：`AgentHandle.undo()`、CLI `--undo-last N` /
-`--undo-to <seq>`、REPL `/undo [N]`。对话维度的"回到第 N 步"复用 `ForkPoint` + `fork_agent`。
+`--undo-to <seq>`、TUI `/undo [N]`。对话维度的"回到第 N 步"复用 `ForkPoint` + `fork_agent`。
 
 **Session log（会话日志）**
 一次会话里发生的所有事，按时间顺序只追加记录。Meteor 里它是唯一的事实来源。
@@ -340,6 +341,7 @@ Meteor 把它分成若干"段"，方便按智能体替换。
 
 **TUI（Terminal User Interface，终端全屏界面）**
 终端里的全屏界面（可以滚动、有面板）。REPL 是"一行一行来"，TUI 是"整个屏幕"。
+M7-12 起是 `meteor` 不带 `-p` 时的默认交互前端（REPL 已退役）；无 TTY 时不可用，改用 `-p` / `--json`。
 
 **Token**
 模型处理文本的基本单位，大致相当于半个到一个汉字/英文单词。

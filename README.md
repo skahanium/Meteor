@@ -33,7 +33,7 @@ Meteor 让一个大语言模型（LLM）真正"动起来"：
 ```bash
 pdm install        # 建虚拟环境并安装依赖
 pdm run pytest     # 跑测试
-pdm run meteor     # 启动终端 REPL（需设置 DEEPSEEK_API_KEY）
+pdm run meteor     # 启动终端 TUI（需要 TTY 与 DEEPSEEK_API_KEY；无终端用 -p "任务"）
 ```
 
 详细说明见 [docs/30-guide/development.md](docs/30-guide/development.md)。

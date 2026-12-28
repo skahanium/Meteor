@@ -30,7 +30,7 @@ stdout 每一行都是一条自描述的 JSONL 事件，常见排查顺序：
 | 判定器好像不稳定 | `project_audit(log).errors` 不为 0 就说明判定失效过，去看 `reason` 里的异常类型 |
 | 普通命令也要批准 | 默认档位不该发生。先看是不是 `read-only` 档位，或命令带了 `grant_paths`（详见第四节第 4 条） |
 
-在 REPL 中，也可以随时输入 `/snapshot` 查看当前智能体的状态、已执行步数和累计缓存命中率。
+在 TUI 中，也可以随时输入 `/snapshot` 查看整棵树的状态快照（每个智能体的状态 / 步数 / 用量）。
 
 ## 二、用假模型 + X 光片看"模型到底收到了什么"
 
@@ -283,9 +283,11 @@ for problem in validate_log(events):
     print(problem)
 ```
 
-`validate_log()` **只报告不抛异常**，一次报全四类问题：`seq` 断号、
-悬空 `tool_call_id`、缺 `TurnFinishedEvent`（崩溃留下的半轮）、血缘不自洽。
-健康日志返回空列表。
+`validate_log()` **只报告不抛异常**，一次报全八类问题：`seq` 断号、
+悬空 `tool_call_id`、缺 `TurnFinishedEvent`（崩溃留下的半轮）、血缘不自洽，
+以及多智能体的四条加强不变量（M7-9）：非根智能体缺 `parent_id` / 出现多个根、
+血缘成环、深度超过 `max_depth`、子 turn 没有嵌在父 turn 内或交叉收尾。
+健康日志返回空列表；单智能体的旧日志没有子智能体，后四条对它无事可查。
 
 `warnings` 里是打开日志时遇到的事（尾部半行被丢弃等）——半行是崩溃的正常产物，
 不算损坏；要"一条都不能少"就传 `allow_truncated_tail=False` 拒绝恢复。
@@ -304,7 +306,7 @@ pdm run meteor -p "继续" --json --resume | head -1
 `budget` 是本次生效的预算（含沿用会话记录的部分），`budget_note` 用一句话说明上限从哪来
 （沿用会话记录 / 本次指定并更新 / 沿用源会话的记录）。
 
-另外注意：`-p/--prompt` 每次只跑**一轮**（自动落盘成会话）；需要多轮对话时，用 `--resume` 跨进程续写，或在交互式 REPL 里连续输入。
+另外注意：`-p/--prompt` 每次只跑**一轮**（自动落盘成会话）；需要多轮对话时，用 `--resume` 跨进程续写，或在交互式 TUI 里连续输入。
 
 ### 3. 分叉后行为不对
 
@@ -312,7 +314,21 @@ pdm run meteor -p "继续" --json --resume | head -1
 - 截断在 turn 中间的分叉点会被**直接拒绝**（`ForkError`），不会留下半轮——
   错误信息会提示改用 turn 边界；
 - 原日志一字不动：分叉只读源日志（`read_events_readonly`），
-  连尾部半行都不会顺手修掉。需要核对时比对文件哈希。
+  连尾部半行都不会顺手修掉。需要核对时比对文件哈希；
+- 多智能体会话里 `--fork-at N` 的 N **只数根智能体的用户消息**（子智能体的"用户消息"是
+  `delegate` 写入的任务提示）；`ForkPoint.before_user_message(N, agent_id=...)` 可按某个
+  子智能体自己的消息定位，但这种切点通常落在父 turn 内，会被拒绝并提示改用 turn 边界；
+- 分叉复制的是**整棵树**的前缀：新分支里子智能体的事件原样保留、`parent_id` 与原分支
+  一致；`fork_agent` 返回的 `handles` 是重建出的整棵句柄树。
+
+### 3b. 恢复出来的子智能体没有判定或钩子
+
+`restore_agent(info, agent_id=...)` 不传装配参数时，恢复出的句柄没有判定器 / 钩子
+（与 M7-9 之前的行为一致）。要让它照常受判定与钩子约束：传 `engine=`（目标自己的判定器，
+它的后代从它逐级 `derive_child` 收窄）与 `hooks=` / `approver=` / `sandbox=` / `mcp=`，
+或传 `parent=` 接到现存的父句柄上继承（日志里的父智能体必须与它一致，否则 `RecoveryError`）。
+`resume_session` / `fork_session` 接受同一组参数。日志里已结束的子智能体只接血缘指针、
+不会挂回根的 `children`，所以根取消时不会被重复回收。
 
 ### 4. 会话列表与元信息
 
@@ -592,7 +608,10 @@ command = ["python", "-m", "files_mcp"]
 |---|---|
 | 本机 `FakeModel` 请求超时或报 `ReadTimeout` | 开启了系统代理，且调用方用了 `httpx.post()` 默认 `trust_env=True`。Meteor 的 `ChatCompletionsProvider` 已对回环地址自动关闭代理；自己写脚本测假模型时请用 `httpx.Client(trust_env=False)` |
 | 缺少 API Key 报错（退出码 2） | 远端端点需要 `DEEPSEEK_API_KEY`（或 `METEOR_API_KEY`），或在 `~/.config/meteor/config.toml` 配置 `api_key` |
-| 报"REPL 需要交互式终端" | stdin 不是 TTY。改用 `meteor -p "任务"` 单次模式，或加 `--json` 输出事件流 |
+| TUI 启动即报"…不是终端（TTY），无法启动 TUI"（退出码 2） | stdin 或 stdout 不是 TTY（被管道、CI 或重定向接管）。改用 `meteor -p "任务"` 单次模式，或加 `--json` 输出事件流 |
+| TUI 里看不到子智能体的输出 | 子智能体面板默认折叠（不刷屏）。按 `Ctrl-O` 展开全部子面板，或点标题单独展开；折叠期间的内容照常记在面板里 |
+| TUI 里按 `y` / `n` 没反应 | 输入框始终聚焦，可打印字符都进了输入框。批准按 `F1`、拒绝按 `F2`（作用于队头） |
+| TUI 里按 Ctrl-C 没有退出 | 两态：有任务在跑时第一次 Ctrl-C 是协作取消（沿树级联），第二次是强制中断；没有任务在跑时清空当前输入。退出用 `/exit`、Ctrl-Q 或 Ctrl-D |
 | 工作区目录不存在（退出码 2） | `--workspace` 指向的目录不存在或不是目录；省略时默认当前目录 |
 | 真实 DeepSeek 冒烟测试被跳过 | 默认安全跳过，显式执行 `DEEPSEEK_API_KEY=sk-... pdm run pytest -v tests/test_deepseek_smoke.py` |
 

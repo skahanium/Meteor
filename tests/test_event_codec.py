@@ -40,6 +40,8 @@ from meteor.types import (
     HarnessMessageEvent,
     LogEvent,
     Message,
+    ApprovalRequestedEvent,
+    ApprovalResolvedEvent,
     PermissionDecisionEvent,
     SideEffectEvent,
     CompactionPausedEvent,
@@ -144,6 +146,17 @@ def sample_events() -> list[BaseEvent]:
         ErrorEvent(
             agent_id="root", parent_id=None, seq=9, ts="2026-12-21T10:00:08+00:00",
             code="ModelHTTPError", message="模型请求失败（HTTP 429）：rate limited",
+        ),
+        ApprovalRequestedEvent(
+            agent_id="child-1", parent_id="root", seq=9, ts="2026-12-21T10:00:08+00:00",
+            tool_call_id="c2", tool_name="read_file", action="read",
+            targets=("/etc/hosts", "/etc/hosts.bak"),
+            reason="路径 /etc/hosts 在工作区之外，需要一次性批准",
+        ),
+        ApprovalResolvedEvent(
+            agent_id="child-1", parent_id="root", seq=11, ts="2026-12-21T10:00:10+00:00",
+            tool_call_id="c2", tool_name="read_file", approved=True,
+            targets=("/etc/hosts",), approver="tui",
         ),
         PermissionDecisionEvent(
             agent_id="child-1", parent_id="root", seq=10, ts="2026-12-21T10:00:09+00:00",

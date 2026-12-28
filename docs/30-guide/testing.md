@@ -159,7 +159,7 @@ pdm run python -m meteor.testing.capture /tmp/captures.jsonl
 | 层 | 测什么 | 要不要模型 |
 |---|---|---|
 | 纯函数单测 | 剧本解析、X 光渲染、参数校验、上下文投影、配置加载 | 不要 |
-| 假模型集成测试 | 模型适配器、核心循环 `run_agent`、双前端（JSON / REPL） | 假模型 |
+| 假模型集成测试 | 模型适配器、核心循环 `run_agent`、双前端（JSON / TUI） | 假模型 |
 | 真实模型冒烟测试 | `tests/test_deepseek_smoke.py`（`deepseek-chat` / `deepseek-reasoner`） | 需要 `DEEPSEEK_API_KEY`，**默认跳过** |
 
 写测试时优先考虑纯函数层与假模型集成层——它们零成本、可离线复跑；
@@ -346,7 +346,7 @@ tree.child("a1", parent="a")                   # parent_id="a"，max_depth=1
 | `tests/test_m5_dirs.py` | M5-8 目录与宪法层：`tmp/<id>` 与 `snapshots/<id>` 位置/权限、旧路径迁移、`constitutional_extra` 在 `danger-full-access` 与规则 allow 下仍 deny |
 | `tests/test_snapshot.py` | M5-9 写前快照：逐字节前像、`existed=False`、失败/取消回滚与拒写、管道 `SnapshotEvent`/`reversible` 记账、宪法层不可读写、真实循环端到端 |
 | `tests/test_undo.py` | M5-10 撤销核心：`plan_undo` 逆序/窗口/幂等/配对、`apply_undo` 还原与失败隔离、只追加 `UndoEvent`、确定性守卫 |
-| `tests/test_undo_end_to_end.py` | M5-10 撤销端到端：多步写逐字节还原、不可逆跳过、日志前缀不变、CLI/REPL、缺失快照与脏日志、分叉回归 |
+| `tests/test_undo_end_to_end.py` | M5-10 撤销端到端：多步写逐字节还原、不可逆跳过、日志前缀不变、CLI 入口（TUI `/undo` 的用例在 `tests/test_m7_tui_commands.py`）、缺失快照与脏日志、分叉回归 |
 | `tests/test_m5_fault_injection.py` | M5-11 故障注入矩阵：重试耗尽、已产出增量后失败不重试、取消与重试竞争、全部降级目标失败、三种预算触顶、连续截断熔断、快照失败拒写、缺失快照撤销、恢复/分叉保留配置、预算与撤销的确定性守卫 |
 | `tests/test_m5_review_fixes.py` | M5 收尾审视的回归用例：快照引用唯一、前像大小上限、同路径按捕获链逆序还原、`until_seq` 遮蔽跳过、管线核对快照引用、撤销提示；`Retry-After` 上限与有限性、全部 5xx 可重试、非有限配置值拒绝、尝试事件带模型名、成本上限缺价目表提示 |
 | `tests/test_m5_review_hardening.py` | M5 收尾审视的回归用例：macOS 大小写变体路径被宪法层拒绝、`session_id` 与目录一致、`sessions/` 容器权限、悬空符号链接、spill 根目录是符号链接时不跟随、清理回调反注册、`abort_unfinished_turn` 如实返回、分叉失败不删孤儿目录 |
@@ -362,7 +362,7 @@ tree.child("a1", parent="a")                   # parent_id="a"，max_depth=1
 | `tests/test_m6_hooks_loading.py` | M6-7 装载：配置结构错误逐项报错、入口三种形态、装不上的点名报错、配置文件与**入口模块**都必须在工作区之外（拒绝发生在导入之前）、**每钩子 `timeout` 端到端生效**、配置里的闸门型真的能拦、CLI 装载失败退出码 2 |
 | `tests/test_m6_fake_mcp.py` | M6-10 假 MCP 服务器（**真实子进程**驱动）：discover 与 legacy 两代流程 / 通知不消耗步骤 / 九种故障各一格 / 两种 JSON-RPC 协议错误 / 剧本往返无损与失配检测 / 形状助手 / 进程内 `serve` |
 | `tests/test_m6_mcp_client.py` | M6-11 MCP 客户端内核（**真实子进程**驱动）：`server/discover` → `tools/list`（跟 `nextCursor`）→ `tools/call`、每个请求带 `_meta`、版本不匹配 / legacy 服务器、协议错 / 工具错 / 超时 / 崩溃四类分开、崩溃让在途请求立刻失败、取消优先于超时并发出 `notifications/cancelled`、stdout 垃圾行进 `stray_lines` 不致命、stderr 3000 行不死锁、单行 200k 读得到、关闭幂等 + 孙进程被清、JSON-RPC 坏帧 11 种 |
-| `tests/test_m6_review_fixes.py` | **M6-13 收尾审视**（只装这一轮新发现的）：MCP 装载期失败不留残留进程（3 格，含 CLI 与正常退出两条路径）、`--json` 的 stdout 只许有 JSONL、REPL `/fork` 共享 MCP 运行时、`create_agent` 有意不接 MCP、校验器白名单与实现一致（AST 元测试）、守卫条数与 `development.md` 一致、**确定性守卫**（钩子/MCP 矩阵第 10 行）、**降级 skip 纪律**（降级矩阵第 6 行） |
+| `tests/test_m6_review_fixes.py` | **M6-13 收尾审视**（只装这一轮新发现的）：MCP 装载期失败不留残留进程（3 格，含 CLI 与正常退出两条路径）、`--json` 的 stdout 只许有 JSONL、TUI `/fork` 共享 MCP 运行时、`create_agent` 有意不接 MCP、校验器白名单与实现一致（AST 元测试）、守卫条数与 `development.md` 一致、**确定性守卫**（钩子/MCP 矩阵第 10 行）、**降级 skip 纪律**（降级矩阵第 6 行） |
 | `tests/test_m6_mcp_tools.py` | M6-12 MCP 工具适配与权限门：命名空间化 / 一次注册 / `allowed_tools` 收窄 / 连接失败不致命 / schema 不支持的关键字装载期报错；默认 opaque 必 ask（含"看起来只读"的反向用例）、映射 `path_args` 后边界内 allow·边界外 ask·**宪法层 deny**；同一条管道（校验 → 判定 → 执行 → 截断 → 记账）、截断 + spill；真实 `run_agent` 端到端；真实 Seatbelt 下服务器进程读不到 `~/.ssh` + 无沙箱时读得到；`child_env` 收窄；`[[mcp]]` 配置解析；恢复 / 分叉工具表一致 |
 | `tests/test_m6_skills_experiment.py` | M6-9 实验脚本的契约：四格接线（A/B 有索引 + `load_skill`，C/D 全文进 system section 且无工具）、验证一节进不进上下文由自变量决定、注入形态每请求多付"全文 − 索引"、T3 的技能结果被清扫并重载且活锁命中为 0、格式约束生效、`--json` 可复跑且数字确定 |
 | `tests/test_m7_harness.py` | M7-2 测试基座：按 agent 分配剧本的进程内桩（并发归属、交错请求不串号、缓存按 agent 分别模拟、三次可复跑逐字段相同）、树夹具（真实父子指针 / `max_depth` 递减 / 共享日志通过 `validate_log`）、**不靠 sleep 的 AST 守门** |
@@ -372,6 +372,11 @@ tree.child("a1", parent="a")                   # parent_id="a"，max_depth=1
 | `tests/test_m7_inbox.py` | M7-6 收件箱：`drain_steering` 转向插进当前轮且不破坏 `tool_call_id` 配对、模型说完后仍有转向继续同轮、取消优先不吞取消、子返回只进父上下文不进子上下文、`delegate` 已给结果时不重复插消息（含按 `child_id` 匹配截断结果与 `has_pending` 忽略重复）、标记 / 清扫 / 活锁事件带父指针且 `validate_log` 通过、工具事件继承 `parent_id`、恢复 / 分叉回归、`loop.py` `< 291` 与单次调用 |
 | `tests/test_m7_write_isolation_private.py` | M7-7 默认档写隔离：私有目录创建 / `0o700` / 非法 id 与符号链接容器拒绝 / 残留清理、收窄器 `write_root`（丢写收窄 / 写整个工作区 / 换容器外都拒，兄弟私有目录允许）、判定器写主工作区 deny（含规则 allow 与 `danger-full-access` 也挡）· 读工作区零打扰 · 无第 2 级沙箱时 `bash` ask、沙箱策略可写根只含私有目录、真实 `run_agent`（子写不了主工作区 + 父反向能写、`changes` 与私有目录逐条一致、bash 产物进清单、父合并后主工作区才变、子系统提示宣告可写目录）、会话关闭清理与孤儿回收、快照 / 撤销 D18（子写可撤、撤根不动子）、恢复 / 分叉回归 |
 | `tests/test_m7_write_isolation_worktree.py` | M7-8 工程档写隔离（真实 git 仓库）：worktree 创建（`-b meteor/<id>` 基于 `HEAD`、`.meteor/` 忽略 / 本地 exclude、脏工作区按 D8 拒绝不自动 stash、非 Git / 零 commit 自动降级并记 `degraded` 事件、目标已存在先回收、符号链接容器拒绝、并发创建）、改动清单（`M/A/D` 摘要、排除 `.pytest_cache` / `__pycache__`）、合并（`add -N` → `diff --binary` → 主工作区 `apply`：文本 / 新增 / 删除 / 二进制无损、冲突原子失败不覆盖且保留 worktree、子提交被拒）、边界收窄到 worktree（子判定写主工作区 deny）、真实 `run_agent` 端到端（子在 worktree 改码自测通过、父合并前主工作区不变、父显式 `merge_worktree` 后落地并记 `WorktreeEvent`、冲突返回错误、非 Git 降级告知父、脏工作区拒绝、子系统提示含"不要 git commit"）、清理（放弃 / 会话关闭 / 新会话启动孤儿回收 / `unlock → prune → branch -D` / 符号链接容器不跟随 / 父异常结束丢弃 worktree）、快照 / 撤销按 worktree 实际路径、Seatbelt 下子 `bash` 只写 worktree、回顾修复（混合档位不被 D8 误拒、子目录工作区降级、分支名预检、450 文件补丁分块合并、派生失败回收、`record_event=False`、只读不能合并、只读 + 工程档拒绝、工程档子只能派只读孙）、恢复 / 分叉回归、31 条守卫与 `loop.py` `< 291` |
+| `tests/test_m7_recovery_fork.py` | M7-9 恢复与分叉：血缘读取与父链装配（恢复整棵树、直接恢复子智能体、挂到存活的父句柄、`--resume` 按血缘接线）、恢复的根不再“重复结束”历史上的子智能体、分叉复制子事件并重建血缘、只读分叉视图、`ForkPoint` 默认按根的用户消息计数且可锚定到某个智能体、`validate_log` 多智能体加强不变量（非根必须带父指针、单根、父指针一致、无环、深度上限与深度记录一致、turn 嵌套且兄弟 turn 可交错）、旧的单智能体日志与空日志照常恢复、`attach_child` 幂等；对照检查补修：恢复出的非根智能体直接续写由父链托管 turn（`host-…` 边界、正常委派不多出、被取消时也收尾）、`parent=` 时 `handles` 不被覆盖、恢复的子沿用会话预算与父的提示段、`undo_session(agent_id=非根)` 带父指针 |
+| `tests/test_m7_tui_skeleton.py` | M7-10 TUI 骨架：事件泵 1000 条不丢不乱序且按批投递、停泵冲刷尾部、跨线程 emit 保序、队列式审批 FIFO / 取消摘除 / 退出拒绝 / 只能收窄目标、挂载时先重放树级快照、按 `agent_id` 分流且保序、审批等待期间泵照常、退出时拒绝待批准、真实 `run_agent` 的 Ctrl-C 协作取消与二次退出、TUI 不装进程信号处理器、TUI 内端到端、无 TTY 在进入 Textual 之前拒绝、前端守卫按 glob 覆盖 `app/tui/**`；对照检查补修：跨线程 emit 的满批按序排队投递、队列式审批器目标无交集按拒绝收尾（fail-closed）、跳过已取消队头、TUI 只装 SIGTERM |
+| `tests/test_m7_tui_panels.py` | M7-11 TUI 四件套：树面板按派生刷新（父子与深度）、并发输出按 agent 归类不混、子面板默认折叠 / `Ctrl-O` 展开后可见、等批准时另一个智能体照常推进（`waiting_approval` + `F1` 批准）、`F2` 拒绝记账并继续本轮、跨智能体共享审批锁（队列峰值为 1）、预算仪表与 `budget.py` 投影逐项对账；对照检查补修：等待批准标记随审批事件自身的批次刷新、孤儿句柄不显示树级上限 |
+| `tests/test_m7_tui_commands.py` | M7-12 REPL 退役（TUI 侧）：斜杠命令每条一个用例（`/help` `/snapshot` `/sessions` `/fork`（重装模板、新分支写新日志、无 `session_info` 与用法错误的解释）/ `/undo`（还原文件并记 `UndoEvent`、用法错误不退出）/ 未知命令 / `/exit`）、两态 Ctrl-C（先协作取消再强制中断、模型听话时协作取消就够、输入态清空不退出、运行中退出不留悬空 `tool_call_id`）、真实 HTTP 假模型端到端（事件成对、`/snapshot` `/help` Ctrl-C `/exit`）、无 TTY 拒绝启动并指向 `-p`；对照检查补修：连续两行各自提交（`/exit` 不被并进上一行）、多行粘贴保留每一行、轮次运行中拒绝 `/undo` / `/fork`、非 ASCII 数字按用法错误、命令异常写进通知区、切分支后旧分支在途批次按 `epoch` 丢弃、成本上限提示进通知区 |
+| `tests/test_m7_tui_pty.py` | 真实伪终端冒烟（**默认跳过**，`METEOR_PTY_SMOKE=1 pdm run pytest -q tests/test_m7_tui_pty.py` 显式执行）：连发两行各自提交、连发含 `/exit` 仍退出、真实一轮 + 输入态 Ctrl-C 清空不退出、运行态 Ctrl-C 协作取消后日志可校验、stdout 不是终端时退出码 2 |
 | `tests/test_m6_skills.py` | M6-8 技能：格式逐项报错（缺验证一节 / 缺 summary / 头没闭合 / 大小写重名）、目录必须在工作区外（含符号链接与大小写变体）与 `0o700`、索引段**抓包确认**进请求且不含全文、`load_skill` 在真实 `run_agent` 里返回全文并可被标记 / 清扫、不可写三条路（`write_file` / `edit_file` / `bash`，其中 `bash` 那格用 `/tmp` 下的技能目录——pytest 的 `tmp_path` 在可写临时根里会假通过）、**装载之后目录被换成指向工作区的符号链接 / 权限被放宽，运行时仍要拦住**、`[skills]` 配置解析、恢复 / 分叉索引一致、装载失败退出码 2 |
 
 ## 前端监听器崩溃不会影响核心

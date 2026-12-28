@@ -46,7 +46,7 @@ MERGE_WORKTREE_SCHEMA: dict[str, Any] = {
         "child_id": {
             "type": "string",
             "minLength": 1,
-            "description": "工程档子智能体的 id（REPL 返回里的 child_id / worktree 路径最后一段）",
+            "description": "工程档子智能体的 id（delegate 工具返回里的 child_id / worktree 路径最后一段）",
         },
         "action": {
             "type": "string",

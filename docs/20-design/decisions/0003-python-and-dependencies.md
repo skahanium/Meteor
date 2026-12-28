@@ -40,7 +40,7 @@
 | 异步 | `asyncio`（标准库） |
 | CLI 参数 | `argparse`（标准库，初期够用） |
 | 终端输出 | `rich` |
-| 行编辑 / 历史 | `prompt-toolkit`（跨平台） |
+| 终端界面（TUI） | `textual`（M7-10 起；基于 rich，不是 AI 框架——ADR-0011 / ADR-0025） |
 | 测试 | `pytest` + `pytest-asyncio` |
 | 配置 | `tomllib`（标准库） |
 | 项目管理 | `pdm`（声明依赖）+ `uv`（作后端，建虚拟环境和装包） |

@@ -112,7 +112,7 @@ HTTP、终端渲染、参数解析、测试框架用成熟库。
 
 - 不用 pydantic AI 这类把 agent 逻辑打包好的框架；
 - 参数校验手写（约 150 行），因为它是理解工具管道的第一课；
-- 用 `httpx`、`rich`、`prompt-toolkit`、`pytest`。
+- 用 `httpx`、`rich`、`textual`、`pytest`。
 
 **代价**：要自己写的东西比"用现成框架"多得多——这正是我们要的。
 

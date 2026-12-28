@@ -63,5 +63,5 @@ def wire_skills(agent: AgentHandle, *, skills_dir: Path) -> tuple[Skill, ...]:
         # 追加在最后：工具说明书顺序稳定，前缀缓存不因新增工具整体失效。
         agent.tools.register(make_load_skill_tool(skills_dir))
     # 已注册过就不再注册——**重复接线假定目录没变**（当前所有调用路径每个句柄只接一次；
-    # REPL 的 /fork 走的是"沿用父分支的注册表与规格"，不重装）。
+    # TUI 的 /fork 走的是"沿用父分支的注册表与规格"，不重装）。
     return skills

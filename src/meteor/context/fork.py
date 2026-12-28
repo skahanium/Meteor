@@ -26,7 +26,7 @@ from typing import NoReturn
 
 from meteor.types import LogEvent, UserMessageEvent
 
-__all__ = ["ForkError", "ForkPoint", "ForkView"]
+__all__ = ["ForkError", "ForkPoint", "ForkView", "root_agent_id"]
 
 
 class ForkError(ValueError):
@@ -47,10 +47,18 @@ class ForkPoint:
       天然是完整的 turn；不干净的前缀由 ``validate_log`` 兜底拒绝。
 
     两者都为空表示"从空历史开始"（等价于全新会话）。
+
+    **子树锚定（M7-9）**：整棵树共用一个日志，``delegate`` 会把任务提示写成子智能体的
+    ``UserMessageEvent``——那不是用户说的话。所以"第 N 条用户消息"默认只数**根智能体**
+    的用户消息；要用某个子智能体自己的消息定位时，显式给 ``agent_id``
+    （``ForkPoint.before_user_message(2, agent_id="researcher")``）。无论按谁定位，
+    切出来的都是**整棵树**在该 ``seq`` 之前的前缀（全树共用一个 ``seq``，一起复制）。
     """
 
     up_to_seq: int | None = None
     user_message_index: int | None = None
+    #: 按哪个智能体的用户消息计数；``None`` = 根智能体（日志里第一个不带 ``parent_id`` 的）。
+    agent_id: str | None = None
 
     def __post_init__(self) -> None:
         if self.up_to_seq is not None and self.user_message_index is not None:
@@ -63,6 +71,14 @@ class ForkPoint:
             raise ForkError(
                 f"user_message_index 从 1 起，不能为 {self.user_message_index}"
             )
+        if self.agent_id is not None:
+            if self.user_message_index is None:
+                raise ForkError(
+                    "agent_id 只能与 user_message_index 搭配（按某个智能体的第几条用户消息定位）；"
+                    + "按 seq 定位不需要指定智能体"
+                )
+            if not self.agent_id.strip():
+                raise ForkError("agent_id 不能为空")
 
     @classmethod
     def at_seq(cls, seq: int) -> ForkPoint:
@@ -70,9 +86,12 @@ class ForkPoint:
         return cls(up_to_seq=seq)
 
     @classmethod
-    def before_user_message(cls, index: int) -> ForkPoint:
-        """按"第 N 条用户消息"定位：保留它**之前**的事件（N 从 1 起）。"""
-        return cls(user_message_index=index)
+    def before_user_message(cls, index: int, *, agent_id: str | None = None) -> ForkPoint:
+        """按"第 N 条用户消息"定位：保留它**之前**的事件（N 从 1 起）。
+
+        ``agent_id`` 缺省按根智能体计数；给出时按该智能体自己的用户消息计数。
+        """
+        return cls(user_message_index=index, agent_id=agent_id)
 
     def resolve(self, events: Iterable[LogEvent]) -> tuple[LogEvent, ...]:
         """把分叉点解析成事件前缀。
@@ -114,10 +133,15 @@ class ForkPoint:
         手工构造或被改动的日志若留下悬空 ``tool_call_id`` 或半轮，会被拒绝。
         """
         assert self.user_message_index is not None
-        users = [event for event in events if isinstance(event, UserMessageEvent)]
+        scope = self.agent_id if self.agent_id is not None else root_agent_id(events)
+        users = [
+            event
+            for event in events
+            if isinstance(event, UserMessageEvent) and event.agent_id == scope
+        ]
         if self.user_message_index > len(users):
             raise ForkError(
-                f"分叉点越界：日志里只有 {len(users)} 条用户消息，"
+                f"分叉点越界：日志里 agent={scope!r} 只有 {len(users)} 条用户消息，"
                 + f"无法定位第 {self.user_message_index} 条"
             )
         cut = users[self.user_message_index - 1].seq
@@ -128,8 +152,22 @@ class ForkPoint:
         if self.up_to_seq is not None:
             return f"seq<={self.up_to_seq}"
         if self.user_message_index is not None:
+            if self.agent_id is not None:
+                return f"agent={self.agent_id!r} 的第 {self.user_message_index} 条用户消息之前"
             return f"第 {self.user_message_index} 条用户消息之前"
         return "空历史"
+
+
+def root_agent_id(events: Sequence[LogEvent]) -> str | None:
+    """日志里根智能体的 id：第一个不带 ``parent_id`` 的事件所属的智能体。
+
+    整棵树共用一个日志，根的事件最先出现（子的 ``parent_id`` 必须指向更早出现的父）。
+    日志为空时返回 ``None``。
+    """
+    for event in events:
+        if event.parent_id is None:
+            return event.agent_id
+    return events[0].agent_id if events else None
 
 
 class ForkView:

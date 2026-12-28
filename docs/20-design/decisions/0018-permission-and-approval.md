@@ -226,6 +226,8 @@ M7 多智能体需要按智能体配规则时，加 `agent` 维度。
 快照里的 `status` 在并行批里语义本就含糊（一个工具等审批、另一个在跑，算什么状态？）。
 原则 9：真到需要那天再加，成本比现在加空壳小。M7 做 TUI 待批准队列时再定形状。
 
+**M7-11 修订**：形状已定，见下文「M7-11 修订」。
+
 ## 决定七：判定超时要真的能超时
 
 ### 问题
@@ -265,7 +267,7 @@ M7 多智能体需要按智能体配规则时，加 `agent` 维度。
 - 会话日志目录（`sessions/<session_id>/`）与快照目录都通过
   `PermissionEngine(..., constitutional_extra=((session.path, "会话日志"), (session.snapshot_dir, "写前快照")))`
   接入宪法层：判定顺序在档位与规则之前，`danger-full-access` 与规则 `allow` 都救不回；
-  `app/permissions.py` 的 `wire_permissions(..., session=...)` 负责装配（CLI 与 REPL 分叉都传）；
+  `app/permissions.py` 的 `wire_permissions(..., session=...)` 负责装配（CLI 与 TUI `/fork` 都传）；
 - **大小写按文件系统语义比较**（2026-12-26）：宪法层靠"路径是否落在会话目录里"拦模型，而
   macOS 的 APFS / HFS+ 默认大小写不敏感——`SESSIONS/<id>/EVENTS.jsonl` 与真实日志是同一个
   文件，`os.path.normcase` 在 POSIX 上却什么都不做，一次大小写变形就能绕过。现在
@@ -350,6 +352,28 @@ ADR-0004 的两档写隔离落默认档时，判定器多了一个宽窄维度�
 
 **局限**：第 1 级（无操作系统沙箱）下 `bash` 仍能写主工作区（逐条 ask 让人判断，
 但 `rm` 拦不住）；这是写隔离档在降级路径上的已知局限，横幅会如实说明沙箱级别。
+
+## M7-11 修订：`waiting_approval` 定形 + 第三个审批器 + 审批事件（2026-12-28）
+
+TUI 待批准队列（ADR-0025）落地时，决定六搁置的那个状态有了明确形状：
+
+- **`AgentStatus.waiting_approval` = "这个智能体正在等人回答一次性批准"**：工具管道在调用
+  `Approver.ask` 期间把状态置为 `waiting_approval`，回答后恢复 `running`。决定六担心的
+  "并行批里语义含糊"由**共享审批锁**消解：锁从"每批工具一把"改为**整棵树共用一把**
+  （`agent/tree.py::shared_approval_lock`，挂在根句柄上），任何时刻至多只有一个 `ask` 在等——
+  状态不会歧义，并行子智能体的请求在队列里排队而不是叠在一起；
+- **两个新事件**（`types.py`，`LOG_FORMAT_VERSION` 不变）：`approval_requested` 在发出请求的
+  那一刻落账（`tool_call_id` / `tool_name` / `action` / `targets` / `reason`），
+  `approval_resolved` 在得到回答时落账（`approved` / `targets` / `approver`）。等待被取消时
+  `approval_resolved.approved=False, approver="cancelled"`——与人拒绝在审计上分得清。
+  两者都**不投影进模型上下文**；`PermissionDecisionEvent` 仍记"判了什么、最后怎样"；
+- **成对边界**（对照检查补修）：`approval_requested` 只在拿到共享锁**之后**才落账——等锁期间
+  被取消时请求还没发出，两条事件都不记（不留孤儿）；审批器自身抛异常时记
+  `approval_resolved(approved=False, approver="error")`（请求已发出，必须有回答）；等锁与等
+  回答一样能被协作取消打断（`tools/pipeline.py::_acquire_lock_or_cancel`）；
+- **第三个审批器 `QueueApprover`**（`app/tui/approver.py`，自报 `who="tui"`）：FIFO，`ask`
+  挂进队列直到 `resolve()`；等待者被取消时从队列摘除；退出时 `deny_all()`。`Approver.ask`
+  协议不变；`DenyAllApprover`（JSON / CI）与 `TerminalApprover`（`-p` 单次模式）照旧。
 
 ## 记账事件（M3-1 的字段依据）
 

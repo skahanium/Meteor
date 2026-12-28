@@ -22,7 +22,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-from meteor.cancel import CancelError
+from meteor.cancel import CancelError, CancelToken
 from meteor.hooks.base import fire_and_record
 from meteor.permission import AccessRequest, Decision
 from meteor.permission.approval import ApprovalRequest, ApprovalResponse
@@ -33,6 +33,8 @@ from meteor.tools.truncate import OutputKind, max_chars_for, truncate_output
 from meteor.tools.validate import validate_args
 from meteor.types import (
     HookPayload,
+    ApprovalRequestedEvent,
+    ApprovalResolvedEvent,
     PermissionDecisionEvent,
     PermissionVerdict,
     SandboxPolicy,
@@ -462,18 +464,64 @@ async def _approve(
         mode=ctx.boundary.mode if ctx.boundary is not None else None,
     )
 
-    # 同一批并行工具里的多个 ask 必须串行化：提示叠在一起，用户就不知道自己批的是哪一次。
+    # 多个 ask 必须串行化（锁由循环给，整棵树共用一把——M7-11）：提示叠在一起，
+    # 用户就不知道自己批的是哪一次。
     lock = ctx.approval_lock
     started = time.perf_counter()
+    #: 请求是否已经落账：等锁期间被打断时还没有请求，不能记一条"有回答"。
+    requested = False
+
+    async def ask() -> Any:
+        nonlocal requested
+        # 请求落账 + 状态置为 waiting_approval：前端在人还没回答时就能显示待批准队列。
+        requested = True
+        _record_approval(
+            ctx,
+            ApprovalRequestedEvent(
+                agent_id=ctx.agent_id, parent_id=ctx.parent_id,
+                tool_call_id=ctx.tool_call_id, tool_name=request.tool_name,
+                action=request.action, targets=decision.targets, reason=decision.reason,
+            ),
+        )
+        agent = ctx.agent
+        if agent is not None:
+            agent.status = "waiting_approval"
+        try:
+            return await _ask_approver(approver, approval_request, ctx)
+        finally:
+            if agent is not None:
+                agent.status = "running"
+
+    def answered(approved: bool, approver: str) -> None:
+        """记一条"得到回答"——与 ``approval_requested`` 成对，前端据此撤掉"等待批准"。"""
+        _record_approval(
+            ctx,
+            ApprovalResolvedEvent(
+                agent_id=ctx.agent_id, parent_id=ctx.parent_id,
+                tool_call_id=ctx.tool_call_id, tool_name=request.tool_name,
+                approved=approved, approver=approver,
+            ),
+        )
+
     try:
         if lock is not None:
-            async with lock:
-                response = await _ask_approver(approver, approval_request, ctx)
+            # 等锁也要能被协作取消打断（共享锁让"等锁"跨智能体）。
+            await _acquire_lock_or_cancel(lock, ctx.cancel)
+            try:
+                response = await ask()
+            finally:
+                lock.release()
         else:
-            response = await _ask_approver(approver, approval_request, ctx)
+            response = await ask()
     except (CancelError, asyncio.CancelledError):
+        # 等待被打断：审计上要与人拒绝分得清（approver="cancelled"）；请求还没发出就不记。
+        if requested:
+            answered(False, "cancelled")
         raise
     except Exception as exc:
+        # 审批器自己出错：请求已经发出，必须补一条 resolved——否则前端永远停在"等待批准"。
+        if requested:
+            answered(False, "error")
         return _reject(
             call, ctx, request, verdict="ask",
             reason=(
@@ -483,6 +531,16 @@ async def _approve(
             targets=decision.targets,
         ), (), ()
     approve_ms = int((time.perf_counter() - started) * 1000)
+    _record_approval(
+        ctx,
+        ApprovalResolvedEvent(
+            agent_id=ctx.agent_id, parent_id=ctx.parent_id,
+            tool_call_id=ctx.tool_call_id, tool_name=request.tool_name,
+            approved=bool(getattr(response, "approved", False)),
+            targets=tuple(getattr(response, "targets", ()) or ()),
+            approver=str(getattr(response, "approver", "") or ""),
+        ),
+    )
 
     # 回答格式错误：按"没有结论"处理，而不是"按默认值"。
     if not isinstance(response, ApprovalResponse):
@@ -532,6 +590,37 @@ async def _approve(
     )
     # 授权与规范化路径只进本次调用的上下文——不写回规则集、不落盘。
     return None, granted, _resolved_paths(decision)
+
+
+def _record_approval(ctx: ToolContext, event: ApprovalRequestedEvent | ApprovalResolvedEvent) -> None:
+    """记一条审批事件（发出请求 / 得到回答）。没有记账回调（部分测试夹具）时静默跳过。"""
+    if ctx.record is None:
+        return
+    ctx.record(event)
+
+
+async def _acquire_lock_or_cancel(lock: Any, cancel: CancelToken) -> None:
+    """取审批锁，同时监听取消：取消先到就抛 ``CancelError``（不取锁）。
+
+    共享锁让"等锁"跨智能体：另一个智能体在等批准时，本智能体的工具会卡在取锁上——
+    这段等待必须和"等审批回答"一样能被协作取消打断，否则 Ctrl-C 传不进来
+    （只有第二次 Ctrl-C 的强制中断才能收尾）。
+    """
+    cancel.raise_if_cancelled()
+    acquire = asyncio.ensure_future(lock.acquire())
+    cancel_task = asyncio.ensure_future(cancel.wait())
+    try:
+        done, _pending = await asyncio.wait(
+            {acquire, cancel_task}, return_when=asyncio.FIRST_COMPLETED
+        )
+        if cancel_task in done and acquire not in done:
+            raise CancelError(cancel_task.result() or "cancelled")
+        await acquire
+    finally:
+        for task in (acquire, cancel_task):
+            if not task.done():
+                task.cancel()
+                await _silence(task)
 
 
 async def _ask_approver(

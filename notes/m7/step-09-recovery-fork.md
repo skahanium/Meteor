@@ -2,7 +2,9 @@
 
 > 生命周期：M7 阶段结束时删除。结论回写 `docs/20-design/decisions/0023-agent-tree-and-delegation.md`、`docs/20-design/decisions/0017-session-storage-and-fork.md`（修订）、`docs/10-concepts/04-session-log.md`、`docs/30-guide/debugging.md`（查恢复 / 分叉一节）。
 
-> **状态：**（开工时回填）
+> **状态：** 完成（2026-12-28）——恢复 / 分叉按日志血缘重建整棵句柄树并沿父链装配；`validate_log` 四条加强不变量；子树 `ForkPoint`；`tests/test_m7_recovery_fork.py` 28 用例，全量 2418 passed / 3 skipped。
+>
+> **对照检查补修（2026-12-28）**：恢复出的非根智能体直接续写时由父链托管 turn（`tree.open_turn` 补 `host-…` 边界、`cleanup.close_host_turns` 逆序收尾，正常委派不多出边界，被取消时也收尾）；`parent=` 传入时返回的 `handles` 不再覆盖调用方已有的句柄表；恢复的子智能体沿用会话预算与父的提示段；`undo_session(agent_id=非根)` 追加的事件带父指针。测试增至 28 用例。
 
 ## 一、目标
 

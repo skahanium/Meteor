@@ -625,6 +625,11 @@ class TestCancelCascade:
         root = build_agent(provider, agent_id="root", workspace=tmp_path, max_steps=5)
         child = spawn_inherited_child(root, "child")
 
+        from meteor.types import TurnFinishedEvent, TurnStartedEvent
+
+        # 子 turn 嵌在父 turn 内（M7-9 不变量 8）：父的 turn 打开期间子智能体在跑，
+        # 与 delegate 在父的工具调用里执行子循环同形。
+        root.record(TurnStartedEvent(agent_id="root", turn_id="t-parent"))
         child.add_user_message("子问")
         task = asyncio.create_task(run_agent(child, turn_id="t-child"))
         # 等子智能体开始跑（turn_started 已出现）
@@ -633,6 +638,9 @@ class TestCancelCascade:
         root.cancel.cancel("用户按下 Ctrl-C")
         result = await asyncio.wait_for(task, 3.0)
         assert result.cancelled
+        root.record(
+            TurnFinishedEvent(agent_id="root", turn_id="t-parent", finish_reason="cancelled")
+        )
         assert validate_log(root.log.all_events()) == []
 
     async def test_parent_cancel_runs_child_cleanup(self, tmp_path: Path) -> None:

@@ -93,6 +93,15 @@ class SlowApprover:
         return ApprovalResponse(approved=True, targets=request.targets, approver="slow")
 
 
+
+def _decision(recorded: list[Any]) -> Any:
+    """取第一条判定事件。
+
+    M7-11 起 ``ask`` 路径在判定事件之前还会记 ``approval_requested`` /
+    ``approval_resolved``（前端待批准队列用），这里只关心判定事件本身。
+    """
+    return next(e for e in recorded if isinstance(e, PermissionDecisionEvent))
+
 def make_ctx(
     workspace: Path,
     *,
@@ -177,7 +186,7 @@ class TestApproveConcreteValues:
         assert probe.calls == 1
         assert result.content == "EXECUTED"
         assert probe.seen_grants == (resolved("/etc/hosts"),)
-        assert recorded[0].approver == "scripted"
+        assert _decision(recorded).approver == "scripted"
 
     async def test_grants_contain_only_approved_values(self, tmp_path: Path) -> None:
         """用户可以只批准一部分——grants 里只有实际批准的那几个。"""
@@ -262,7 +271,7 @@ class TestFailClosed:
         assert probe.calls == 0
         assert result.is_error is True
         assert "没有可用的审批者" in result.content
-        assert recorded[0].verdict == "ask"
+        assert _decision(recorded).verdict == "ask"
 
     async def test_deny_all_approver_denies(self, tmp_path: Path) -> None:
         probe = CountingTool()
@@ -336,7 +345,7 @@ class TestAccounting:
             call("/etc/hosts"), ToolRegistry((probe.tool,)),
             make_ctx(tmp_path, engine=ask_engine(tmp_path), approver=approver, recorded=recorded),
         )
-        event = recorded[0]
+        event = _decision(recorded)
         assert isinstance(event, PermissionDecisionEvent)
         assert event.approve_ms >= 100, f"审批耗时没记上：{event.approve_ms}ms"
         assert event.decide_ms < event.approve_ms
@@ -350,7 +359,7 @@ class TestAccounting:
             call("/etc/hosts"), ToolRegistry((probe.tool,)),
             make_ctx(tmp_path, engine=ask_engine(tmp_path), approver=None, recorded=recorded),
         )
-        assert recorded[0].approve_ms == 0
+        assert _decision(recorded).approve_ms == 0
 
     async def test_allow_path_has_no_approval(self, tmp_path: Path) -> None:
         """边界内操作根本不进审批——零打扰。"""
@@ -363,8 +372,8 @@ class TestAccounting:
         )
         assert probe.calls == 1
         assert approver.requests == [], "边界内不该问人"
-        assert recorded[0].verdict == "allow"
-        assert recorded[0].approve_ms == 0
+        assert _decision(recorded).verdict == "allow"
+        assert _decision(recorded).approve_ms == 0
 
 
 # --------------------------------------------------------------------------- #
@@ -471,6 +480,93 @@ class TestSerialization:
 
         await asyncio.gather(run_one("/etc/hosts"), run_one("/etc/passwd"))
         assert overlap["max"] == 2
+
+
+# --------------------------------------------------------------------------- #
+# 审批事件成对（M7-11）
+# --------------------------------------------------------------------------- #
+
+
+class TestApprovalEvents:
+    """``approval_requested`` 与 ``approval_resolved`` 必须成对——前端靠它们撤掉"等待批准"。"""
+
+    @staticmethod
+    def _kinds(recorded: list[Any]) -> list[str]:
+        return [e.event_type for e in recorded if e.event_type.startswith("approval_")]
+
+    async def test_approver_exception_still_resolves_the_request(self, tmp_path: Path) -> None:
+        """审批器自己抛异常：请求已发出，必须补一条 ``approval_resolved``（否则永远停在等待批准）。"""
+        recorded: list[Any] = []
+        probe = CountingTool()
+        result = await execute_tool_call(
+            call("/etc/hosts"), ToolRegistry((probe.tool,)),
+            make_ctx(
+                tmp_path, engine=ask_engine(tmp_path), approver=BoomApprover(), recorded=recorded
+            ),
+        )
+        assert result.is_error and probe.calls == 0
+        assert self._kinds(recorded) == ["approval_requested", "approval_resolved"]
+        resolved_event = next(e for e in recorded if e.event_type == "approval_resolved")
+        assert resolved_event.approved is False and resolved_event.approver == "error"
+
+    async def test_cancel_during_approval_records_cancelled_resolution(self, tmp_path: Path) -> None:
+        """等回答时被取消：``approval_resolved(approver="cancelled")`` 与请求成对。"""
+        token = CancelToken()
+        recorded: list[Any] = []
+
+        class HangingApprover:
+            async def ask(self, request: ApprovalRequest) -> ApprovalResponse:
+                token.cancel("用户按下 Ctrl-C")
+                await asyncio.sleep(10)
+                return ApprovalResponse(approved=True)
+
+        probe = CountingTool()
+        with pytest.raises((CancelError, asyncio.CancelledError)):
+            await asyncio.wait_for(
+                execute_tool_call(
+                    call("/etc/hosts"), ToolRegistry((probe.tool,)),
+                    make_ctx(
+                        tmp_path, engine=ask_engine(tmp_path), approver=HangingApprover(),
+                        cancel=token, recorded=recorded,
+                    ),
+                ),
+                timeout=2.0,
+            )
+        assert self._kinds(recorded) == ["approval_requested", "approval_resolved"]
+        resolved_event = next(e for e in recorded if e.event_type == "approval_resolved")
+        assert resolved_event.approver == "cancelled"
+
+    async def test_cancel_while_waiting_for_the_lock_is_cooperative_and_leaves_no_orphan(
+        self, tmp_path: Path
+    ) -> None:
+        """另一个智能体占着审批锁时：等锁必须能被协作取消打断，且不留孤儿的 resolved。
+
+        请求在取到锁之后才发出——等锁期间被取消，既不记请求也不记回答。
+        """
+        token = CancelToken()
+        recorded: list[Any] = []
+        lock = asyncio.Lock()
+        await lock.acquire()  # 锁被别的智能体的审批占着
+        approver = ScriptedApprover([ApprovalResponse(True, (), "scripted")])
+        probe = CountingTool()
+        task = asyncio.create_task(
+            execute_tool_call(
+                call("/etc/hosts"), ToolRegistry((probe.tool,)),
+                make_ctx(
+                    tmp_path, engine=ask_engine(tmp_path), approver=approver,
+                    recorded=recorded, cancel=token, lock=lock,
+                ),
+            )
+        )
+        for _ in range(20):
+            await asyncio.sleep(0)
+        token.cancel("用户按下 Ctrl-C")
+        with pytest.raises((CancelError, asyncio.CancelledError)):
+            await asyncio.wait_for(task, 2.0)
+        lock.release()
+        assert self._kinds(recorded) == [], "请求还没发出：既不记请求也不记回答"
+        assert approver.requests == [] and probe.calls == 0
+        assert not lock.locked()
 
 
 # --------------------------------------------------------------------------- #

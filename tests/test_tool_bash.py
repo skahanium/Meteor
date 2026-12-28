@@ -225,7 +225,7 @@ class TestBashExecution:
 
 
     async def test_stdin_is_devnull_so_reading_stdin_never_hangs(self, tmp_path: Path) -> None:
-        """命令读取 stdin 时应立刻收到 EOF，绝不能挂起或抢占 REPL 输入。"""
+        """命令读取 stdin 时应立刻收到 EOF，绝不能挂起或抢占终端输入。"""
         result = await call_bash(tmp_path, {"command": "cat", "timeout": 2.0})
         assert result.is_error is False
         assert result.content == "（无输出）"

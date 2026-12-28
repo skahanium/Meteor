@@ -577,7 +577,7 @@ def undo_notice(outcome: UndoOutcome) -> str | None:
 
 
 def describe_undo_outcome(outcome: UndoOutcome) -> str:
-    """把撤销结果渲染成可读文本（CLI / REPL 共用；纯文本，不含富文本标记）。"""
+    """把撤销结果渲染成可读文本（CLI / TUI 共用；纯文本，不含富文本标记）。"""
     if not outcome.restored and not outcome.skipped and not outcome.failed:
         return "没有可撤销的副作用。"
     head = f"已还原 {len(outcome.restored)} 项，跳过 {len(outcome.skipped)} 项"

@@ -4,8 +4,8 @@
 1. 前端监听器抛异常会打断核心循环，并留下悬空 tool_call_id；
 2. 日志序号可被调用方覆盖而产生重复 seq；
 3. 工具返回非 ToolResult 对象时管道抛出未捕获异常；
-4. JSON 模式被迫加载 prompt_toolkit；
-5. 非交互终端下 REPL 反复空转；
+4. JSON 模式被迫加载前端库（现在是 Textual）；
+5. 非交互终端下交互前端误启动（原 REPL 反复空转；M7-12 起改为 TUI 无 TTY 拒绝启动）；
 6. 模型适配器对已取消令牌仍会先构造客户端。
 """
 
@@ -18,12 +18,10 @@ import sys
 from pathlib import Path
 from typing import Any
 
-import pytest
 
 from meteor.agent import AgentHandle, run_agent
 from meteor.agent.events import EventStream
 from meteor.app.json_mode import run_json_mode
-from meteor.app.repl import run_repl
 from meteor.cancel import CancelToken
 from meteor.context import InMemoryLog
 from meteor.model import ChatCompletionsProvider
@@ -44,7 +42,6 @@ from meteor.types import (
     Message,
     ToolCallBlock,
     ToolResultEvent,
-    TurnFinishedEvent,
     UserMessageEvent,
 )
 
@@ -180,12 +177,12 @@ class TestToolReturnContract:
 
 
 class TestFrontendDecoupling:
-    """缺陷 4：JSON 模式不应为了取消语义而加载 prompt_toolkit。"""
+    """缺陷 4：JSON 模式不应为了取消语义而加载前端库（M7-12 起前端库是 Textual）。"""
 
-    def test_json_mode_does_not_load_prompt_toolkit(self) -> None:
+    def test_json_mode_does_not_load_tui(self) -> None:
         code = (
             "import sys; import meteor.app.json_mode; "
-            "print('prompt_toolkit' in sys.modules)"
+            "print('textual' in sys.modules)"
         )
         proc = subprocess.run(
             [sys.executable, "-c", code],
@@ -196,13 +193,13 @@ class TestFrontendDecoupling:
         )
         assert proc.returncode == 0, proc.stderr
         assert proc.stdout.strip() == "False", (
-            "json_mode 不应加载 prompt_toolkit；请把共享的取消辅助放在 app/turn.py"
+            "json_mode 不应加载 Textual；请把共享的取消辅助放在 app/turn.py"
         )
 
-    def test_turn_module_is_importable_without_repl(self) -> None:
+    def test_turn_module_is_importable_without_tui(self) -> None:
         code = (
             "import sys; import meteor.app.turn; "
-            "print('meteor.app.repl' in sys.modules)"
+            "print('textual' in sys.modules)"
         )
         proc = subprocess.run(
             [sys.executable, "-c", code],
@@ -213,59 +210,6 @@ class TestFrontendDecoupling:
         )
         assert proc.returncode == 0, proc.stderr
         assert proc.stdout.strip() == "False"
-
-
-class TestReplNonInteractive:
-    """缺陷 5：非交互终端下 REPL 不应空转。"""
-
-    async def test_repl_refuses_non_tty_stdin(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        class FakeStdin:
-            def isatty(self) -> bool:
-                return False
-
-        monkeypatch.setattr(sys, "stdin", FakeStdin())
-        buf = io.StringIO()
-        from rich.console import Console
-
-        with FakeModel([]) as fake:
-            async with ChatCompletionsProvider(base_url=fake.base_url) as provider:
-                agent = _make_agent(tmp_path, provider)
-                code = await run_repl(agent, console=Console(file=buf, force_terminal=False, width=100))
-
-        assert code == 2
-        assert "REPL 需要交互式终端" in buf.getvalue()
-
-    async def test_repl_turn_completes_and_pairs_events(self, tmp_path: Path) -> None:
-        """补齐 REPL 侧"每轮跑完后事件成对"的断言。"""
-        from rich.console import Console
-
-        class _Session:
-            def __init__(self, inputs: list[str | BaseException]) -> None:
-                self._inputs = list(inputs)
-
-            async def prompt_async(self, _message: str = "") -> str:
-                if not self._inputs:
-                    raise EOFError
-                item = self._inputs.pop(0)
-                if isinstance(item, BaseException):
-                    raise item
-                return item
-
-        script = parse_replies([{"text": "你好"}])
-        buf = io.StringIO()
-        with FakeModel(script) as fake:
-            async with ChatCompletionsProvider(base_url=fake.base_url) as provider:
-                agent = _make_agent(tmp_path, provider)
-                code = await run_repl(
-                    agent,
-                    console=Console(file=buf, force_terminal=False, width=100),
-                    session=_Session(["打个招呼", "/exit"]),
-                )
-
-        assert code == 0
-        events = agent.log.events_for("root")
-        assert sum(1 for e in events if isinstance(e, TurnFinishedEvent)) == 1
-        assert "你好" in buf.getvalue()
 
 
 class TestJsonModeHappyPath:

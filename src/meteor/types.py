@@ -78,6 +78,8 @@ __all__ = [
     "AgentCancelledEvent",
     "ErrorEvent",
     "PermissionDecisionEvent",
+    "ApprovalRequestedEvent",
+    "ApprovalResolvedEvent",
     "SideEffectEvent",
     "ContextMarkedEvent",
     "CompactionSummaryEvent",
@@ -702,6 +704,45 @@ class PermissionDecisionEvent(BaseEvent):
 
 
 @dataclass(frozen=True, kw_only=True)
+class ApprovalRequestedEvent(BaseEvent):
+    """一次审批请求已经发出、正在等人回答（M7-11 / ADR-0025）。
+
+    与 ``PermissionDecisionEvent`` 的分工：判定事件记"判了什么、最后怎样"（事后可查）；
+    本事件在**发出请求的那一刻**落账，让前端在人还没回答时就能把请求放进待批准队列，
+    并把该智能体显示为 ``waiting_approval``；回答由 ``ApprovalResolvedEvent`` 记。
+
+    ``targets`` 是请求批准的**具体值**（规范化后的路径 / 主机），``reason`` 是判定给出的原因。
+    本事件**不投影进模型上下文**——审批是人与 harness 之间的事，不是模型的历史。
+    """
+
+    event_type: ClassVar[str] = "approval_requested"
+
+    tool_call_id: str
+    tool_name: str
+    action: AccessAction
+    targets: tuple[str, ...] = ()
+    reason: str = ""
+
+
+@dataclass(frozen=True, kw_only=True)
+class ApprovalResolvedEvent(BaseEvent):
+    """一次审批请求得到了回答（M7-11 / ADR-0025）。
+
+    ``approved=False`` 可能是人拒绝，也可能是等待被取消（``approver="cancelled"``）——
+    两者对工具调用的结果一样（按拒绝收尾），但审计上要分得清。
+    本事件**不投影进模型上下文**。
+    """
+
+    event_type: ClassVar[str] = "approval_resolved"
+
+    tool_call_id: str
+    tool_name: str
+    approved: bool
+    targets: tuple[str, ...] = ()
+    approver: str = ""
+
+
+@dataclass(frozen=True, kw_only=True)
 class SideEffectEvent(BaseEvent):
     """一次**真实发生过**的副作用的记账事件（M3-1 / ADR-0018）。
 
@@ -1161,6 +1202,8 @@ LogEvent = (
     | AgentCancelledEvent
     | ErrorEvent
     | PermissionDecisionEvent
+    | ApprovalRequestedEvent
+    | ApprovalResolvedEvent
     | SideEffectEvent
     | ContextMarkedEvent
     | CompactionSummaryEvent
@@ -1344,6 +1387,8 @@ EVENT_REGISTRY: dict[str, type[LogEvent]] = {
         AgentCancelledEvent,
         ErrorEvent,
         PermissionDecisionEvent,
+        ApprovalRequestedEvent,
+        ApprovalResolvedEvent,
         SideEffectEvent,
         ContextMarkedEvent,
         CompactionSummaryEvent,
@@ -1443,6 +1488,20 @@ def event_from_dict(row: Any) -> LogEvent:
         kwargs["approver"] = approver
         kwargs["decide_ms"] = _optional_int(row, "decide_ms", raw_type, 0)
         kwargs["approve_ms"] = _optional_int(row, "approve_ms", raw_type, 0)
+    elif cls is ApprovalRequestedEvent:
+        kwargs["tool_call_id"] = _require_str(row, "tool_call_id", raw_type)
+        kwargs["tool_name"] = _require_str(row, "tool_name", raw_type)
+        kwargs["action"] = _require_choice(
+            row, "action", raw_type, ("read", "write", "exec", "network", "unknown")
+        )
+        kwargs["targets"] = _require_str_tuple(row, "targets", raw_type)
+        kwargs["reason"] = _optional_str(row, "reason", raw_type, "")
+    elif cls is ApprovalResolvedEvent:
+        kwargs["tool_call_id"] = _require_str(row, "tool_call_id", raw_type)
+        kwargs["tool_name"] = _require_str(row, "tool_name", raw_type)
+        kwargs["approved"] = _require_bool(row, "approved", raw_type)
+        kwargs["targets"] = _require_str_tuple(row, "targets", raw_type)
+        kwargs["approver"] = _optional_str(row, "approver", raw_type, "")
     elif cls is SideEffectEvent:
         kwargs["tool_call_id"] = _require_str(row, "tool_call_id", raw_type)
         kwargs["tool_name"] = _require_str(row, "tool_name", raw_type)

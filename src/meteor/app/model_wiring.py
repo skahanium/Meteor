@@ -5,7 +5,7 @@
 写出 ``ModelAttemptEvent`` / ``ModelDegradedEvent``。
 
 ``ModelStack`` 本身实现了 ``ModelProvider`` 协议，并额外提供 ``bind_agent()``：
-恢复 / 分叉 / REPL ``/fork`` 之后，同一套包装器要记到**新**智能体的日志上，
+恢复 / 分叉 / TUI ``/fork`` 之后，同一套包装器要记到**新**智能体的日志上，
 由 ``session_wiring`` 统一重新绑定，避免事件写进旧分支。``with_agent(agent)``
 给派生出的子智能体一份独立事件绑定的视图（M7-5）：``build_model_stack`` 构造
 的栈会按子智能体的 recorder 重建重试 / 降级包装链，子智能体的 ``model_attempt`` /

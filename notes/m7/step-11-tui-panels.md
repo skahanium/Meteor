@@ -2,7 +2,15 @@
 
 > 生命周期：M7 阶段结束时删除。结论回写 `docs/20-design/decisions/0025-tui-frontend.md`（定稿依据）、`docs/20-design/decisions/0018-permission-and-approval.md`（`waiting_approval` 定形）、`docs/40-reference/events.md`（`approval_requested` / `approval_resolved`）、`docs/30-guide/debugging.md`。
 
-> **状态：**（开工时回填）
+> **状态：** ✅ 已完成（2026-12-28）。`tests/test_m7_tui_panels.py` 10 用例；完成时与 M7-12 合并验收（全量 2457 passed / 3 skipped），对照检查后全量 2480 passed / 8 skipped；
+> `basedpyright` 0 error / 0 warning；`loop.py` 290 行（< 291）；守卫 31 条全过（“审批协议必须有第二个实现”
+> 那条已一并断言 `QueueApprover` 是 `Approver`）；`git diff --check` 干净。
+> 结论已回写 ADR-0025（M7-11 落地）、ADR-0018（M7-11 修订）、`docs/40-reference/events.md`、
+> `docs/30-guide/testing.md`、`docs/30-guide/debugging.md`。
+>
+> 落地与施工单的差异：① 批准 / 拒绝用 `F1` / `F2` 而不是 `y` / `n`——输入框始终聚焦，可打印字符都会
+> 进输入框；② 折叠面板自带 `history` 列表 + `Static`，不用 `RichLog`（它隐藏时不渲染，展开会丢内容）；
+> ③ 共享审批锁挂在根句柄上（`shared_approval_lock`），`loop.py` 换了一个取锁的调用（+1 行导入，289 → 290）；④ 对照检查补修：树面板的"等待批准"按审批事件自身的批次刷新、审批器出错 / 等锁期间被取消时事件仍成对、等锁可协作取消、预算仪表只在账本会变的事件到达时重算、树级上限与判定同口径（孤儿句柄不显示树级上限）。
 
 ## 一、目标
 

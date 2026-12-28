@@ -182,7 +182,7 @@ M5 要做的，就是把这几类麻烦各给一个明确的处理位置，并�
   确有文件被还原时再追加一条 `HarnessMessageEvent` **告诉模型磁盘内容变了**——
   它的上下文里还留着"我写过这个文件"的工具结果，不告诉它就会基于已不存在的内容继续工作；
 - **入口**：CLI `--undo-last N` / `--undo-to <seq>`（离线执行、不调模型，缺省取最近会话，
-  `--json` 输出一行 `UndoEvent`），REPL `/undo [N]`；`UndoEvent` 落盘时 `FileSessionLog`
+  `--json` 输出一行 `UndoEvent`），TUI `/undo [N]`；`UndoEvent` 落盘时 `FileSessionLog`
   会 `fsync` 一次（已改真实文件，语义边界）；
 - **不覆盖之后的改动**：每次写入在 `SideEffectEvent.sha256_after` 里记下写进文件的内容
   指纹；还原前先比对文件现在的内容，不是这份内容（被改过、被删除、变成符号链接或目录）
@@ -219,7 +219,7 @@ pdm run pytest -q tests/test_interrupt_cleanup.py   # 中断清理、信号升�
 pdm run pytest -q tests/test_m5_dirs.py             # 临时/快照目录迁移与宪法层
 pdm run pytest -q tests/test_snapshot.py            # 写前快照：存储、失败拒写、管道记账与宪法层
 pdm run pytest -q tests/test_undo.py                # 撤销核心：纯函数规划、还原语义与只追加
-pdm run pytest -q tests/test_undo_end_to_end.py     # 撤销端到端：多步还原、不可逆跳过、CLI/REPL
+pdm run pytest -q tests/test_undo_end_to_end.py     # 撤销端到端：多步还原、不可逆跳过、CLI 入口
 pdm run python -m meteor.testing.capture /tmp/captures.jsonl
 ```
 

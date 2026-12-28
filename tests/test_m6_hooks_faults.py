@@ -430,7 +430,7 @@ class TestCancellationIsNotSwallowed:
     async def test_frontend_turn_runner_converges_a_cancelled_hook_into_a_cancelled_turn(
         self, tmp_path: Path
     ) -> None:
-        """前端入口（REPL / JSON / 单次任务共用）在令牌确实已取消时收敛成本轮取消。"""
+        """前端入口（TUI / JSON / 单次任务共用）在令牌确实已取消时收敛成本轮取消。"""
         hook = CancellingHook("cancel-me", "before_request", cancel_first=True)
         script = parse_replies([{"text": "不该被调用"}])
         with FakeModel(script) as fake:

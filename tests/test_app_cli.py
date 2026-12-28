@@ -1,4 +1,4 @@
-"""双前端消费者（JSON 模式 + REPL）与 CLI 入口的端到端测试。"""
+"""前端消费者（JSON 模式、-p 单次模式的流式渲染、TUI 入口接线）与 CLI 入口的端到端测试。"""
 
 from __future__ import annotations
 
@@ -15,28 +15,13 @@ from rich.console import Console
 
 from meteor.agent import AgentHandle
 from meteor.app.json_mode import run_json_mode
-from meteor.app.repl import ReplRenderer, run_repl
+from meteor.app.stream_render import StreamRenderer
 from meteor.app.cli import async_main
 from meteor.model import ChatCompletionsProvider
 from meteor.testing.fake_model import FakeModel
 from meteor.testing.script import parse_replies, parse_script
 from meteor.tools import create_builtin_registry
 from meteor.types import AgentSpec, Boundary
-
-
-class _FakePromptSession:
-    """用预设输入序列模拟 prompt_toolkit.PromptSession（支持 KeyboardInterrupt / EOFError）。"""
-
-    def __init__(self, inputs: list[str | BaseException]) -> None:
-        self._inputs = list(inputs)
-
-    async def prompt_async(self, _message: str = "") -> str:
-        if not self._inputs:
-            raise EOFError
-        item = self._inputs.pop(0)
-        if isinstance(item, BaseException):
-            raise item
-        return item
 
 
 class TestJsonModeAndCli:
@@ -190,54 +175,7 @@ class TestJsonModeAndCli:
         assert any(e["type"] == "text_delta" and "来自子进程的回复" in e["text"] for e in events)
 
 
-class TestReplInteractive:
-    async def test_repl_runs_turns_snapshot_help_ctrl_c_and_exit(self, tmp_path: Path) -> None:
-        (tmp_path / "hello.txt").write_text("world\n", encoding="utf-8")
-        script = parse_replies(
-            [
-                {
-                    "tool_calls": [
-                        {"id": "c1", "name": "read_file", "arguments": {"path": "hello.txt"}}
-                    ]
-                },
-                {"text": "文件内容是 world。"},
-            ]
-        )
-        buf = io.StringIO()
-        console = Console(file=buf, force_terminal=False, width=120)
-        session = _FakePromptSession(
-            [
-                KeyboardInterrupt(),  # 输入态 Ctrl-C：清空不退出
-                "/help",
-                "读 hello.txt",
-                "/snapshot",
-                "/exit",
-            ]
-        )
-
-        with FakeModel(script) as fake:
-            async with ChatCompletionsProvider(base_url=fake.base_url) as provider:
-                agent = AgentHandle(
-                    id="root",
-                    spec=AgentSpec(
-                        name="root",
-                        model="deepseek-chat",
-                        boundary=Boundary(workspace=tmp_path),
-                    ),
-                    model=provider,
-                    tools=create_builtin_registry(),
-                )
-                code = await run_repl(agent, console=console, session=session)
-
-        assert code == 0
-        output = buf.getvalue()
-        assert "已清空当前输入" in output
-        assert "read_file" in output
-        assert "文件内容是 world。" in output
-        assert "status=completed" in output
-        assert "steps=2" in output
-        assert "再见" in output
-
+class TestInteractiveAndCli:
     async def test_run_json_mode_direct_helper(self, tmp_path: Path) -> None:
         buf = io.StringIO()
         with FakeModel(parse_replies([{"text": "直接调用"}])) as fake:
@@ -257,7 +195,18 @@ class TestReplInteractive:
         assert result is not None and result.text == "直接调用"
         assert len(buf.getvalue().splitlines()) >= 4
 
-    def test_repl_renderer_escapes_rich_markup_in_tool_and_error_events(self) -> None:
+    def test_stream_renderer_reports_cancellation(self) -> None:
+        """``-p`` 模式被 Ctrl-C / SIGTERM 取消时要有可见提示（``[已取消] 原因``）。"""
+        from meteor.types import AgentCancelledEvent
+
+        buf = io.StringIO()
+        renderer = StreamRenderer(Console(file=buf, force_terminal=False, width=160))
+        renderer(AgentCancelledEvent(agent_id="root", reason="用户按下 Ctrl-C [bold]"))
+
+        rendered = buf.getvalue()
+        assert "[已取消]" in rendered and "用户按下 Ctrl-C" in rendered
+
+    def test_stream_renderer_escapes_rich_markup_in_tool_and_error_events(self) -> None:
         """动态文本里包含 [/dim]、[stderr]、[red] 等方括号时，渲染绝不能崩溃或吞字。"""
         from meteor.types import (
             ErrorEvent,
@@ -267,7 +216,7 @@ class TestReplInteractive:
         )
 
         buf = io.StringIO()
-        renderer = ReplRenderer(Console(file=buf, force_terminal=False, width=160))
+        renderer = StreamRenderer(Console(file=buf, force_terminal=False, width=160))
         renderer(
             ToolCallStartedEvent(
                 agent_id="root",
@@ -365,7 +314,7 @@ class TestPermissionModeCli:
         """``--permission-mode read-only`` + **降级**：bash 每条命令 ask（D1）。
 
         JSON 模式没有审批者，ask 立即按拒绝处理——但判定结论必须是 ask 而不是 deny，
-        这样换成 REPL 时人就能逐条批准只读命令（``ls``、``git status``、跑测试）。
+        这样换到交互模式（TUI / -p）时人就能逐条批准只读命令（``ls``、``git status``、跑测试）。
         M6-5 之后这条只在降级时成立（沙箱可用时 read-only 由操作系统强制、exec 回到 allow），
         所以这里把探测结论钉死成"不可用"——该测的是降级语义，不是跑测试的机器。
         """

@@ -49,7 +49,7 @@
 | `skills/` | 技能装载与格式校验：目录必须在工作区之外、`0o700`、必须含"怎么验证做对了"；只依赖路径规范化（数据层，不认识工具与循环） | M6-8 |
 | `mcp/` | MCP 客户端（只做 stdio、只做 tools）：JSON-RPC 帧、`server/discover` → `tools/list` → `tools/call`、取消 / 超时 / 崩溃检测、子进程传输（stderr 单独收、进程组清理）、工具适配（`mcp__<server>__<tool>`、默认 opaque、schema 关键字白名单） | M6-11（客户端内核）· M6-12（工具适配） |
 | `agent/` | 智能体句柄（挂 `hooks` 注册表、`inbox` 收件箱）、事件流、状态快照、核心循环（接 `before_request` / `after_turn` 两个钩子点 + `drain_steering`）、恢复（`restore_agent`）、分叉（`fork_agent`）、预算账本（`budget.py`）、中断清理（`cleanup.py`）、撤销（`undo.py`，M5-10）；M7 补齐树（`tree.py`）、继承（`inheritance.py`）、委派（`delegate.py`）、消息（`steering.py`）、写隔离（`private_dirs.py` M7-7、`worktrees.py` + `worktree_tool.py` M7-8） | M1 起（M2 恢复/分叉，M5 预算/清理/撤销，M6-6 钩子点，M7 树/继承/委派/收件箱/写隔离） |
-| `app/` | CLI 入口、会话接线 `session_wiring.py`（新建 / 恢复 / 分叉 / 离线撤销）、JSON 模式、终端 REPL（`banner.py` 横幅、`approver.py` 终端审批）、共享取消辅助 `turn.py`、`model_wiring.py`（模型栈）、`permissions.py`（宪法层与只读根接线）、`sandbox_wiring.py` / `hooks_wiring.py` / `skills_wiring.py` / `mcp_wiring.py`（扩展点的构造后装配；装载失败一律报错退出，MCP 连接失败不致命）、`tool_wiring.py`（内置原语 + `delegate` + `merge_worktree` 追加在尾部，M7-5/8）、`inheritance.py`（继承入口，M7-4/5） | M1 起（M2 接线，M3 审批，M5 模型栈与宪法层，M6 沙箱 / 钩子 / 技能 / MCP 接线，M7 委派工具装配与继承入口） |
+| `app/` | CLI 入口、会话接线 `session_wiring.py`（新建 / 恢复 / 分叉 / 离线撤销）、JSON 模式、Textual TUI（`tui/`：界面与四件套 / 事件泵 / 队列式审批 / 斜杠命令 / 入口，M7-10～12）、`stream_render.py`（`-p` 单次模式的流式渲染，M7-12）、`approver.py` 终端审批（`-p`）、`banner.py` 启动横幅、共享取消辅助 `turn.py`、`model_wiring.py`（模型栈）、`permissions.py`（宪法层与只读根接线）、`sandbox_wiring.py` / `hooks_wiring.py` / `skills_wiring.py` / `mcp_wiring.py`（扩展点的构造后装配；装载失败一律报错退出，MCP 连接失败不致命）、`tool_wiring.py`（内置原语 + `delegate` + `merge_worktree` 追加在尾部，M7-5/8）、`inheritance.py`（继承入口，M7-4/5） | M1 起（M2 接线，M3 审批，M5 模型栈与宪法层，M6 沙箱 / 钩子 / 技能 / MCP 接线，M7 委派工具装配、继承入口与 TUI 前端） |
 | `testing/` | 假模型服务器 + 抓包 + 重放；M4 的 2×2 压缩实验脚本（`compaction_experiment.py`）、M6-9 的 skills 三条件实验（`skills_experiment.py`）、M6-10 的假 MCP 服务器（`fake_mcp.py`）——都可复跑 | M0（M4 实验，M6-9 / M6-10 补两个基座） |
 
 ## 三、三个关键接口
@@ -114,7 +114,7 @@ class ContextAssembler(Protocol):
 事件流要满足三条：每个事件带 `agent_id` / `parent_id`；事件自描述；
 有一份"当前状态"快照（供前端启动和重连时拿到全貌）。
 
-路线：M1 做 REPL + JSON 模式，M7 换 Textual TUI，Web 暂不做。
+路线：M1 做 REPL + JSON 模式，M7 换成 Textual TUI（M7-12 起 REPL 退役），Web 暂不做。
 
 ## 四、一次完整的数据流
 
@@ -139,7 +139,7 @@ class ContextAssembler(Protocol):
    ├→ agent.record(tool_result) × N     按原 tool_calls 顺序落账
    └→ 回到循环开头
 4. 每一步都发出事件
-   └→ app/（JSON 模式、REPL）订阅事件，渲染到终端或 stdout
+   └→ app/（TUI、JSON 模式）订阅事件，渲染到终端或 stdout
 ```
 
 注意三点：
@@ -292,8 +292,10 @@ src/meteor/
     session_wiring.py  新建 / 恢复 / 分叉 / 离线撤销的公开接线入口
     turn.py         共享的取消辅助：SIGINT/SIGTERM → 协作取消，二次 Ctrl-C 强制中断
     json_mode.py    JSON 模式消费者
-    repl.py         终端 REPL 消费者（/undo、/compact 等斜杠命令）
-    banner.py       REPL 启动横幅
+    stream_render.py -p 单次模式：事件流 → 终端文本（M7-12，原 REPL 渲染器）
+    tui/            Textual TUI（M7-10～12）：app.py 界面与四件套、pump.py 事件泵、
+                    approver.py 队列式审批、commands.py 斜杠命令、turn_runner.py / entry.py
+    banner.py       启动横幅（拦截级别 / 权限 / 钩子 / 技能 / MCP；TUI 通知区与 -p 终端共用）
     approver.py     终端审批器
     permissions.py  宪法层与只读根接线（会话日志、快照目录、技能目录）
     inheritance.py  继承入口（转发 agent/inheritance.py，引擎派生走 wire_child_permissions）

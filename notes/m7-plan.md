@@ -133,10 +133,10 @@
 | M7-6 | inbox 与消息（steering / 子返回） | [step-06-inbox.md](m7/step-06-inbox.md) | M7-5 | 900–1200 ✅（25 用例，2277 passed，loop 289 行） |
 | M7-7 | 写隔离·默认档（私有目录） | [step-07-write-isolation-private.md](m7/step-07-write-isolation-private.md) | M7-5 | 900–1200 ✅（47 用例，2325 passed，守卫 30 条） |
 | M7-8 | 写隔离·工程档（git worktree） | [step-08-write-isolation-worktree.md](m7/step-08-write-isolation-worktree.md) | M7-7、**M7-1** | 1000–1400 ✅（68 用例，2395 passed，守卫 31 条） |
-| M7-9 | 多智能体的恢复与分叉 | [step-09-recovery-fork.md](m7/step-09-recovery-fork.md) | M7-6 | 900–1200 |
-| M7-10 | TUI 骨架与事件泵 | [step-10-tui-skeleton.md](m7/step-10-tui-skeleton.md) | M7-3、**M7-1** | 1000–1300 |
-| M7-11 | TUI 四件套（树 / 折叠面板 / 待批准队列 / 预算仪表） | [step-11-tui-panels.md](m7/step-11-tui-panels.md) | M7-10、M7-4 | 1000–1400 |
-| M7-12 | REPL 退役与命令迁移 | [step-12-repl-retirement.md](m7/step-12-repl-retirement.md) | M7-11 | 900–1200 |
+| M7-9 | 多智能体的恢复与分叉 | [step-09-recovery-fork.md](m7/step-09-recovery-fork.md) | M7-6 | 900–1200 ✅（28 用例，2418 passed，守卫 31 条） |
+| M7-10 | TUI 骨架与事件泵 | [step-10-tui-skeleton.md](m7/step-10-tui-skeleton.md) | M7-3、**M7-1** | 1000–1300 ✅（24 用例，2438 passed，守卫 31 条） |
+| M7-11 | TUI 四件套（树 / 折叠面板 / 待批准队列 / 预算仪表） | [step-11-tui-panels.md](m7/step-11-tui-panels.md) | M7-10、M7-4 | 1000–1400 ✅（10 用例，2457 passed，守卫 31 条） |
+| M7-12 | REPL 退役与命令迁移 | [step-12-repl-retirement.md](m7/step-12-repl-retirement.md) | M7-11 | 900–1200 ✅（26 用例，2457 passed，守卫 31 条） |
 | M7-13 | 自造工具 L2 | [step-13-self-built-tools-l2.md](m7/step-13-self-built-tools-l2.md) | M7-5 | 1000–1300 |
 | M7-14 | 拦截第 3 级接口 | [step-14-isolation-level-3.md](m7/step-14-isolation-level-3.md) | M7-0（可并行） | 700–1000 |
 | M7-15 | 委派成本实验 | [step-15-delegation-experiment.md](m7/step-15-delegation-experiment.md) | M7-5 | 实验 ~800 |
@@ -182,14 +182,14 @@ TUI 事件泵走 `add_listener` 攒批 → `post_message`、`ctrl+c` 必须自�
    MCP 客户端线 `≈ 0.47:1`（真实子进程用例短而密）；**TUI 线预计实现占比最高，按 1:1 估**。
    M6 整体 `tests:src ≈ 1.8:1`、总量约 12 200 行（14 步）。
 3. 每步必须能独立验证：零回归（基线 **2109 passed / 3 skipped**）+ `basedpyright` 0 error / 0 warning +
-   `loop.py` ≤ 300（且 `< 291`）+ 架构守卫全过（现 28 条，条数有元测试守）+ `check_svg.py` 通过。
+   `loop.py` ≤ 300（且 `< 291`）+ 架构守卫全过（开工时 28 条、现 31 条，条数有元测试守）+ `check_svg.py` 通过。
 4. 每步验收标准必须含**真实端到端用例 + 恢复 / 分叉回归**（M4 教训：单测全绿但默认路径没走通）。
 5. 探路步（M7-1）不写进 `src/`，产出是**结论 + 清单**，用来收缩下一步范围。
 6. **机制与矩阵/门分开**（M6-7 / M6-12 的超限教训）：一步里既有"新机制"又有"十格矩阵"就拆两步。
 
 ## 六、施工中已知的坑
 
-1. **`loop.py` 只剩 4 行余量**：`drain_steering` 与 `maybe_compact` 必须外提，循环里只留一次调用；
+1. **`loop.py` 只剩 4 行余量**（开工时的状态；M7 落地后 290 行，仍 `< 291`）：`drain_steering` 与 `maybe_compact` 必须外提，循环里只留一次调用；
    `tests/test_budget_wiring.py` 的 `< 291` 与 `tests/test_agent_loop.py` 的 `≤ 300` 都会抓。
 2. **`delegate` 的落点**：`tools/` 不能依赖 `agent/`（守卫规则 1），而委派要派生智能体——
    工具构造必须在 `agent/`，装配在 `app/`；`create_builtin_registry` 的顺序约定（说明书前缀缓存）不能破。
