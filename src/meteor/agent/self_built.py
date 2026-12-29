@@ -80,10 +80,12 @@ _PLACEHOLDER = re.compile(r"\{\{([A-Za-z_][A-Za-z0-9_]*)\}\}")
 
 REGISTER_TOOL_DESCRIPTION = (
     "把「名字 + 参数 Schema + 命令模板」注册成一个真工具，之后可以直接调用它。"
-    "实现是一段 shell 命令模板：模板里的 {{参数名}} 会被替换成 shell 引用后的参数值，"
-    "调用时按 bash 那条路径执行（同样的边界判定、沙箱与取消）。"
-    "**占位符必须写在引号外面**——值由 harness 负责引用，放进引号里引用就失效了"
-    "（`$(...)` 与反引号会照常执行），注册期会直接拒绝。"
+    "实现是一段 shell 命令模板：调用时 harness 先把每个参数值 shell 引用后赋给变量 "
+    "M_参数名，再把模板里的 {{参数名}} 换成对该变量的引用（heredoc 里是 $M_参数名，"
+    "其他位置是 \"${M_参数名}\"），最后按 bash 那条路径执行（同样的边界判定、沙箱与取消）。"
+    "参数值永远只是数据，不会被当成命令再执行。**注册期会拒绝几种写法**：单引号里、"
+    "反斜杠或 $ 后面的占位符（不会展开）；$(( )) / (( )) 算术展开里的占位符（会被再求值）；"
+    "let / eval / expr / declare / typeset 命令（会把值再当代码求值）。"
     "**什么时候不该用**：只跑一两次的命令直接用 bash——每个注册的工具的说明书每轮都要重付成本"
     f"（本会话上限 {MAX_SELF_BUILT_TOOLS} 个；连续 {IDLE_TURNS_BEFORE_EVICTION} 轮没被调用"
     "会在轮次边界自动摘除）。注册本身不执行任何命令。"
@@ -141,6 +143,8 @@ class SelfBuiltEntry:
     parameters: dict[str, Any]
     command: str
     registered_turn: int
+    #: 最后一次被调用时拥有者的轮次号；"已结束且没用过"的轮次数 =
+    #: ``拥有者当前轮次 - 1 - last_used_turn``。
     last_used_turn: int
     tool: Tool | None = None
 
@@ -149,13 +153,22 @@ class SelfBuiltEntry:
 class SelfBuiltStore:
     """会话级账本：挂在根句柄上（``AgentHandle.self_built``）。
 
-    ``turn`` 是**整棵树**的轮次计数（每个 ``run_agent`` 轮次 +1）——
-    "连续 N 轮没被调用"按会话算；但**结算只在拥有者自己的 turn 边界做**
-    （别的智能体的轮次不能把它的工具从轮次中间抽走）。
+    轮次按**拥有者自己**计（``turns``）：别的智能体跑多少轮都不影响"它连续几轮没用"；
+    结算只在 turn 边界做（轮次中间抽工具会让同一次请求前后不一致）。
     """
 
-    turn: int = 0
     entries: dict[str, SelfBuiltEntry] = field(default_factory=dict)
+    #: 每个智能体**自己**的轮次计数（``agent_id`` → 已开始的轮次数）。"连续 N 轮没被
+    #: 调用"按拥有者自己的轮次算——整棵树共用一个计数时，六个子智能体各跑一轮就能把
+    #: 父智能体正在用的工具淘汰掉（M7 审查发现）。
+    turns: dict[str, int] = field(default_factory=dict)
+
+    def turn_of(self, agent: Any) -> int:
+        return self.turns.get(str(getattr(agent, "id", "")), 0)
+
+    def mark_used(self, entry: SelfBuiltEntry) -> None:
+        """条目在拥有者的**当前轮次**被调用（后代在父的委派里调用也算父这一轮）。"""
+        entry.last_used_turn = max(entry.last_used_turn, self.turn_of(entry.owner))
 
 
 def store_of(agent: AgentHandle) -> SelfBuiltStore:
@@ -200,68 +213,259 @@ def strip_self_built(registry: ToolRegistry) -> ToolRegistry:
     return ToolRegistry(tuple(tool for tool in kept if tool is not None and not is_self_built(tool)))
 
 
-def _placeholders_inside_quotes(template: str) -> list[str]:
-    """模板里落在引号内的占位符（值在那里不再受 shell 引用保护）。"""
-    inside_single = False
-    inside_double = False
-    escaped = False
-    found: list[str] = []
+#: 占位符所在的下文。安全的只有三种：引号外、双引号内、（分隔符未引用的）heredoc 体内。
+_CONTEXT_PLAIN = "plain"
+_CONTEXT_DOUBLE = "double"
+_CONTEXT_HEREDOC = "heredoc"
+_SAFE_CONTEXTS = frozenset({_CONTEXT_PLAIN, _CONTEXT_DOUBLE, _CONTEXT_HEREDOC})
+
+
+@dataclass(frozen=True)
+class _Slot:
+    """模板里的一个占位符：位置、参数名、所在下文。"""
+
+    start: int
+    end: int
+    name: str
+    context: str
+
+
+def _scan_placeholders(template: str) -> tuple[list[_Slot], str]:
+    """一次扫描，找出全部占位符及其所在下文，并返回"引号外的模板"（供关键字检查）。
+
+    为什么不能只看"在不在引号里"：``shlex.quote`` 只在 bash **尊重引用**的位置保护值。
+    bash 有几处会对已经引用过的内容**再求值**——未引用分隔符的 heredoc 体会展开
+    ``$(...)``、算术展开 ``$(( ))`` 会把值当表达式解析（``a[$(cmd)]`` 能执行命令）、
+    ``"${x:-"…"}"`` 里的嵌套引号会改变引用边界。所以这里按 bash 的规则走一遍：
+    引号状态、heredoc 头与体、算术展开范围、反斜杠转义，各自给出下文。
+
+    Returns:
+        ``(占位符列表, 屏蔽了引号内与 heredoc 体内容的模板副本)``。
+    """
+    slots: list[_Slot] = []
+    masked = list(template)
+    length = len(template)
     index = 0
-    while index < len(template):
+    in_single = False
+    in_double = False
+    # 等待开始的 heredoc：``(分隔符, 是否 <<-, 分隔符是否被引用)``；同一行可以写多个。
+    pending: list[tuple[str, bool, bool]] = []
+    heredoc: tuple[str, bool, bool] | None = None
+    arithmetic = 0  # 算术展开的括号深度；0 = 不在算术展开里
+
+    def mask(start: int, stop: int) -> None:
+        for position in range(start, min(stop, length)):
+            if masked[position] not in "\n":
+                masked[position] = " "
+
+    while index < length:
+        if heredoc is not None:
+            newline = template.find("\n", index)
+            line_end = length if newline == -1 else newline
+            line = template[index:line_end]
+            body = line.lstrip("\t") if heredoc[1] else line
+            if body == heredoc[0]:
+                heredoc = None
+                mask(index, line_end + 1)
+                index = line_end + 1
+                continue
+            mask(index, line_end + 1)
+            # heredoc 体是数据：引号字符是字面量，只有反斜杠能转义下一个字符。
+            position = index
+            while position < line_end:
+                if template[position] == "\\" and position + 1 < line_end:
+                    position += 2
+                    continue
+                match = _PLACEHOLDER.match(template, position)
+                if match is not None:
+                    context = (
+                        "heredoc_quoted" if heredoc[2] else _CONTEXT_HEREDOC
+                    )
+                    slots.append(_Slot(position, match.end(), match.group(1), context))
+                    position = match.end()
+                    continue
+                position += 1
+            index = line_end + 1
+            continue
+
         char = template[index]
-        if escaped:
-            escaped = False
-        elif char == "\\" and not inside_single:
-            escaped = True
-        elif char == "'" and not inside_double:
-            inside_single = not inside_single
-        elif char == '"' and not inside_single:
-            inside_double = not inside_double
-        elif char == "{":
+        if arithmetic:
+            if arithmetic == 1 and template.startswith("))", index):
+                arithmetic = 0
+                index += 2
+                continue
+            if char == "(":
+                arithmetic += 1
+            elif char == ")":
+                arithmetic -= 1
             match = _PLACEHOLDER.match(template, index)
             if match is not None:
-                if inside_single or inside_double:
-                    found.append(match.group(1))
+                slots.append(_Slot(index, match.end(), match.group(1), "arithmetic"))
                 index = match.end()
                 continue
+            index += 1
+            continue
+        if in_single:
+            if char == "'":
+                in_single = False
+            else:
+                masked[index] = " "
+                match = _PLACEHOLDER.match(template, index)
+                if match is not None:
+                    slots.append(_Slot(index, match.end(), match.group(1), "single"))
+                    index = match.end()
+                    continue
+            index += 1
+            continue
+        # ---- 双引号内 / 引号外 ----
+        if char == "\\":
+            match = _PLACEHOLDER.match(template, index + 1)
+            if match is not None:
+                slots.append(_Slot(index + 1, match.end(), match.group(1), "escaped"))
+                index = match.end()
+                continue
+            mask(index, index + 1)
+            index += 2
+            continue
+        if char == "'" and not in_double:
+            in_single = True
+            index += 1
+            continue
+        if char == '"':
+            in_double = not in_double
+            index += 1
+            continue
+        if template.startswith("$((", index):
+            arithmetic = 1
+            index += 3
+            continue
+        if (
+            not in_double
+            and template.startswith("((", index)
+            and (index == 0 or template[index - 1] in ";&|({ \t\n")
+        ):
+            arithmetic = 1
+            index += 2
+            continue
+        if char == "$" and _PLACEHOLDER.match(template, index + 1) is not None:
+            match = _PLACEHOLDER.match(template, index + 1)
+            assert match is not None
+            slots.append(_Slot(index + 1, match.end(), match.group(1), "dollar"))
+            index = match.end()
+            continue
+        if (
+            not in_double
+            and template.startswith("<<", index)
+            and not template.startswith("<<<", index)
+        ):
+            # heredoc 头：``<<[-] 分隔符``；分隔符带引号（或反斜杠）时 heredoc 体不展开。
+            cursor = index + 2
+            strip_tabs = template.startswith("-", cursor)
+            if strip_tabs:
+                cursor += 1
+            while cursor < length and template[cursor] in " \t":
+                cursor += 1
+            quoted = False
+            delimiter = ""
+            if cursor < length and template[cursor] in "\"'":
+                quote = template[cursor]
+                closing = template.find(quote, cursor + 1)
+                closing = length - 1 if closing == -1 else closing
+                delimiter = template[cursor + 1 : closing]
+                quoted = True
+                cursor = closing + 1
+            else:
+                stop = cursor
+                while stop < length and template[stop] not in " \t\n;&|<>()":
+                    stop += 1
+                raw = template[cursor:stop]
+                if raw.startswith("\\"):
+                    quoted = True
+                    raw = raw[1:]
+                delimiter = raw
+                cursor = stop
+            if delimiter:
+                pending.append((delimiter, strip_tabs, quoted))
+            index = cursor
+            continue
+        match = _PLACEHOLDER.match(template, index)
+        if match is not None:
+            context = _CONTEXT_DOUBLE if in_double else _CONTEXT_PLAIN
+            slots.append(_Slot(index, match.end(), match.group(1), context))
+            index = match.end()
+            continue
+        if in_double:
+            masked[index] = " "
         index += 1
-    return found
+        if char == "\n" and pending and heredoc is None:
+            heredoc = pending.pop(0)
+    return slots, "".join(masked)
+
+
+#: 会把"已经引用过的参数"再当代码 / 算术表达式求值的命令——模板里不允许出现。
+#: 只在**命令位置**匹配（行首 / ``;`` ``&`` ``|`` ``(`` ``{`` 之后），引号里的文字不算。
+_REEVALUATING_COMMANDS = re.compile(
+    r"(?:^|[;&|({\n])[ \t]*(?:let|eval|expr|declare|typeset)\b"
+)
+
+
+def _scalar(value: Any, name: str) -> tuple[str, str | None]:
+    """参数值 → 可放进 shell 变量赋值的文本（非标量给出可读错误）。"""
+    if value is None:
+        return "", None
+    if isinstance(value, bool):
+        return "true" if value else "false", None
+    if isinstance(value, (int, float)):
+        return str(value), None
+    if isinstance(value, str):
+        return value, None
+    return "", (
+        f"参数 {name!r} 是 {type(value).__name__}——命令模板只接受标量"
+        "（字符串 / 数字 / 布尔）；数组与对象请先在命令里用 jq / awk 之类处理。"
+    )
+
+
+def _variable(name: str) -> str:
+    """占位符对应的 shell 变量名（``{{file}}`` → ``M_file``）。"""
+    return f"M_{name}"
 
 
 def render_command(template: str, args: dict[str, Any]) -> tuple[str, str | None]:
-    """把命令模板里的 ``{{参数名}}`` 换成 **shell 引用后**的参数值。
+    """把模板里的 ``{{参数名}}`` 换成对**预赋值 shell 变量**的引用。
 
-    值是数据、模板是命令：值一律经 ``shlex.quote``，参数里带空格 / 引号 / 分号都不会
-    变成额外的命令。**这个保证只在占位符位于引号之外时成立**——放进引号里引用就失效了
-    （``$(...)`` 与反引号照常执行），所以注册期直接拒绝引号内的占位符
-    （见 :func:`_placeholders_inside_quotes`）。数组与对象不支持（返回可读错误）——
-    模板只接受标量。
+    值不直接拼进命令：渲染结果形如 ``M_path='a b'; cat "${M_path}"``——每个参数先在
+    命令开头用 ``shlex.quote`` 赋给一个变量，模板里只出现变量引用。这样无论模板把
+    占位符放在哪里（引号外、双引号内、嵌套的 ``"${x:-…}"``、heredoc 体），bash 的
+    引用规则都由**变量引用**本身保证，而不是靠"值在引号外面所以安全"的推断：
+    值里的空格 / 引号 / ``$(...)`` / 换行都只是数据。
+
+    两个例外在注册期就拒绝（见 :func:`_validate`）：单引号里与反斜杠后的占位符
+    （变量不会展开，值会丢），以及算术展开里的占位符（bash 会把值再当表达式求值）。
 
     Returns:
         ``(渲染后的命令, 错误说明或 None)``。
     """
+    slots, _masked = _scan_placeholders(template)
     error: str | None = None
-
-    def substitute(match: re.Match[str]) -> str:
-        nonlocal error
-        name = match.group(1)
-        if name not in args:
-            return "''"  # 可选参数没传：空串（注册期已保证占位符都在 Schema 里声明过）
-        value = args[name]
-        if isinstance(value, bool):
-            return shlex.quote("true" if value else "false")
-        if isinstance(value, (int, float)):
-            return shlex.quote(str(value))
-        if isinstance(value, str):
-            return shlex.quote(value)
-        if error is None:
-            error = (
-                f"参数 {name!r} 是 {type(value).__name__}——命令模板只接受标量"
-                "（字符串 / 数字 / 布尔）；数组与对象请先在命令里用 jq / awk 之类处理。"
-            )
-        return "''"
-
-    return _PLACEHOLDER.sub(substitute, template), error
+    pieces: list[str] = []
+    assignments: list[str] = []
+    assigned: set[str] = set()
+    position = 0
+    for slot in slots:
+        value, slot_error = _scalar(args.get(slot.name), slot.name)
+        if slot_error is not None and error is None:
+            error = slot_error
+        variable = _variable(slot.name)
+        if variable not in assigned:
+            assigned.add(variable)
+            assignments.append(f"{variable}={shlex.quote(value)}")
+        reference = f"${variable}" if slot.context == _CONTEXT_HEREDOC else f'"${{{variable}}}"'
+        pieces.append(template[position : slot.start])
+        pieces.append(reference)
+        position = slot.end
+    pieces.append(template[position:])
+    prefix = "".join(f"{item}; " for item in assignments)
+    return prefix + "".join(pieces), error
 
 
 def _bash_tool_for(ctx: ToolContext) -> Tool:
@@ -279,7 +483,18 @@ def _make_tool(entry: SelfBuiltEntry, store: SelfBuiltStore) -> Tool:
     """把账本条目变成一个普通 ``Tool``（管道零特殊分支）。"""
 
     async def execute(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
-        entry.last_used_turn = store.turn  # 被调用了：刷新"上次使用"（淘汰口径按轮次算）
+        # 自造工具按 bash 路径执行：这个智能体**能用 bash** 才能执行它。allowed_tools 明确
+        # 不含 bash 的智能体（被父收窄成只读工具），不能借自造工具拿回一个 shell。
+        allowed = getattr(getattr(ctx.agent, "spec", None), "allowed_tools", None)
+        if allowed is not None and "bash" not in allowed:
+            return ToolResult(
+                content=(
+                    f"错误：自造工具 {entry.name!r} 按 bash 路径执行，而当前智能体可用的工具里"
+                    "没有 bash——它不能执行这个工具。"
+                ),
+                is_error=True,
+            )
+        store.mark_used(entry)  # 被调用了：刷新"上次使用"（按拥有者自己的轮次计）
         rendered, error = render_command(entry.command, args)
         if error is not None:
             return ToolResult(
@@ -362,20 +577,48 @@ def _validate(
         )
     if not command.strip():
         raise SelfBuiltError("命令模板不能为空。")
-    undeclared = sorted(
-        {name for name in _PLACEHOLDER.findall(command) if name not in properties}
-    )
+    slots, masked = _scan_placeholders(command)
+    undeclared = sorted({slot.name for slot in slots if slot.name not in properties})
     if undeclared:
         raise SelfBuiltError(
             "命令模板里的占位符没有在参数 Schema 里声明：" + "、".join(undeclared)
             + "（占位符写成 {{参数名}}，且必须在 properties 里有同名参数）。"
         )
-    quoted = sorted(set(_placeholders_inside_quotes(command)))
-    if quoted:
+    single = sorted({slot.name for slot in slots if slot.context == "single"})
+    if single:
         raise SelfBuiltError(
-            "占位符不能写在引号内：" + "、".join(quoted)
-            + "——值由 harness 用 shell 引用替换，放进引号里引用就失效了"
-            + "（`$(...)` 与反引号会照常执行）。请把占位符移到引号外面。"
+            "占位符不能写在单引号内：" + "、".join(single)
+            + "——harness 把值赋给 shell 变量后在模板里引用，单引号里的引用不会展开，值会丢。"
+            + "请把占位符移到单引号外面（需要引用时让 harness 加双引号：直接写 {{参数名}}）。"
+        )
+    literal = sorted(
+        {slot.name for slot in slots if slot.context in ("escaped", "dollar", "heredoc_quoted")}
+    )
+    if literal:
+        raise SelfBuiltError(
+            "这些占位符所在的写法不会展开变量，值会丢：" + "、".join(literal)
+            + "——占位符前面不能有反斜杠或 $，也不能放在用引号 / 反斜杠引用了分隔符的 heredoc 里"
+            + "（如 <<'EOF'）。"
+        )
+    arithmetic = sorted({slot.name for slot in slots if slot.context == "arithmetic"})
+    if arithmetic:
+        raise SelfBuiltError(
+            "占位符不能出现在算术展开里：" + "、".join(arithmetic)
+            + "——bash 的 $(( )) / (( )) 会把值当成算术表达式再求值一次，"
+            + "值里的 a[$(命令)] 这类内容能执行命令，引用挡不住。请改成先给普通变量赋值、"
+            + "在算术里引用变量名之外的普通命令，或把计算放进独立步骤。"
+        )
+    reevaluating = sorted(set(_REEVALUATING_COMMANDS.findall(masked)))
+    if reevaluating:
+        raise SelfBuiltError(
+            "命令模板里不能使用 " + "、".join(reevaluating)
+            + "：这些命令会把参数值再当成代码或算术表达式求值一次，引用挡不住注入。"
+        )
+    reserved = sorted(set(properties) & {"grant_paths", "grant_hosts"})
+    if reserved:
+        raise SelfBuiltError(
+            "参数名不能是 " + "、".join(reserved)
+            + "：它们是内置工具用来显式申请越界资源的保留字段，自造工具的参数只是数据。"
         )
 
 
@@ -426,17 +669,13 @@ def register_self_built(
         description=description,
         parameters=schema,
         command=command,
-        registered_turn=store.turn,
-        last_used_turn=store.turn,
+        registered_turn=store.turn_of(agent),
+        last_used_turn=store.turn_of(agent),
     )
     tool = _make_tool(entry, store)
     entry.tool = tool
-    _detach_foreign(agent, agent)
-    store.entries[name] = entry
-    for handle in _subtree(agent):
-        if name not in handle.tools:
-            handle.tools.register(tool)  # 追加在尾部：前面的说明书顺序不动
     recorder = record if record is not None else getattr(agent, "record", None)
+    # 先记账、后落地：记账失败（会话已关闭等）时不能留下一个"装好了却没留痕"的工具。
     if recorder is not None:
         recorder(
             ToolRegisteredEvent(
@@ -446,13 +685,20 @@ def register_self_built(
                 description=description,
                 parameters=copy.deepcopy(schema),
                 command=command,
-                tool_count=len(agent.tools),
+                tool_count=len(agent.tools) + 1,
             )
         )
+    _detach_foreign(agent, agent)
+    store.entries[name] = entry
+    for handle in _subtree(agent):
+        if name not in handle.tools:
+            handle.tools.register(tool)  # 追加在尾部：前面的说明书顺序不动
     return tool
 
 
-def _evict(store: SelfBuiltStore, entry: SelfBuiltEntry, idle_turns: int) -> None:
+def _evict(
+    store: SelfBuiltStore, entry: SelfBuiltEntry, idle_turns: int, *, reason: str = "idle"
+) -> None:
     """摘掉一个自造工具：从账本与拥有者子树的每张注册表里移除，并记一条事件。
 
     **按对象身份移除**：只删"确实是这个自造工具"的那一项，绝不误删后代表里
@@ -468,7 +714,7 @@ def _evict(store: SelfBuiltStore, entry: SelfBuiltEntry, idle_turns: int) -> Non
                 agent_id=entry.owner.id,
                 parent_id=entry.owner.parent_id,
                 tool_name=entry.name,
-                reason="idle",
+                reason=reason,
                 idle_turns=idle_turns,
                 tool_count=len(entry.owner.tools),
             )
@@ -483,17 +729,24 @@ def begin_self_built_turn(agent: AgentHandle) -> None:
     由 ``agent/tree.py::open_turn`` 调用——**只在 turn 边界摘除**（ADR-0026）：
     摘除会改工具说明书、进而改请求前缀，轮次中间做等于让同一次请求前后不一致。
 
-    轮次计数是整棵树共享的（"连续 N 轮"按会话算），但**结算只看拥有者是本智能体的
-    条目**：别的智能体的轮次边界不能把它的工具从轮次中间抽走。
+    轮次按拥有者自己计；**结算只看拥有者是本智能体的条目**（别的智能体的轮次边界不能
+    把它的工具从轮次中间抽走），外加拥有者已经结束、不再在树上的条目（释放上限）。
 
     摘除顺序：从**最后注册**的开始，前面的说明书顺序尽量不动。
     """
     store = store_of(agent)
-    store.turn += 1
-    for entry in reversed([item for item in store.entries.values() if item.owner is agent]):
-        idle = store.turn - entry.last_used_turn
-        if idle >= IDLE_TURNS_BEFORE_EVICTION:
-            _evict(store, entry, idle)
+    store.turns[agent.id] = store.turn_of(agent) + 1
+    current = store.turns[agent.id]
+    live = {id(handle) for handle in _tree(agent)}
+    for entry in reversed(list(store.entries.values())):
+        if entry.owner is agent:
+            idle = current - 1 - entry.last_used_turn
+            if idle >= IDLE_TURNS_BEFORE_EVICTION:
+                _evict(store, entry, idle)
+        elif id(entry.owner) not in live:
+            # 拥有者已经结束并被摘出树：它的子树不可能再跑（父结束则子必须结束），
+            # 条目留着只会占着 20 个的上限——在任何 turn 边界回收都安全。
+            _evict(store, entry, 0, reason="owner_finished")
 
 
 def make_register_tool() -> Tool:

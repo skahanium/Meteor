@@ -236,6 +236,30 @@ harness 不做语义合并；子智能体不能提交（要补丁而不是 commi
 - 出现"子智能体必须直接写主工作区"的真实需求 → 那说明写隔离模型缺了一档，
   应该加**显式授权**而不是放开隔离。
 
+
+## 结项后复审修正（2026-12-30）
+
+- **写原语的 TOCTOU 已堵住**（审查里唯一的 P0）：判定器检查的是解析后的真实路径，而 `write_file` /
+  `edit_file` 此前往下写时要经过目录链——判定时是真实目录、写入时换成符号链接，`mkdir` / `mkstemp`
+  会跟着链接写到 `write_root` 与宪法层之外，第 2 级沙箱拦不住（写原语跑在 harness 进程里）。
+  现在逐级用 `O_NOFOLLOW` 打开目录、在 `dir_fd` 上创建 / 替换；目录链被替换就拒绝（`PathSwappedError`）。
+  这是写原语的性质，对所有档位生效，不限于写隔离。
+- **Git 元数据不可写**：工作区里任何一级 `.git` 都拒绝写（含工程档 worktree 的 `.git` 指针文件）；
+  合并前还会核对 worktree 的 `.git` 仍指向主仓库为它登记的位置——此前把指针改写成主仓库的 `.git`，
+  harness 的 `git add -N` 就会把意图添加写进主仓库索引。第 1 级下的 `bash` 仍能改它（黑盒），这是已知局限。
+- **合并可以撤销**：`merge_worktree` 先给每个将被改动的文件拍写前快照，合并成功后记成
+  `SnapshotEvent` + 可撤销的 `SideEffectEvent`——此前"父可以撤销这次合并"只是一句话。
+- **合并的保真**：git 调用统一关闭 `core.quotePath` 并按 NUL 分隔读改动清单，非 ASCII 文件名真的会落地
+  （此前"报成功但没落地"，然后 worktree 被清理）；被 `.gitignore` 规则忽略的新文件在委派结果里如实列出。
+- **脏检查不受用户配置影响**：`status.showUntrackedFiles=no` 不能让未跟踪文件从 D8 的检查里消失。
+- **找不到 git 按降级处理**（`WorktreeUnavailable`），不再报"不是 Git 仓库"或无法解决的错误。
+- **容器权限**：已存在的 `.meteor` / `.meteor/agents` / `.meteor/worktrees` 也会收紧到 `0o700`；
+  私有目录改动清单只列普通文件（FIFO / 套接字不进清单）。
+- **同名不同 id**：私有目录与 worktree 都拒绝"折叠后同名、实际名字不同"的目录（`Writer` vs `writer`），
+  不再当成残留清掉。
+
+回归用例：`tests/test_m7_deep_review.py`。
+
 ## 相关
 
 - [原理 09 · 多智能体](../../10-concepts/09-multi-agent.md)

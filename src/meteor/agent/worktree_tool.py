@@ -12,18 +12,30 @@ worktree 保留**；成功后清理 worktree 与分支，并记一条 ``Worktree
 
 from __future__ import annotations
 
+import hashlib
+from pathlib import Path
 from typing import Any
 
 from meteor.agent.handle import AgentHandle
 from meteor.agent.tree import root_of
 from meteor.agent.worktrees import (
+    MergeResult,
     WorktreeError,
+    collect_worktree_changes,
     discard_worktree,
     merge_worktree,
     worktree_for,
 )
+from meteor.permission.paths import normalize
 from meteor.tools.base import Tool, ToolAccess, ToolContext, ToolResult
-from meteor.types import AgentSpawnedEvent, WorktreeAction, WorktreeEvent
+from meteor.tools.snapshot import SnapshotError
+from meteor.types import (
+    AgentSpawnedEvent,
+    SideEffectEvent,
+    SnapshotEvent,
+    WorktreeAction,
+    WorktreeEvent,
+)
 
 __all__ = [
     "MERGE_WORKTREE_DESCRIPTION",
@@ -69,6 +81,75 @@ def _spawner_for(parent: AgentHandle, child_id: str) -> str | None:
         if isinstance(event, AgentSpawnedEvent) and event.child_id == child_id:
             return event.agent_id
     return None
+
+
+def _capture_merge_images(
+    ctx: ToolContext, workspace: Path, worktree: Path
+) -> dict[str, Any]:
+    """合并前给清单里的每个文件拍写前快照：``相对路径 → SnapshotRef 或 None``。"""
+    if ctx.snapshot_store is None or not worktree.is_dir():
+        return {}
+    images: dict[str, Any] = {}
+    for index, entry in enumerate(collect_worktree_changes(worktree)):
+        relative = entry.split(" ", 1)[1] if " " in entry else entry
+        target = normalize(workspace / relative)
+        try:
+            images[relative] = ctx.snapshot_store.capture(target, f"{ctx.tool_call_id or 'call'}#{index}")
+        except SnapshotError:
+            images[relative] = None  # 符号链接 / 目录等：拍不到前像，撤销时如实跳过
+    return images
+
+
+def _record_merge_side_effects(
+    ctx: ToolContext, workspace: Path, result: MergeResult, images: dict[str, Any]
+) -> None:
+    """把合并落地的每个文件记成 ``SnapshotEvent`` + ``SideEffectEvent``（与写原语同款）。"""
+    for index, relative in enumerate(result.files):
+        snapshot = images.get(relative)
+        call_key = f"{ctx.tool_call_id or 'call'}#{index}"
+        target = normalize(workspace / relative)
+        record = ctx.record
+        if snapshot is not None and record is not None:
+            record(
+                SnapshotEvent(
+                    agent_id=ctx.agent_id,
+                    parent_id=ctx.parent_id,
+                    tool_call_id=call_key,
+                    path=target,
+                    ref=snapshot.ref,
+                    existed=snapshot.existed,
+                    bytes_before=snapshot.bytes_before,
+                )
+            )
+        try:
+            digest = _sha256_of(target)
+        except OSError:
+            digest = ""
+        if record is None:
+            return
+        record(
+            SideEffectEvent(
+                agent_id=ctx.agent_id,
+                parent_id=ctx.parent_id,
+                tool_call_id=call_key,
+                tool_name="merge_worktree",
+                kind="file_write",
+                target=str(target),
+                reversible=snapshot is not None,
+                snapshot_ref=snapshot.ref if snapshot is not None else None,
+                sha256_after=digest,
+            )
+        )
+
+
+def _sha256_of(path: Path) -> str:
+    if not path.is_file():
+        return ""  # 被合并删除的文件：没有"之后的内容"可比对
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 16), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def _record_merge_event(
@@ -197,9 +278,14 @@ async def _merge_worktree(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
             },
         )
 
+    # 合并会改主工作区的文件：先给每个将被改动的文件拍写前快照，合并成功后记成
+    # 可撤销的副作用——否则 ADR-0024 说的"父可以撤销自己工作区上的这次改动"是空话
+    # （撤销只认 ``SideEffectEvent`` + ``SnapshotEvent``）。拍不到快照的文件如实记为不可逆。
+    images = _capture_merge_images(ctx, workspace, wt)
     result = merge_worktree(workspace, child_id)
     if result.ok:
         _unregister(root, wt)
+        _record_merge_side_effects(ctx, workspace, result, images)
         _record_merge_event(
             parent,
             action="merged",

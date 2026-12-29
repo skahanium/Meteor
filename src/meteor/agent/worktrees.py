@@ -29,6 +29,7 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import unicodedata
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -114,7 +115,7 @@ class MergeResult:
     path: Path
     reason: str = ""
     conflict: bool = False
-    cleaned: bool = True
+    cleaned: bool = False
 
 
 @dataclass(frozen=True)
@@ -166,17 +167,28 @@ def _git(
     input_bytes: bytes | None = None,
     timeout: float = _GIT_TIMEOUT,
 ) -> subprocess.CompletedProcess[bytes]:
-    """跑一条 git 命令（不抛异常，返回原始输出与返回码）。"""
+    """跑一条 git 命令（不抛异常，返回原始输出与返回码）。
+
+    每条命令都带 ``-c core.quotePath=false``：默认配置下 git 会把非 ASCII / 含特殊字符的
+    路径 C 转义（``"\350\257\264.md"``），把它当路径再去生成补丁就什么都匹配不到——
+    合并"报成功"却没落地。关掉它之后路径按原始字节输出（再配 ``-z`` 分隔就不怕制表符）。
+    用户的 ``status.showUntrackedFiles`` 之类的配置也不能替 harness 做决定（见 ``_dirty_entries``）。
+
+    找不到 ``git`` 可执行文件按**降级**处理（:class:`WorktreeUnavailable`）——工程档的前提
+    不成立，调用方应退回默认档私有目录并告知，而不是报一个无法解决的错误。
+    """
     try:
         return subprocess.run(
-            ["git", "-C", str(cwd), *args],
+            ["git", "-C", str(cwd), "-c", "core.quotePath=false", *args],
             input=input_bytes,
             capture_output=True,
             env=_git_env(),
             timeout=timeout,
         )
     except FileNotFoundError as exc:
-        raise WorktreeError("找不到 git 可执行文件：工程档 git worktree 需要 Git。") from exc
+        raise WorktreeUnavailable(
+            "找不到 git 可执行文件——工程档（git worktree）不可用，自动降级为默认档私有目录。"
+        ) from exc
     except subprocess.TimeoutExpired as exc:
         raise WorktreeError(
             f"git {' '.join(args)} 超过 {timeout:g} 秒未结束（工作目录：{cwd}）。"
@@ -205,7 +217,9 @@ def _dirty_entries(ws: Path) -> list[str] | None:
     返回 ``None`` 表示 ``git status`` 本身失败。 porcelain 每行形如 ``XY path`` 或
     ``XY orig -> new``（重命名）；只看最后一个路径。
     """
-    status = _git(ws, "status", "--porcelain")
+    # ``--untracked-files=all``：用户的 ``status.showUntrackedFiles=no`` 不能让未跟踪文件
+    # 从脏检查里消失——子 worktree 看不到它们，D8 的拒绝必须基于真实状态。
+    status = _git(ws, "status", "--porcelain", "--untracked-files=all")
     if status.returncode != 0:
         return None
     dirty: list[str] = []
@@ -226,6 +240,8 @@ def _dirty_entries(ws: Path) -> list[str] | None:
 def _is_git_repo(workspace: Path) -> bool:
     try:
         result = _git(workspace, "rev-parse", "--is-inside-work-tree")
+    except WorktreeUnavailable:
+        raise  # 找不到 git：如实按"工程档不可用"降级，而不是谎称"不是 Git 仓库"
     except WorktreeError:
         return False
     return result.returncode == 0 and result.stdout.strip() == b"true"
@@ -258,8 +274,12 @@ def _ensure_container_dirs(workspace: Path, path: Path) -> None:
     meteor_dir = Path(workspace) / ".meteor"
     worktrees_dir = Path(workspace) / WORKTREES_DIR
     try:
-        meteor_dir.mkdir(mode=0o700, exist_ok=True)
-        worktrees_dir.mkdir(mode=0o700, exist_ok=True)
+        for directory in (meteor_dir, worktrees_dir):
+            # 已存在的容器也要收紧到 0o700：用户先手建了一个 0o755 的 .meteor 时，
+            # "仅本人可读写"不能取决于它是不是 harness 创建的。
+            directory.mkdir(mode=0o700, exist_ok=True)
+            if directory.stat().st_mode & 0o077:
+                directory.chmod(0o700)
         path.parent.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
         raise WorktreeError(f"无法创建 worktree 容器目录 {path.parent}：{exc}") from exc
@@ -333,9 +353,31 @@ def _safe_remove_path(path: Path) -> None:
         shutil.rmtree(path)
 
 
+def fold_name(name: str) -> str:
+    """文件系统眼的"同名"：NFC 规范化 + 大小写折叠。
+
+    APFS / NTFS 不区分大小写，macOS 还会把 NFD / NFC 视为同一个名字——``Writer`` 与
+    ``writer``、``café`` 的两种码位是**两个不同的智能体 id**，却是**同一个目录**。
+    按这个键判重，才不会让后来的子智能体清掉前一个的产物。
+    """
+    return unicodedata.normalize("NFC", name).casefold()
+
+
 def _clean_same_name(workspace: Path, agent_id: str, path: Path) -> None:
-    """回收同名残留：unlock → remove/prune → branch -D（回收必须先于创建，W7）。"""
+    """回收同名残留：unlock → remove/prune → branch -D（回收必须先于创建，W7）。
+
+    **只回收名字逐字节相同的残留**：容器里如果有一个"折叠后同名、实际名字不同"的
+    目录（``Writer`` vs ``writer``），那是另一个子智能体的 worktree，不是残留——拒绝，
+    不能当成残留清掉。
+    """
     branch = branch_for(agent_id)
+    if path.parent.is_dir():
+        for sibling in path.parent.iterdir():
+            if sibling.name != path.name and fold_name(sibling.name) == fold_name(path.name):
+                raise WorktreeError(
+                    f"容器里已有与 {agent_id!r} 仅大小写 / Unicode 规范化不同的 worktree "
+                    + f"{sibling.name!r}——文件系统会把它们当成同一个目录，拒绝创建。"
+                )
     if not (
         path.exists()
         or path.is_symlink()
@@ -467,8 +509,43 @@ def register_worktree(root: Any, path: Path) -> None:
 # --------------------------------------------------------------------------- #
 
 
+def assert_worktree_gitdir(worktree: Path) -> None:
+    """worktree 的 ``.git`` 文件必须仍指向主仓库为它登记的 ``.git/worktrees/<id>``。
+
+    worktree 里那个 ``.git`` 是一个**文件**（``gitdir: <主仓库>/.git/worktrees/<id>``）。
+    子智能体把它改写成主仓库的 ``.git``，harness 之后在 worktree 里跑的 ``git add -N``
+    就会把意图添加写进**主仓库的索引**——主工作区从此显示为脏、后续工程档委派全部
+    被拒，而罪魁祸首是一次沙箱本应禁止的写。判定器已拒绝写 ``.git``；这里是第二道闸。
+    """
+    if len(worktree.parts) < 4:
+        raise WorktreeError(f"worktree 路径 {worktree} 不在容器里，无法核对 .git 指向。")
+    main_git = normalize(worktree.parent.parent.parent / ".git")
+    expected = normalize(main_git / "worktrees" / worktree.name)
+    pointer = worktree / ".git"
+    try:
+        text = pointer.read_text(encoding="utf-8").strip()
+    except OSError as exc:
+        raise WorktreeError(f"读不到 worktree 的 .git 文件（{pointer}）：{exc}") from exc
+    if not text.startswith("gitdir:"):
+        raise WorktreeError(
+            f"worktree 的 .git 不是指针文件（{text!r}），拒绝在它上面执行 git 操作。"
+        )
+    target = text[len("gitdir:"):].strip()
+    try:
+        actual = normalize(worktree / target) if not Path(target).is_absolute() else normalize(Path(target))
+    except OSError as exc:
+        raise WorktreeError(f"worktree 的 .git 指向无法解析（{target!r}）：{exc}") from exc
+    if actual != expected:
+        raise WorktreeError(
+            f"worktree 的 .git 指向被改写：{target!r}（预期 {str(expected)!r}）——"
+            + "拒绝在主仓库上执行 git 操作。请用 merge_worktree(action=\"discard\") "
+            + "放弃这个 worktree 后重新委派。"
+        )
+
+
 def _intent_to_add_new_files(worktree: Path) -> None:
     """``git add -N`` 全部未跟踪且未排除的新文件（W9 / W16：新文件默认不进 diff）。"""
+    assert_worktree_gitdir(worktree)
     result = _git(worktree, "ls-files", "--others", "--exclude-standard", "-z")
     if result.returncode != 0:
         raise WorktreeError(f"git ls-files 失败：{_tail(result.stderr)}")
@@ -492,20 +569,45 @@ def _intent_to_add_new_files(worktree: Path) -> None:
         raise WorktreeError(f"git add -N 失败：{_tail(added.stderr)}")
 
 
+def ignored_new_files(worktree: Path) -> tuple[str, ...]:
+    """子智能体新建、但被 ``.gitignore`` 规则忽略的文件（不进清单、不会被合并）。
+
+    如实报告它们：合并成功后 worktree 会被清理，这些文件随之消失——父智能体
+    （和用户）必须知道有产物被落下了，而不是以为"清单就是全部"。
+    """
+    result = _git(worktree, "ls-files", "--others", "--ignored", "--exclude-standard", "-z")
+    if result.returncode != 0:
+        return ()
+    found: list[str] = []
+    for raw in result.stdout.split(b"\0"):
+        if not raw:
+            continue
+        relative = raw.decode("utf-8", errors="surrogateescape")
+        if _is_excluded(relative):
+            continue
+        found.append(relative)
+    return tuple(sorted(found))
+
+
 def _diff_entries(worktree: Path) -> tuple[tuple[str, ...], tuple[str, ...]]:
-    """返回 ``(entries, files)``：``['M a.txt', ...]`` 与路径列表（排除缓存）。"""
-    result = _git(worktree, "diff", "--no-renames", "--name-status", "HEAD", "--")
+    """返回 ``(entries, files)``：``['M a.txt', ...]`` 与路径列表（排除缓存）。
+
+    用 ``-z``（NUL 分隔的 ``状态\0路径\0`` 序列）读结果：路径按原始字节给，不受
+    ``core.quotePath`` 转义、也不怕路径里的制表符 / 换行——按行再按制表符切会把
+    ``设计说明.md`` 这类名字读成转义串，补丁就匹配不到任何文件。
+    """
+    result = _git(worktree, "diff", "--no-renames", "--name-status", "-z", "HEAD", "--")
     if result.returncode != 0:
         return (), ()
     entries: list[str] = []
     files: list[str] = []
     seen: set[str] = set()
-    for line in _text(result.stdout).splitlines():
-        if not line.strip():
-            continue
-        parts = line.split("\t")
-        status = parts[0].strip()
-        relative = parts[-1].strip()
+    tokens = [
+        raw.decode("utf-8", errors="surrogateescape") for raw in result.stdout.split(b"\0")
+    ]
+    pairs = [(tokens[index], tokens[index + 1]) for index in range(0, len(tokens) - 1, 2)]
+    for status_raw, relative in pairs:
+        status = status_raw.strip()
         if not relative or _is_excluded(relative):
             continue
         entry = f"{status} {relative}"
@@ -606,6 +708,12 @@ def merge_worktree(workspace: Path, agent_id: str) -> MergeResult:
             path=path,
             reason="主工作区不是 Git 仓库，无法应用 worktree 补丁。",
         )
+    # 先核对 worktree 的 .git 指向：被改写时后面所有 git 命令都会落到主仓库上，
+    # 而且分支检查会给出"分支被手工改过"这种误导性的原因。
+    try:
+        assert_worktree_gitdir(path)
+    except WorktreeError as exc:
+        return MergeResult(ok=False, files=(), entries=(), branch=branch, path=path, reason=str(exc))
     actual_branch, _short_head = worktree_head_info(path)
     if actual_branch and actual_branch != branch:
         return MergeResult(
@@ -643,6 +751,7 @@ def merge_worktree(workspace: Path, agent_id: str) -> MergeResult:
     try:
         _intent_to_add_new_files(path)
         entries, files = _diff_entries(path)
+        ignored = ignored_new_files(path)
         if not files:
             cleanup = _cleanup_one(ws, path, branch)
             return MergeResult(
@@ -696,13 +805,21 @@ def merge_worktree(workspace: Path, agent_id: str) -> MergeResult:
                 conflict=True,
             )
         cleanup = _cleanup_one(ws, path, branch)
+        notes: list[str] = []
+        if cleanup.errors:
+            notes.append("清理有警告：" + "; ".join(cleanup.errors))
+        if ignored:
+            notes.append(
+                "以下新文件被 .gitignore 规则忽略，未合并、已随 worktree 清理："
+                + "、".join(ignored)
+            )
         return MergeResult(
             ok=True,
             files=files,
             entries=entries,
             branch=branch,
             path=path,
-            reason="" if not cleanup.errors else "合并成功，但清理有警告：" + "; ".join(cleanup.errors),
+            reason="；".join(notes),
             cleaned=not cleanup.errors,
         )
     except WorktreeError as exc:

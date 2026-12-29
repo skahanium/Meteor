@@ -1139,6 +1139,15 @@ class AgentSpawnedEvent(BaseEvent):
     depth: int = 0
     max_depth: int = 3
     model: str = ""
+    #: 派生那一刻子智能体**实际可用**的工具名（显式白名单或保守默认）。``None`` = 旧日志
+    #: 没记，恢复时沿用父的。记下它是因为恢复只能从日志重建子规格：不记的话，一个被
+    #: 收窄成只读工具的子智能体恢复后会拿回全部工具（M7 审查发现）。
+    allowed_tools: tuple[str, ...] | None = None
+    #: 派生那一刻子智能体生效的预算（与 ``Budget`` 同口径；成本按"分"记整数）。
+    #: ``None`` = 没记 / 没限制，恢复时沿用父的。
+    budget_max_steps: int | None = None
+    budget_max_tokens: int | None = None
+    budget_max_cost_cents: int | None = None
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -1705,12 +1714,24 @@ def event_from_dict(row: Any) -> LogEvent:
 
     elif cls is AgentSpawnedEvent:
         kwargs["child_id"] = _require_str(row, "child_id", raw_type)
+        if not kwargs["child_id"] or not kwargs.get("agent_id"):
+            raise ValueError(f"事件 {raw_type!r} 的 agent_id / child_id 不能为空字符串")
         kwargs["child_name"] = _optional_str(row, "child_name", raw_type, "")
         kwargs["depth"] = _optional_int(row, "depth", raw_type, 0)
         kwargs["max_depth"] = _optional_int(row, "max_depth", raw_type, 3)
         kwargs["model"] = _optional_str(row, "model", raw_type, "")
+        if row.get("allowed_tools") is not None:
+            kwargs["allowed_tools"] = _require_str_tuple(row, "allowed_tools", raw_type)
+        for key in ("budget_max_steps", "budget_max_tokens", "budget_max_cost_cents"):
+            value = row.get(key)
+            if value is not None:
+                if not isinstance(value, int) or isinstance(value, bool):
+                    raise ValueError(f"{raw_type}：{key} 必须是整数")
+                kwargs[key] = value
     elif cls is AgentFinishedEvent:
-        kwargs["reason"] = _optional_str(row, "reason", raw_type, "completed")
+        kwargs["reason"] = _require_choice(
+            row, "reason", raw_type, ("completed", "cancelled", "error")
+        ) if "reason" in row else "completed"
     elif cls is WorktreeEvent:
         kwargs["action"] = _require_choice(
             row,

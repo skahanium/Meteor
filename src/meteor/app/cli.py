@@ -39,10 +39,11 @@ from meteor.app.permissions import (
     wire_permissions,
 )
 from meteor.app.stream_render import StreamRenderer
-from meteor.app.tui import NoTtyError, QueueApprover, run_tui
+from meteor.app.tui import NoTtyError, QueueApprover, require_tty, run_tui
 from meteor.app.sandbox_wiring import wire_sandbox
 from meteor.app.skills_wiring import resolve_skills_dir, wire_skills
 from meteor.app.session_wiring import (
+    wire_recovered_children,
     SessionStartup,
     SessionWiringError,
     describe_sessions,
@@ -529,6 +530,15 @@ async def async_main(
         err_stream.write("错误：--session 与 --resume 只能二选一。\n")
         return 2
 
+    if prompt is None and not args.json_mode:
+        # 无 TTY 时 TUI 根本起不来：必须在**建会话之前**就报错，否则会先在磁盘上
+        # 留下一个空会话（它还会成为 /sessions 里"最新"的一个与 --resume 的默认目标）。
+        try:
+            require_tty()
+        except NoTtyError as exc:
+            err_stream.write(f"错误：{exc}\n")
+            return 2
+
     stack = build_model_stack(config)
     try:
         # 每次运行都落盘：M2 的验收场景是"建会话 → 中断 → 恢复"，
@@ -617,6 +627,8 @@ async def _run_with_session(
         session=startup.info,
         readonly_roots=(skills_dir,),
     )
+    # 恢复 / 分叉接回来的子节点不能带着"没有判定器"的状态留在树上（fail-open）。
+    wire_recovered_children(agent)
     # M6-7：钩子按配置装载（新建 / 恢复 / 分叉三条路径都走这里，所以配置不会随会话漂移）。
     # 装载失败抛 HookLoadError，由 async_main 报出来并以退出码 2 结束——不跳过、不默认放行。
     wire_hooks(agent, config)

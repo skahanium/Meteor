@@ -21,6 +21,7 @@ from typing import Protocol
 
 from meteor.cancel import CancelToken
 from meteor.types import (
+    AgentFinishedEvent,
     AgentStatus,
     AssistantMessageEvent,
     LogEvent,
@@ -265,6 +266,32 @@ def _abort_unfinished_turn(agent: _TurnAgent, turn_id: str, usage: Usage) -> boo
         # 本轮已收尾；但若是错误收尾（ModelError 路径），父结束 → 子必须结束。
         if finished[-1].finish_reason == "error":
             _discard_children_on_error(agent)
+        children = getattr(agent, "children", None) or ()
+        if getattr(agent, "parent", None) is None and any(
+            getattr(child, "recovered_incomplete", False) for child in children
+        ):
+            # 根的一轮正常结束了，而"宽松恢复"接回来的未完成子节点仍挂在树上——
+            # 这一轮里没有人跑它（真跑了的话委派早就把它回收了）。按"父结束则子
+            # 必须结束"收尾，否则它永远出现在 /snapshot 里、也永远没有 agent_finished。
+            reap = getattr(agent, "reap_children", None)
+            if callable(reap):
+                try:
+                    reap(reason="completed")
+                except Exception:  # noqa: BLE001 - 回收失败不能覆盖调用方的原始异常
+                    pass
+        reason = getattr(agent, "pending_finish_reason", None)
+        if reason is not None:
+            # 被父回收时 turn 还开着的子智能体：现在它的收尾事件都落账了，补记"已结束"
+            # （``agent/tree.py::finish_child`` 挂起的那一条）。
+            setattr(agent, "pending_finish_reason", None)
+            try:
+                agent.record(
+                    AgentFinishedEvent(
+                        agent_id=agent.id, parent_id=agent.parent_id, reason=reason
+                    )
+                )
+            except Exception:  # noqa: BLE001 - 补记失败不能覆盖调用方的原始异常
+                pass
         return False
 
     turn_start: int | None = None

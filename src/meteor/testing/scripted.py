@@ -211,7 +211,8 @@ def estimate_step_usage(
             cached_payload["messages"] = messages[: match.matched_messages]
         cached_tokens = min(prompt_tokens, estimate_tokens(cached_payload)) if cached_payload else 0
 
-    cache_creation = max(0, prompt_tokens - cached_tokens)
+    # 生产口径：未命中不是缓存写入——``cache_creation`` 只在剧本显式给出时才非零。
+    cache_creation = 0
     if step.usage:
         prompt_tokens = int(step.usage.get("prompt_tokens", prompt_tokens))
         completion_tokens = int(step.usage.get("completion_tokens", completion_tokens))
@@ -220,8 +221,7 @@ def estimate_step_usage(
             cached_tokens = int(details["cached_tokens"] or 0)
         if "cache_creation_input_tokens" in step.usage:
             cache_creation = int(step.usage["cache_creation_input_tokens"] or 0)
-        else:
-            cache_creation = max(0, prompt_tokens - cached_tokens)
+    cached_tokens = min(cached_tokens, prompt_tokens)
     return ScriptedUsage(
         prompt_tokens=prompt_tokens,
         completion_tokens=completion_tokens,

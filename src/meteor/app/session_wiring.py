@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 import json
 import os
 
@@ -22,6 +23,7 @@ from meteor.agent.handle import AgentHandle
 from meteor.agent.private_dirs import cleanup_private_dirs
 from meteor.agent.worktrees import cleanup_worktrees, recover_orphan_worktrees
 from meteor.app.inheritance import tree_cleanup
+from meteor.app.permissions import wire_child_permissions
 from meteor.agent.recovery import RestoredAgent, restore_agent
 from meteor.agent.undo import (
     UndoOutcome,
@@ -55,6 +57,7 @@ from meteor.types import (
 )
 
 __all__ = [
+    "wire_recovered_children",
     "SessionStartup",
     "SessionWiringError",
     "start_new_session",
@@ -529,6 +532,34 @@ def _restore(
         log_owner=restored,
         budget_note=budget_note,
     )
+
+
+def wire_recovered_children(agent: AgentHandle) -> int:
+    """给恢复 / 分叉接回来的子节点补上判定器、审批器与沙箱状态，返回补了几个。
+
+    ``rebuild_tree`` 只在调用方显式传入 ``engine=`` 时沿父链派生；CLI / TUI 的恢复路径
+    只给**根**装判定器，子节点的 ``engine`` 就是 ``None``——而管道看到 ``engine is None``
+    会**跳过判定**（fail-open）。没有人去跑这些句柄时没事，但一个被接回树上的子节点
+    不该带着"免判定"的状态存在：根装好之后沿树补一遍，缺什么补什么（只补 ``None``，
+    不覆盖已有的）。
+    """
+    wired = 0
+
+    def _walk(node: Any) -> None:
+        nonlocal wired
+        parent_engine = getattr(node, "engine", None)
+        for child in tuple(getattr(node, "children", ()) or ()):
+            if parent_engine is not None and getattr(child, "engine", None) is None:
+                wire_child_permissions(child, parent_engine=parent_engine)
+                wired += 1
+            if getattr(child, "approver", None) is None:
+                child.approver = getattr(node, "approver", None)
+            if getattr(child, "sandbox", None) is None:
+                child.sandbox = getattr(node, "sandbox", None)
+            _walk(child)
+
+    _walk(agent)
+    return wired
 
 
 def fork_session(

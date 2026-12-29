@@ -63,7 +63,7 @@ async def run_agent(agent: AgentHandle, *, turn_id: str | None = None) -> RunRes
                     cancelled_reason=agent.cancel.reason or "cancelled",
                 )
 
-            stop = check_stop_detail(agent, turn_steps, turn_usage, agent.log.events_for(agent.id), agent.prices)
+            stop = check_stop_detail(agent, turn_steps, turn_usage, agent.log.events_for(agent.id), agent.prices, pending=has_pending(agent))
             if stop is not None:
                 return await _finish(agent, tid, finish_budget_stop(agent, stop), stop.limit, turn_steps, turn_usage)
 
@@ -97,7 +97,7 @@ async def run_agent(agent: AgentHandle, *, turn_id: str | None = None) -> RunRes
             turn_usage = turn_usage + step_usage
 
             tool_calls = reply_msg.tool_calls
-            stop = check_stop_detail(agent, turn_steps, turn_usage, agent.log.events_for(agent.id), agent.prices)
+            stop = check_stop_detail(agent, turn_steps, turn_usage, agent.log.events_for(agent.id), agent.prices, pending=has_pending(agent))
             if stop is not None:
                 finish_budget_stop(agent, stop, tool_calls=tool_calls)
                 return await _finish(agent, tid, reply_msg.text, stop.limit, turn_steps, turn_usage)

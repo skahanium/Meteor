@@ -317,7 +317,7 @@ class TestDeterminism:
             )
 
     async def test_prefix_cache_is_per_agent(self, tmp_path: Path) -> None:
-        """交错请求下前缀缓存**按 agent 分别模拟**——不会因为别的 agent 请求而失效。"""
+        """交错请求下前缀缓存**按 agent 分别模拟**——别的 agent 请求过不会让 a 的命中归零。"""
 
         async def pull(provider: ScriptedProvider, agent_id: str, messages: tuple[Message, ...]) -> Usage:
             async for event in provider.stream(
@@ -328,20 +328,23 @@ class TestDeterminism:
             raise AssertionError("没有拿到 MessageDone")
 
         provider = ScriptedProvider(
-            {"a": parse_replies([{"text": "a1"}, {"text": "a2"}])}
+            {
+                "a": parse_replies([{"text": "a1"}, {"text": "a2"}]),
+                "b": parse_replies([{"text": "b1"}]),
+            }
         )
         first_messages = (Message.user("同一个开头"),)
         second_messages = (Message.user("同一个开头"), Message.assistant("好的"), Message.user("再问一句"))
 
-        # a 的第一次请求 → 缓存是冷的
         first = await pull(provider, "a", first_messages)
         assert first.cached_tokens == 0, "第一次请求不应命中缓存"
-        assert first.cache_creation_tokens == first.prompt_tokens
+        assert first.cache_creation_tokens == 0, "未命中不是缓存创建（生产口径）"
 
-        # 两条消息前缀相同的后续请求：命中应 > 0
+        # a 的两次请求之间插进 b 的一次请求：a 的前缀命中不能因此归零
+        await pull(provider, "b", (Message.user("另一个开头"),))
         second = await pull(provider, "a", second_messages)
         assert second.cached_tokens > 0, "前缀未变的后一条请求应命中缓存"
-        assert second.cache_creation_tokens == second.prompt_tokens - second.cached_tokens
+        assert second.cache_creation_tokens == 0
 
     def test_estimate_step_usage_is_deterministic(self) -> None:
         """``estimate_step_usage`` 是纯函数：同输入同输出，不读时间与随机数。"""
@@ -492,27 +495,52 @@ class TestTreeHarness:
 
 
 class TestNoSleepDiscipline:
-    """验收标准「不靠 sleep」的守门：本文件不用 ``asyncio.sleep`` / ``time.sleep`` 做同步。
+    """验收标准「不靠 sleep」的守门：M7 的测试文件不用 ``sleep`` 调用做同步。
 
-    用 AST 检查自己（测试文件里出现 sleep 调用应只在注释/文档字符串之外——
-    正常代码里没有）。这样后代新增用例也不会偷偷回到 sleep。
+    用 AST 检查**全部** ``tests/test_m7_*.py``（不只本文件）：``from time import sleep`` /
+    ``from asyncio import sleep`` / ``import time as t`` 之后的 ``t.sleep`` / 任何 ``sleep(...)``
+    调用（含裸名 ``sleep(0)``）都算。``asyncio.sleep(0)`` 只是让出事件循环，不算同步手段，
+    是唯一允许的写法；``time.monotonic()`` 这类只读时钟不在禁止之列。
     """
 
-    def test_no_sleep_calls_in_this_file(self) -> None:
+    @staticmethod
+    def _sleep_offenders(path: Path) -> list[str]:
         import ast
 
-        tree = ast.parse(Path(__file__).read_text(encoding="utf-8"))
+        tree = ast.parse(path.read_text(encoding="utf-8"))
         found: list[str] = []
+        banned_names: set[str] = set()
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 for alias in node.names:
-                    if alias.name == "time":
-                        found.append("import time")
+                    if alias.name == "time" and (alias.asname or alias.name) != "time":
+                        banned_names.add(alias.asname or alias.name)
+            if isinstance(node, ast.ImportFrom) and node.module in ("time", "asyncio"):
+                for alias in node.names:
+                    if alias.name == "sleep":
+                        banned_names.add(alias.asname or alias.name)
+                        found.append(f"{path.name}:{node.lineno}: from {node.module} import sleep")
             if isinstance(node, ast.Call):
                 target = node.func
                 if isinstance(target, ast.Attribute) and target.attr == "sleep":
-                    found.append(f"line {node.lineno}: {ast.unparse(node)}")
-        assert not found, f"本文件不应靠 sleep 同步：{found}"
+                    if (
+                        isinstance(target.value, ast.Name)
+                        and target.value.id == "asyncio"
+                        and node.args
+                        and isinstance(node.args[0], ast.Constant)
+                        and node.args[0].value == 0
+                    ):
+                        continue  # asyncio.sleep(0)：让出事件循环，允许
+                    found.append(f"{path.name}:{node.lineno}: {ast.unparse(node)}")
+                elif isinstance(target, ast.Name) and target.id in banned_names | {"sleep"}:
+                    found.append(f"{path.name}:{node.lineno}: {ast.unparse(node)}")
+        return found
+
+    def test_no_sleep_calls_in_any_m7_test_file(self) -> None:
+        offenders: list[str] = []
+        for path in sorted(Path(__file__).parent.glob("test_m7_*.py")):
+            offenders.extend(self._sleep_offenders(path))
+        assert not offenders, f"M7 测试不应靠 sleep 同步：{offenders}"
 
     async def test_concurrent_tasks_are_synced_by_events_not_time(self) -> None:
         """并发用例用 ``asyncio.gather`` 与事件驱动同步，不靠 ``sleep`` 猜时序。"""

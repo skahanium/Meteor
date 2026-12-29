@@ -262,6 +262,26 @@ class TestGuardNotesAreLive:
         assert any("没有真的委派" in note for note in result.notes)
         assert any("没有发出任何模型请求" in note for note in result.notes)
 
+    async def test_failed_child_return_is_flagged(
+        self, root: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """子智能体以失败收尾时，这一格不能被当成"成功的委派"——空转守卫要点名。"""
+
+        def _crashing_child(child_id: str, task: str) -> list[dict[str, Any]]:
+            # 只有一个工具调用步骤：工具结果回来后剧本用尽，子智能体以 ScriptExhausted 收尾。
+            return [
+                {
+                    "tool_calls": [
+                        {"id": "c-read", "name": "read_file", "arguments": {"path": "notes/01.md"}}
+                    ]
+                }
+            ]
+
+        monkeypatch.setattr(dx, "_child_script", _crashing_child)
+        result = await dx.run_cell("A", "T1", root=root)
+        assert result.spawned == 1 and result.child_requests > 0, "用例前提：真的委派了"
+        assert any("失败收尾" in note for note in result.notes), result.notes
+
     async def test_empty_change_list_is_flagged(
         self, root: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:

@@ -415,6 +415,10 @@ def rebuild_tree(
                 _link_finished(parent_handle, handle)
             else:
                 attach_child(parent_handle, handle)
+                # 上次会话在委派中途中断：这个子节点被接回树上但不会再有人跑它。
+                # 标记下来，根的下一轮正常结束时由 cleanup 收尾（否则它永远挂在
+                # /snapshot 里、也永远没有 agent_finished）。
+                handle.recovered_incomplete = True  # type: ignore[attr-defined]
         _assemble(handle, parent_handle=parent_handle, is_target=is_target, assembly=assembly)
         handles[current] = handle
     return handles
@@ -466,16 +470,40 @@ def _child_spec(
     """按 ``agent_spawned`` 记录重建子智能体规格（日志没记的沿用父的：预算、工具白名单、提示段）。"""
     name = (spawn.child_name or agent_id) if spawn is not None else agent_id
     model = (spawn.model or parent_spec.model) if spawn is not None else parent_spec.model
-    max_depth = (
-        spawn.max_depth if spawn is not None else max(0, parent_spec.max_depth - 1)
-    )
+    allowed_depth = max(0, parent_spec.max_depth - 1)
+    recorded_depth = spawn.max_depth if spawn is not None else allowed_depth
+    # 日志里的 max_depth 不可信到可以超过根当前规格的程度：夹在"父的剩余额度 - 1"之内，
+    # 否则一条伪造的 max_depth=99 就能让恢复出的子智能体无限往下派。
+    max_depth = min(recorded_depth, allowed_depth)
+    budget = parent_spec.budget
+    if spawn is not None and any(
+        value is not None
+        for value in (spawn.budget_max_steps, spawn.budget_max_tokens, spawn.budget_max_cost_cents)
+    ):
+        budget = Budget(
+            max_steps=spawn.budget_max_steps or parent_spec.budget.max_steps,
+            max_tokens=(
+                spawn.budget_max_tokens
+                if spawn.budget_max_tokens is not None
+                else parent_spec.budget.max_tokens
+            ),
+            max_cost=(
+                spawn.budget_max_cost_cents / 100
+                if spawn.budget_max_cost_cents is not None
+                else parent_spec.budget.max_cost
+            ),
+        )
     return AgentSpec(
         name=name,
         model=model,
         boundary=_child_boundary(parent_spec.boundary, agent_id, workspace, events),
         system_sections=parent_spec.system_sections,
-        allowed_tools=parent_spec.allowed_tools,
-        budget=parent_spec.budget,
+        # 派生记录里有白名单就按它（旧日志没记 → 沿用父的，并如实警告）。
+        allowed_tools=(
+            spawn.allowed_tools if spawn is not None and spawn.allowed_tools is not None
+            else parent_spec.allowed_tools
+        ),
+        budget=budget,
         max_depth=max_depth,
     )
 

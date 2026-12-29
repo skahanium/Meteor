@@ -39,6 +39,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 
 from meteor.types import (
+    AgentFinishedEvent,
     AgentSpawnedEvent,
     AssistantMessageEvent,
     LogEvent,
@@ -147,6 +148,50 @@ def validate_log(events: Iterable[LogEvent], *, max_depth: int | None = None) ->
     problems.extend(_check_lineage_cycles(lineage))
     problems.extend(_check_depth_limits(lineage, max_depth))
     problems.extend(_check_turn_nesting(ordered, lineage))
+    problems.extend(_check_spawn_and_finish(ordered, lineage))
+    return problems
+
+
+def _check_spawn_and_finish(events: Sequence[LogEvent], lineage: Lineage) -> list[str]:
+    """派生 / 结束记录自身的完整性（M7 审查补的加强不变量）。
+
+    * 同一个 ``child_id`` 只能被派生一次（哪怕父不同）——两次派生会让两份血缘
+      混进同一个 ``agent_id``，恢复时只认第一份；
+    * ``agent_finished`` 必须跟在一次派生之后、只能出现一次、且不能是根；
+    子智能体记录的 ``max_depth`` 只与父的记录互相约束；它与**根当前规格**的关系由恢复
+    （``agent/recovery.py``）在重建子规格时夹住——根的上限不在日志里，校验器无从比较。
+
+    已知局限：带 ``parent_id`` 却没有 ``agent_spawned`` 的智能体**不报**——``attach_child``
+    （恢复时接回未完成的子节点、测试夹具）本来就不记派生事件；这类智能体的用量不进
+    树级预算投影（投影只沿派生记录展开）。
+    """
+    problems: list[str] = []
+    spawned_seq: dict[str, int] = {}
+    finished: dict[str, int] = {}
+    for event in events:
+        if isinstance(event, AgentSpawnedEvent):
+            previous = spawned_seq.get(event.child_id)
+            if previous is not None:
+                problems.append(
+                    f"重复派生：agent_spawned（seq={event.seq}）再次派生 {event.child_id!r}"
+                    + f"（首次在 seq={previous}）——同一个子智能体 id 只能派生一次"
+                )
+            else:
+                spawned_seq[event.child_id] = event.seq
+        elif isinstance(event, AgentFinishedEvent):
+            spawn_seq = spawned_seq.get(event.agent_id)
+            if spawn_seq is None:
+                problems.append(
+                    f"agent_finished（seq={event.seq}）对应的智能体 {event.agent_id!r} "
+                    + "从未被派生——结束记录必须跟在一次派生之后"
+                )
+            previous = finished.get(event.agent_id)
+            if previous is not None:
+                problems.append(
+                    f"重复结束：agent_finished（seq={event.seq}）再次结束 {event.agent_id!r}"
+                    + f"（首次在 seq={previous}）"
+                )
+            finished[event.agent_id] = event.seq
     return problems
 
 

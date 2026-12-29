@@ -681,6 +681,8 @@ class TestStrengthenedInvariants:
     def test_sibling_turns_interleaved_inside_parent_turn_are_allowed(self, tmp_path: Path) -> None:
         events = [
             TurnStartedEvent(agent_id="root", turn_id="t1"),
+            AgentSpawnedEvent(agent_id="root", child_id="a", depth=1, max_depth=2),
+            AgentSpawnedEvent(agent_id="root", child_id="b", depth=1, max_depth=2),
             TurnStartedEvent(agent_id="a", parent_id="root", turn_id="a1"),
             TurnStartedEvent(agent_id="b", parent_id="root", turn_id="b1"),
             TurnFinishedEvent(agent_id="a", parent_id="root", turn_id="a1", finish_reason="stop"),

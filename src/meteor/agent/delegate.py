@@ -23,6 +23,7 @@ harness 派生一个继承后的子智能体跑完任务，父只拿到三段回
 from __future__ import annotations
 
 import asyncio
+import re
 from pathlib import Path
 from typing import Any
 
@@ -147,11 +148,25 @@ DELEGATE_SCHEMA: dict[str, Any] = {
 }
 
 
+#: 依据里每条 bash 命令原文最多保留的字符数（摘要，不是正文）。
+_EVIDENCE_COMMAND_CHARS = 200
+
+#: 子智能体名字的合法形状：字母 / 数字开头，只含字母、数字、点、下划线、连字符。
+#: 它同时是私有目录名（默认档）与 ``meteor/<id>`` 分支名（工程档）的一部分——制表符、
+#: 通配符、控制字符、同形异码字都不该出现在改动清单或 ``git`` 参数里。
+_CHILD_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+
 def _build_child_spec(parent: AgentHandle, raw: dict[str, Any]) -> AgentSpec:
     """把工具参数里的 ``spec`` 变成子规格（更宽的边界留给 ``inherit_spec`` 拒绝）。"""
     name = str(raw["name"]).strip()
     if not name:
         raise InheritanceError("子智能体名字不能为空")
+    if not _CHILD_NAME.fullmatch(name):
+        raise InheritanceError(
+            f"子智能体名字 {name!r} 不合法：只能用字母、数字、点、下划线与连字符，"
+            + "以字母或数字开头，最长 64 个字符（它同时是私有目录名与 git 分支名的一部分）。"
+        )
 
     parent_boundary = parent.spec.boundary
     raw_boundary = raw.get("boundary")
@@ -231,15 +246,19 @@ def _allocate_child_id(parent: AgentHandle, name: str) -> str:
     也查日志里的历史 id：已经结束并回收的子智能体不再挂在树上，但它的
     ``agent_spawned`` / 事件仍在日志里——复用它会让两份血缘混进同一个 ``agent_id``。
     """
-    used = set(subtree_ids(root_of(parent)))
+    from meteor.agent.worktrees import fold_name
+
+    # 按"文件系统眼的同名"判重（NFC + 大小写折叠）：``Writer`` 与 ``writer`` 是两个 id，
+    # 但在 APFS / NTFS 上是同一个目录——后者不能复用前者的目录名。
+    used = {fold_name(item) for item in subtree_ids(root_of(parent))}
     for event in parent.log.all_events():
-        used.add(event.agent_id)
+        used.add(fold_name(event.agent_id))
         if isinstance(event, AgentSpawnedEvent):
-            used.add(event.child_id)
-    if name not in used:
+            used.add(fold_name(event.child_id))
+    if fold_name(name) not in used:
         return name
     index = 2
-    while f"{name}-{index}" in used:
+    while fold_name(f"{name}-{index}") in used:
         index += 1
     return f"{name}-{index}"
 
@@ -351,10 +370,15 @@ def collect_evidence(
             if not isinstance(command, str) or not command:
                 continue
             exit_code = metadata.get("exit_code")
+            # 命令原文只截取开头：子智能体的一段 heredoc 脚本可能有几千字，
+            # "关键依据"是给父看的摘要，不该把子上下文的正文整段带回来。
+            shown = command if len(command) <= _EVIDENCE_COMMAND_CHARS else (
+                command[:_EVIDENCE_COMMAND_CHARS] + f"…（共 {len(command)} 字，已截断）"
+            )
             if metadata.get("timed_out"):
-                add(f"bash `{command}`（超时）")
+                add(f"bash `{shown}`（超时）")
             else:
-                add(f"bash `{command}`（退出码 {exit_code}）")
+                add(f"bash `{shown}`（退出码 {exit_code}）")
 
     if len(items) > limit:
         remaining = len(items) - limit
@@ -502,76 +526,103 @@ async def _delegate(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
                 "finish_reason": "error",
             },
         )
+    except BaseException:  # noqa: BLE001 - KeyboardInterrupt / SystemExit：回收子节点后原样上抛
+        _finish_child_quietly(parent, child, "cancelled")
+        raise
     finally:
         detach_cancel()
 
-    child_events = _subtree_events(parent, child.id)
-    evidence = collect_evidence(child_events, workspace=workspace)
-    changes = _collect_child_changes(
-        parent, child.id, workspace=workspace, child_events=child_events,
-        write_isolation=child.spec.boundary.write_isolation,
-    )
-    isolation_notice = _degraded_notice(parent, child.id)
-    extra_notes: list[str] = []
-    if isolation_notice and child.spec.boundary.write_isolation == "private-dir":
-        extra_notes.append(f"[写隔离降级] {isolation_notice}")
-    if child.spec.boundary.write_isolation == "git-worktree":
-        from meteor.agent.worktrees import worktree_diff_stat, worktree_head_info
-
-        wt = worktree_for(root_of(parent).spec.boundary.workspace, child.id)
-        branch, short_head = worktree_head_info(wt) if wt.is_dir() else ("", "")
-        stat = worktree_diff_stat(wt) if wt.is_dir() else ""
-        if branch or stat:
-            extra_notes.append(
-                f"[工程档 worktree] 路径：{wt}；分支：{branch}；基于：{short_head}"
-                + (f"；diff 摘要：{stat}" if stat else "")
-                + "。子智能体未提交；父智能体审查后用 merge_worktree 合并（或 abort 放弃）。"
-            )
-    if extra_notes:
-        child_result_text = child_result.text + "\n\n" + "\n".join(extra_notes)
-    else:
-        child_result_text = child_result.text
-    content = format_return(child_result_text, evidence, changes)
-    if not child_result.cancelled and not parent.cancel.is_cancelled:
-        # 已取消（子或父）的返回不排进 inbox：父可能也在收尾，残留消息会漏进下一轮。
-        parent.deliver_child_return(child.id, content)
-    _finish_child_quietly(
-        parent,
-        child,
-        "cancelled" if child_result.cancelled else "completed",
-    )
-    metadata: dict[str, Any] = {
-        "delegated": True,
-        "child_id": child.id,
-        "result": child_result.text,
-        "evidence": evidence,
-        "changes": changes,
-        "finish_reason": child_result.finish_reason,
-    }
-    if child.spec.boundary.write_isolation == "git-worktree":
-        from meteor.agent.worktrees import worktree_diff_stat, worktree_head_info
-
-        wt = worktree_for(root_of(parent).spec.boundary.workspace, child.id)
-        branch, short_head = worktree_head_info(wt) if wt.is_dir() else ("", "")
-        stat = worktree_diff_stat(wt) if wt.is_dir() else ""
-        metadata["write_isolation"] = "git-worktree"
-        metadata["worktree"] = str(wt)
-        metadata["branch"] = branch
-        metadata["base_head"] = short_head
-        if stat:
-            metadata["diff_stat"] = stat
-    if isolation_notice and child.spec.boundary.write_isolation == "private-dir":
-        metadata["write_isolation"] = "private-dir"
-        metadata["degraded_from"] = "git-worktree"
-        metadata["isolation_notice"] = isolation_notice
-    if child_result.cancelled:
-        metadata["cancelled"] = True
-        return ToolResult(
-            content=content,
-            is_error=True,
-            metadata=metadata,
+    # 子智能体跑完之后的收尾（取证据 / 清单 / 通知 / 投递 / 回收）任何一步抛异常都不能
+    # 把子句柄留在树上：否则父的 ``children`` 里会多一个"已完成"却永远没有
+    # ``agent_finished`` 的节点，之后父取消时还会给它补记一条错误的原因。
+    try:
+        child_events = _subtree_events(parent, child.id)
+        evidence = collect_evidence(child_events, workspace=workspace)
+        changes = _collect_child_changes(
+            parent, child.id, workspace=workspace, child_events=child_events,
+            write_isolation=child.spec.boundary.write_isolation,
         )
-    return ToolResult(content=content, metadata=metadata)
+        isolation_notice = _degraded_notice(parent, child.id)
+        extra_notes: list[str] = []
+        if isolation_notice and child.spec.boundary.write_isolation == "private-dir":
+            extra_notes.append(f"[写隔离降级] {isolation_notice}")
+        if child.spec.boundary.write_isolation == "git-worktree":
+            from meteor.agent.worktrees import worktree_diff_stat, worktree_head_info
+
+            wt = worktree_for(root_of(parent).spec.boundary.workspace, child.id)
+            branch, short_head = worktree_head_info(wt) if wt.is_dir() else ("", "")
+            stat = worktree_diff_stat(wt) if wt.is_dir() else ""
+            if branch or stat:
+                extra_notes.append(
+                    f"[工程档 worktree] 路径：{wt}；分支：{branch}；基于：{short_head}"
+                    + (f"；diff 摘要：{stat}" if stat else "")
+                    + "。子智能体未提交；父智能体审查后用 merge_worktree 合并"
+                    + '（或 merge_worktree(action="discard") 放弃）。'
+                )
+            from meteor.agent.worktrees import ignored_new_files
+
+            ignored = ignored_new_files(wt) if wt.is_dir() else ()
+            if ignored:
+                extra_notes.append(
+                    "[工程档 worktree] 以下新文件被 .gitignore 规则忽略，不在改动清单里、"
+                    + "合并时不会带进主工作区（合并后随 worktree 清理）：" + "、".join(ignored)
+                )
+        if extra_notes:
+            child_result_text = child_result.text + "\n\n" + "\n".join(extra_notes)
+        else:
+            child_result_text = child_result.text
+        content = format_return(child_result_text, evidence, changes)
+        if not child_result.cancelled and not parent.cancel.is_cancelled:
+            # 已取消（子或父）的返回不排进 inbox：父可能也在收尾，残留消息会漏进下一轮。
+            parent.deliver_child_return(child.id, content)
+        _finish_child_quietly(
+            parent,
+            child,
+            "cancelled" if child_result.cancelled else "completed",
+        )
+        metadata: dict[str, Any] = {
+            "delegated": True,
+            "child_id": child.id,
+            "result": child_result.text,
+            "evidence": evidence,
+            "changes": changes,
+            "finish_reason": child_result.finish_reason,
+        }
+        if child.spec.boundary.write_isolation == "git-worktree":
+            from meteor.agent.worktrees import worktree_diff_stat, worktree_head_info
+
+            wt = worktree_for(root_of(parent).spec.boundary.workspace, child.id)
+            branch, short_head = worktree_head_info(wt) if wt.is_dir() else ("", "")
+            stat = worktree_diff_stat(wt) if wt.is_dir() else ""
+            metadata["write_isolation"] = "git-worktree"
+            metadata["worktree"] = str(wt)
+            metadata["branch"] = branch
+            metadata["base_head"] = short_head
+            if stat:
+                metadata["diff_stat"] = stat
+        if isolation_notice and child.spec.boundary.write_isolation == "private-dir":
+            metadata["write_isolation"] = "private-dir"
+            metadata["degraded_from"] = "git-worktree"
+            metadata["isolation_notice"] = isolation_notice
+        if child_result.cancelled:
+            metadata["cancelled"] = True
+            return ToolResult(
+                content=content,
+                is_error=True,
+                metadata=metadata,
+            )
+        return ToolResult(content=content, metadata=metadata)
+
+    except asyncio.CancelledError:
+        _cancel_child(child, "cancelled")
+        _finish_child_quietly(parent, child, "cancelled")
+        raise
+    except BaseException as exc:  # noqa: BLE001 - 收尾失败：回收子节点后原样上抛
+        _finish_child_quietly(parent, child, "error")
+        content = f"委派失败（收尾异常 {type(exc).__name__}）：{exc}"
+        if not ctx.cancel.is_cancelled and not parent.cancel.is_cancelled:
+            parent.deliver_child_return(child.id, content)
+        raise
 
 
 def _cancel_child(child: AgentHandle, reason: str) -> None:

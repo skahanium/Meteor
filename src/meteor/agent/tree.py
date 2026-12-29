@@ -128,8 +128,8 @@ def spawn_child(
         parent: 要派生在其下的父句柄。
         child_id: 子智能体的 id（**整棵树里唯一**：已存在即 ``TreeError``）。
         spec: 子规格；缺省用父的规格并把 ``max_depth`` 减一（"最多再派生几层"）。
-            **注意**：边界与预算的继承 / 收窄是 M7-4 的 ``agent/inheritance.py`` 的 ``inherit_spec`` 的职责，
-            本函数不碰权限。
+            边界在这里做结构层收窄（更宽直接 ``BoundaryWidenError``）；预算与判定器 /
+            审批器 / 沙箱的继承是 M7-4 的 ``agent/inheritance.py`` 的 ``inherit_spec`` 的职责。
         model: 子用的模型提供者；缺省沿用父的。
         tools: 子的工具表；缺省沿用父的。
         cancel: 子的取消令牌；缺省用 ``parent.cancel.child()``（父取消级联到子）。
@@ -138,8 +138,10 @@ def spawn_child(
     Raises:
         DepthLimitError: 父节点已到深度上限。
         TreeError: ``child_id`` 非法或与树里已有节点重名。
+        BoundaryWidenError: 子边界比父更宽。
     """
     from meteor.agent.handle import AgentHandle as _AgentHandle
+    from meteor.permission.boundary import narrow_boundary
 
     check_spawnable(parent, child_id)
 
@@ -152,6 +154,13 @@ def spawn_child(
         child_spec = replace(spec, max_depth=allowed_depth)
     else:
         child_spec = spec
+    # 边界在**结构层**也要收窄（M7 审查）：本函数是导出的派生入口，不只
+    # ``spawn_inherited_child`` 会调它——只读父派一个 danger-full-access 的子，不能因为
+    # "预算 / 判定器的继承是 inheritance.py 的事"就通过。``narrow_boundary`` 是纯函数，
+    # 幂等：``spawn_inherited_child`` 已收窄过的 spec 再过一遍结果不变。
+    child_spec = replace(
+        child_spec, boundary=narrow_boundary(parent.spec.boundary, child_spec.boundary)
+    )
     child: _AgentHandle = _AgentHandle(
         id=child_id,
         spec=child_spec,
@@ -177,6 +186,16 @@ def spawn_child(
                 depth=child.depth,
                 max_depth=child_spec.max_depth,
                 model=child_spec.model,
+                # 派生那一刻生效的工具白名单与预算：恢复只认日志，不记就会沿用父的
+                # （收窄过的子智能体恢复后拿回全部工具与更宽的预算）。
+                allowed_tools=child_spec.allowed_tools,
+                budget_max_steps=child_spec.budget.max_steps,
+                budget_max_tokens=child_spec.budget.max_tokens,
+                budget_max_cost_cents=(
+                    round(child_spec.budget.max_cost * 100)
+                    if child_spec.budget.max_cost is not None
+                    else None
+                ),
             )
         )
     return child
@@ -230,9 +249,15 @@ def finish_child(
         if discard_worktree:
             _discard_child_worktree(parent, child)
         if record_event and reason:
-            child.record(
-                AgentFinishedEvent(agent_id=child.id, parent_id=parent.id, reason=reason)
-            )
+            if _has_open_turn(child.log.all_events(), [child.id]):
+                # 子的 turn 还开着：它的收尾事件（工具结果 / 取消 / turn 结束）还没落账，
+                # 现在记"已结束"会排在它们前面。先挂起，等 turn 收尾时由
+                # ``agent/cleanup.py::abort_unfinished_turn`` 补记。
+                child.pending_finish_reason = reason
+            else:
+                child.record(
+                    AgentFinishedEvent(agent_id=child.id, parent_id=parent.id, reason=reason)
+                )
 
 
 def _discard_child_worktree(parent: AgentHandle, child: AgentHandle) -> None:

@@ -25,6 +25,7 @@ from meteor.testing.fake_model import FakeModel
 from meteor.testing.script import parse_replies
 from meteor.tools import create_builtin_registry
 from meteor.types import (
+    AgentSpawnedEvent,
     AgentSpec,
     AssistantMessageEvent,
     Boundary,
@@ -129,6 +130,9 @@ class TestValidateLogAcceptsHealthyLog:
         """子智能体的事件与父智能体交错时，血缘与配对仍然自洽。"""
         events: list[LogEvent] = []
         events.extend(_turn("t1"))
+        events.append(
+            AgentSpawnedEvent(agent_id="root", child_id="child", depth=1, max_depth=2)
+        )
         child_turn = [
             TurnStartedEvent(agent_id="child", parent_id="root", turn_id="ct1"),
             UserMessageEvent(agent_id="child", parent_id="root", message=Message.user("子任务")),

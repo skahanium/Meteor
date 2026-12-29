@@ -104,7 +104,10 @@ def build_usage(
             cached_payload["messages"] = messages[: match.matched_messages]
         cached_tokens = min(prompt_tokens, estimate_tokens(cached_payload)) if cached_payload else 0
 
-    cache_creation = max(0, prompt_tokens - cached_tokens)
+    # 生产口径（DeepSeek 适配器）：未命中**不是**缓存写入——``cache_creation`` 默认为 0，
+    # 只有剧本某一步显式给了 ``cache_creation_input_tokens`` 才照写。把它算成
+    # "prompt - cached" 会让所有未命中 token 按缓存写价计费（成本口径失真）。
+    cache_creation = 0
     usage: dict[str, Any] = {
         "prompt_tokens": prompt_tokens,
         "completion_tokens": completion_tokens,
@@ -128,6 +131,13 @@ def build_usage(
             usage.pop("prompt_tokens_details", None)
         if "total_tokens" not in step.usage:
             usage["total_tokens"] = int(usage["prompt_tokens"]) + int(usage["completion_tokens"])
+        # 显式覆盖之后仍要自洽：命中不能超过输入。
+        details = usage.get("prompt_tokens_details")
+        if isinstance(details, dict) and "cached_tokens" in details:
+            details["cached_tokens"] = min(
+                int(details.get("cached_tokens") or 0), int(usage["prompt_tokens"])
+            )
+            usage["prompt_tokens_details"] = details
 
     return usage
 
@@ -170,7 +180,7 @@ class FakeModel:
 
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     _next_index: int = field(default=0, init=False, repr=False)
-    _last_request: dict[str, Any] | None = field(default=None, init=False, repr=False)
+    _last_request: dict[str, dict[str, Any]] = field(default_factory=dict, init=False, repr=False)
     _stop_event: threading.Event = field(default_factory=threading.Event, init=False, repr=False)
     _server: ThreadingHTTPServer | None = field(default=None, repr=False)
     _thread: threading.Thread | None = field(default=None, repr=False)
@@ -231,8 +241,11 @@ class FakeModel:
                     f"收到第 {index + 1} 个请求，但剧本只有 {len(self.script)} 步"
                 )
             self._next_index += 1
-            previous = self._last_request
-            self._last_request = request
+            # 前缀命中按**会话**模拟：上一个请求必须是同一个智能体的——两个智能体交错
+            # 请求时拿对方的上一次请求当"前缀"，命中永远是 0。
+            key = str(getattr(request, "cache_key", "") or "")
+            previous = self._last_request.get(key)
+            self._last_request[key] = request
             return index, self.script[index], previous
 
     def record(self, capture: Capture) -> None:

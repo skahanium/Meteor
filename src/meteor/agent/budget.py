@@ -426,8 +426,12 @@ def check_stop_detail(
     turn_usage: Usage,
     events: Iterable[LogEvent] | _BudgetLog,
     prices: PriceTable | None,
+    pending: bool = False,
 ) -> BudgetStop | None:
     """循环用的统一预算判定（含用于写事件的 ``used`` / ``limit_value``）。
+
+    ``pending``：inbox 里还有待处理消息（转向 / 子智能体返回）——循环会因此再跑一步，
+    这一步同样受 ``max_steps`` 约束（否则一条迟到的转向消息就能绕过步数上限）。
 
     * ``max_steps``：每轮（``turn_steps``）——只在**还需要继续下一步**时触发
       （最后一条助手回复带工具调用或被截断）；模型恰好用满最后一步并正常答完，
@@ -476,7 +480,7 @@ def check_stop_detail(
         agent.spec.budget,
         turn_steps=turn_steps,
         consecutive_truncations=count_consecutive_truncations(agent_events),
-        allow_max_steps=needs_next_step and not pending_tools,
+        allow_max_steps=(needs_next_step and not pending_tools) or pending,
     )
     if stop is not None:
         return stop

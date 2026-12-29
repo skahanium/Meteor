@@ -312,7 +312,7 @@ class TestCommandTemplate:
 
     def test_missing_optional_argument_renders_empty(self) -> None:
         rendered, error = render_command("echo {{text}}", {})
-        assert error is None and rendered == "echo ''"
+        assert error is None and rendered == "M_text=''; echo \"${M_text}\""
 
     def test_non_scalar_argument_is_a_readable_error(self) -> None:
         _rendered, error = render_command("echo {{items}}", {"items": ["a", "b"]})
@@ -353,7 +353,8 @@ class TestEviction:
         _register(agent)
         before = agent.tools.names()
 
-        for _ in range(IDLE_TURNS_BEFORE_EVICTION):
+        # 注册那一轮算"用过"；之后连续 6 轮没调用，在第 7 轮开始的边界摘除。
+        for _ in range(IDLE_TURNS_BEFORE_EVICTION + 1):
             begin_self_built_turn(agent)
 
         assert "count_lines" not in agent.tools, "连续 6 轮没被调用 → 摘除"
@@ -379,7 +380,7 @@ class TestEviction:
     def test_a_descendants_turn_boundary_does_not_evict_the_owners_tool(
         self, tmp_path: Path
     ) -> None:
-        """轮次计数是整棵树共享的，但**结算只在拥有者自己的 turn 边界**做。"""
+        """轮次按拥有者自己计：子智能体跑多少轮都不能把父的工具淘汰掉。"""
         root = _root(tmp_path)
         child = spawn_child(root, "a")
         _register(root)
@@ -391,7 +392,7 @@ class TestEviction:
         root = _root(tmp_path)
         child = spawn_child(root, "a")
         _register(root)
-        for _ in range(IDLE_TURNS_BEFORE_EVICTION):
+        for _ in range(IDLE_TURNS_BEFORE_EVICTION + 1):
             begin_self_built_turn(root)
         assert "count_lines" not in root.tools
         assert "count_lines" not in child.tools
@@ -405,8 +406,9 @@ class TestEviction:
         for _ in range(IDLE_TURNS_BEFORE_EVICTION - 1):
             begin_self_built_turn(agent)
         store = store_of(agent)
-        store.entries["t2"].last_used_turn = store.turn  # t2 刚被调用过
-        begin_self_built_turn(agent)
+        store.mark_used(store.entries["t2"])  # t2 在这一轮刚被调用过
+        for _ in range(2):
+            begin_self_built_turn(agent)
         after = agent.tools.names()
         assert "t2" in after and "t1" not in after and "t3" not in after
         assert after == tuple(name for name in before if name in {"t2"} or name not in {"t1", "t3"})
@@ -609,12 +611,12 @@ class TestReviewFixes:
         second = provider.requests["a"][1].request
         assert any(spec.name == "count_lines" for spec in second.tools)
 
-    def test_placeholder_inside_quotes_is_refused(self, tmp_path: Path) -> None:
-        """B2：值放进引号里就不再受 shell 引用保护（``$(...)`` 会执行）——注册期拒绝。"""
+    def test_placeholder_inside_single_quotes_is_refused(self, tmp_path: Path) -> None:
+        """单引号里的占位符不会展开（值会丢）——注册期拒绝；双引号里是安全的。"""
         agent = _root(tmp_path)
-        for template in ('grep "{{path}}" file.txt', "grep '{{path}}' file.txt"):
-            with pytest.raises(SelfBuiltError, match="引号"):
-                _register(agent, command=template)
+        with pytest.raises(SelfBuiltError, match="单引号"):
+            _register(agent, command="grep '{{path}}' file.txt")
+        _register(agent, command='grep "{{path}}" file.txt')
 
     async def test_command_substitution_in_an_unquoted_argument_is_inert(
         self, tmp_path: Path
@@ -715,7 +717,7 @@ class TestReviewFixes:
 
         assert result.is_error is False, result.content
         side_effects = [e for e in agent.log.all_events() if isinstance(e, SideEffectEvent)]
-        assert [event.target for event in side_effects] == ["wc -l a.txt"]
+        assert [event.target for event in side_effects] == ["M_path=a.txt; wc -l \"${M_path}\""]
 
     def test_a_descendants_same_named_tool_blocks_registration(self, tmp_path: Path) -> None:
         """Y3：后代表里已有同名工具时拒绝注册（否则摘除会误删别人的工具）。"""
@@ -733,7 +735,7 @@ class TestReviewFixes:
         other = _plain_tool("count_lines")
         child.tools = ToolRegistry((other,))
 
-        for _ in range(IDLE_TURNS_BEFORE_EVICTION):
+        for _ in range(IDLE_TURNS_BEFORE_EVICTION + 1):
             begin_self_built_turn(root)
 
         assert "count_lines" not in root.tools

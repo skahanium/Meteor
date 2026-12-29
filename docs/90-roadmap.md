@@ -519,7 +519,7 @@ append-only JSONL 落盘（`FileSessionLog`）、会话身份与目录约定、
   必须指向 `test_` 函数、同一矩阵内不得两格共用一个用例——参数化别名按同一函数算）；
   收尾的两套元测试都用**反例自检**过：参数化别名、指向类、删字段表、留痕无日期、目录树删行、
   docstring 断链、区间与表格不一致——七种漂移都会变红；
-- 2630 个自动化测试（+ 8 个默认跳过的用例，含真实伪终端冒烟），`basedpyright` 0 error / 0 warning，
+- 2694 个自动化测试（+ 8 个默认跳过的用例，含真实伪终端冒烟），`basedpyright` 0 error / 0 warning，
   架构守卫 31 条全过，`loop.py` 290 行（红线 300）；
 - 长期文档：原理 09 定稿、ADR-0023 / 0024 / 0025 / 0026 定稿、
   ADR-0004 / 0005 / 0007 / 0011 / 0016 / 0018 / 0019 修订留痕、事件字典（补 `worktree`）、
@@ -557,6 +557,20 @@ append-only JSONL 落盘（`FileSessionLog`）、会话身份与目录约定、
 | **【M7-16 复审】未命中区间写成 +51%～+99%，与 ADR 自己的表格（T2 = +101.8%）矛盾**，同一个错数被抄进五篇文档 | 统一改成 +51%～+102%（总量口径 +45%～+69%）；新增"正文区间必须等于表格各行取整后的最小 / 最大值"的元测试 | `test_m7_review_fixes.py::TestDocumentedRangesMatchTheTable` |
 | **【M7-16 复审】四个守卫只核对"存在性"、不核对语义**：事件字典只查 `event_type` 名字（删掉字段表也过）、修订留痕只查 `M7-`（不带日期也过）、断链只扫 `docs/`（docstring 与根 README 漏网）、目录树只查名字在文件里出现过（删掉树里那一行也过） | 四个断言按反例加固，并用反例逐个验证会变红；顺带发现 `HarnessMessageEvent` 一节确实缺 `message` 字段表，已补 | `test_m7_review_fixes.py` |
 
+| **【M7 结项后复审 · P0】写原语的 TOCTOU**：判定检查的是解析后的真实路径，写入却经过未解析的目录链——判定后把中间目录换成符号链接，`mkdir` / `mkstemp` 就跟着链接写出 `write_root` 与宪法层之外（第 2 级沙箱拦不住，写原语在 harness 进程里） | 逐级 `O_NOFOLLOW` 打开目录链、在 `dir_fd` 上创建 / 替换；被替换即拒绝 | `test_m7_deep_review.py::TestWritePrimitivesRefuseSwappedDirectories` |
+| **【M7 结项后复审】自造工具的参数值在 heredoc / 算术展开 / 嵌套引号里仍会被 shell 再求值**（"占位符在引号外即安全"靠字符扫描推断） | 值改为预赋值变量的引用，引用由 bash 规则保证；算术展开、`let` / `eval` / `declare`、单引号内等写法注册期拒绝 | `test_m7_deep_review.py::TestArgumentValuesStayData` |
+| **【M7 结项后复审】自造工具无条件绕过 `allowed_tools`**（被收窄掉 `bash` 的子智能体拿回 shell）；淘汰按整棵树计轮次，子智能体跑六轮就淘汰父正在用的工具；针对 `bash` 的规则约束不到孪生工具；已结束拥有者占着 20 个上限 | 可见性 ⇔ 能用 `bash`；按拥有者计轮次；规则按 `bash` 匹配；保留字段名拒绝；拥有者结束即回收；先记账后落地 | `test_m7_deep_review.py::TestScopeAndEviction` |
+| **【M7 结项后复审】`Writer` 与 `writer` 两个 id 在 APFS 上是同一个目录**，后来者清掉前者的产物（两档都是） | id 判重按 NFC + 大小写折叠；容器里"折叠后同名"的目录拒绝覆盖 | `test_m7_deep_review.py::TestIdsAndNames` |
+| **【M7 结项后复审】非 ASCII 文件名"合并成功"却没落地、worktree 随即被清理**（git 默认 C 转义路径，被当成路径名）；被 `.gitignore` 忽略的新文件静默消失 | 关闭 `core.quotePath` + NUL 分隔读清单；忽略的文件如实列出；合并前给每个文件拍写前快照，合并可撤销 | `test_m7_deep_review.py::TestWorktreeMergeIsUndoable`、`TestMergeFidelity` |
+| **【M7 结项后复审】子智能体改写 worktree 的 `.git` 指针，让 harness 把意图添加写进主仓库索引**；`status.showUntrackedFiles=no` 绕过 D8；找不到 git 报成无法解决的错误 | `.git` 一律不可写 + 合并前核对指针；脏检查显式 `--untracked-files=all`；git 缺失按降级处理 | `test_m7_deep_review.py::TestGitMetadataIsProtected`、`TestMergeFidelity` |
+| **【M7 结项后复审】共享审批锁在"刚交接即被强制取消"时泄漏**，之后整棵树的审批都挂起；强制取消留下僵尸请求；`meteor -p` 在审批提示上按 Ctrl-C 不退出 | 交接后取消也释放锁；收掉等待中的审批任务；读输入改守护线程 | `test_m7_deep_review.py::TestApprovalConcurrency` |
+| **【M7 结项后复审】审批事件的 `tool_call_id` 为空**；"批准但一个值都没批"被当成全批；无 TTY 先建了一个空会话；前端无限保留事件 | 事件带调用 id；空集按拒绝；TTY 检查提前；事件与面板历史上限 | `test_m7_deep_review.py::TestApprovalBookkeeping`、`tests/test_m7_tui_commands.py` |
+| **【M7 结项后复审】恢复出的子智能体悄悄拿回父的全部工具与预算**（派生记录没记子的规格）；伪造的 `max_depth` 原样生效；子节点的判定器为空（等于免判定） | 派生记录带白名单与预算并据此重建；深度夹在根上限内；`wire_recovered_children` 沿树补判定器 | `test_m7_deep_review.py::TestSeqAndRecovery` |
+| **【M7 结项后复审】委派收尾路径抛异常会留下永不回收的子句柄**；取消正在跑的子时 `agent_finished` 排在它的收尾事件之前；迟到的转向消息可绕过 `max_steps`；导出的 `spawn_child` 不做边界收窄 | 收尾任何一步失败都先回收；结束事件等 turn 收尾后补记；inbox 待处理也计入步数判定；`spawn_child` 自己收窄 | `test_m7_deep_review.py::TestStructuralInvariants` |
+| **【M7 结项后复审】日志可被伪造**：同一 `child_id` 派生两次、`agent_finished` 无派生 / 重复 / 对根；一次失败的追加留下永久的 seq 空洞；分叉会话没有分叉点之前的快照（日志说可撤销，撤销报缺失） | 加强不变量；先序列化再分配序号；分叉复制前像 | `test_m7_deep_review.py::TestLogForgries`、`TestSeqAndRecovery` |
+| **【M7 结项后复审】第 3 级提供者只凭自报的 `level` 就被信任**；字符串级别让启动崩掉、浮点级别让横幅与判定分裂 | 级别规范化；提供者必须用一次真实写入证明自己隔离 | `test_m7_deep_review.py::TestLevel3ProvidersMustProveThemselves` |
+| **【M7 结项后复审】测试基座**：实验的空转守卫漏判"子智能体失败"；两个模型桩把未命中算成缓存写入（与生产口径相反，成本失真）；`FakeModel` 交错请求时前缀命中恒为 0；`test_prefix_cache_is_per_agent` 名不副实；矩阵 C6 / D11 / W34 三格的期望与用例不符；sleep 守门只查一个文件且认不出 `from asyncio import sleep` | 守卫点名失败委派；桩改为 `cache_creation=0`；按会话模拟前缀；三格用例重做；守门覆盖全部 M7 测试文件 | `tests/test_m7_delegation_experiment.py`、`tests/test_fake_model.py`、`tests/test_m7_harness.py` |
+
 **体量如实记录**（每步硬上限 1500 行；两步当时合并在一个提交里，数字按文件归属估算）：
 M7-13 **超限**——`agent/self_built.py` 541 行 + `tests/test_m7_self_built_tools_l2.py` 795 行，
 加上注册表 / 装配 / 恢复的接线与文档回写约 1570 行（机制、测试与对照检查的六条修复在同一步落地，
@@ -568,7 +582,7 @@ M7-13 **超限**——`agent/self_built.py` 541 行 + `tests/test_m7_self_built_
 - **委派的收益依赖模型**：较新较强的模型上，多智能体常常打平或输给优化过的单智能体。
   Meteor 的立场是"提供能力 + 劝阻滥用"，不是"委派一定更好"；
 - **交接税只有框架侧数字**：M7-15 的实验量到"委派把父输入 token 降 34%～56%、整棵树多付
-  +45%～+69%（未命中口径 +51%～+102%）、往返 3 → 5～6 次"（**token 均为估算**：模型桩按前缀模拟
+  +45%～+68%（未命中口径 +52%～+102%）、往返 3 → 5～6 次"（**token 均为估算**：模型桩按前缀模拟
   + `estimate_tokens`，只用于比较）；**完成率 / 遵循率 / 路由准确率
   不可测**——用模型桩测"委派有没有用"是循环论证；
 - **依据上限 12 条未校准**：实验里最多 8 条，从没触到上限；
@@ -581,6 +595,10 @@ M7-13 **超限**——`agent/self_built.py` 541 行 + `tests/test_m7_self_built_
 - **恢复不重放日志没记的边界细节**：子智能体的预算、工具白名单与只读档位不在日志里，
   恢复时沿用父的；直接恢复子智能体并显式传判定器时，只有该子树有判定器；
 - **树级预算只能自上而下分配 + 自下而上汇总**，不能共享一个账本；`max_steps` 不参与树级判定；
+- **第 1 级下的 `bash` 仍能改 `.git`**：判定器拒绝写原语碰它、合并前核对 worktree 指针，但黑盒命令拦不住；
+- **TUI 的三处小缺口**：待批准面板不标明请求来自哪个智能体；轮次运行中输入的消息被丢弃（没有接到 `steer`）；
+  SIGTERM 只在轮次运行期间被接管；
+- **带 `parent_id` 却没有派生记录的智能体不报**：它们的用量不进树级预算投影（`attach_child` 本来就不记派生事件）；
 - **跨会话委派不做**；TMerge 式的合并重放留待后续；
 - **私有目录按会话保留、异常中断的孤儿由下次会话回收**——不要在同一工作区并发跑多个会话；
 - **真实非 macOS 机器未验证**（第 2 级沙箱与 TUI 都在 macOS 上验的）；

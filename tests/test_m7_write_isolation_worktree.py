@@ -655,6 +655,7 @@ class TestInheritedWorktree:
         assert child.spec.boundary.mode == "read-only"
         assert child.spec.boundary.write_root is None
         assert not _worktree(repo, "coder").exists()
+        assert _git(repo, "branch", "--list", "meteor/coder").stdout.strip() == "", "不建分支"
 
     def test_record_event_false_skips_worktree_events_too(self, tmp_path: Path) -> None:
         repo = _make_repo(tmp_path / "repo")

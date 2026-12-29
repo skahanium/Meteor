@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from pathlib import Path
 from collections.abc import AsyncIterator
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -509,10 +509,23 @@ class TestRunAgentEndToEnd:
         provider = _provider(root=parse_replies([{"text": "根答"}]), child=parse_replies([{"text": "子答"}]))
         root = _root(provider, tmp_path)
         child = spawn_child(root, "child")
-        child.cancel.cancel("child-only")
+
+        class _CancelMidStream:
+            """子的模型流刚开始就取消子：取消发生在**运行中**，不是开跑之前。"""
+
+            def __init__(self, inner: Any) -> None:
+                self._inner = inner
+
+            async def stream(self, request: Any, cancel: Any) -> Any:
+                async for chunk in self._inner.stream(request, cancel):
+                    yield chunk
+                    child.cancel.cancel("child-only")
+
+        child.model = cast(Any, _CancelMidStream(provider))
         child.add_user_message("子问")
         child_result = await run_agent(child, turn_id="t-child")
         assert child_result.cancelled
+        assert child.log.events_for("child"), "取消前模型流已经开始（运行中取消）"
 
         root.add_user_message("问")
         root_result = await run_agent(root, turn_id="t-root")

@@ -93,6 +93,13 @@ _STATUS_TEXT: dict[str, str] = {
 }
 
 
+
+#: 前端最多保留多少条事件（``received`` / 每个智能体各一份上限）。
+MAX_RETAINED_EVENTS = 20_000
+#: 每个面板最多保留多少行历史（流式增量按行累积）。
+MAX_PANEL_LINES = 2_000
+
+
 class ApprovalChanged(Message):
     """待批准队列变了（入队 / 回答 / 清空）——只用于让界面刷新，没有载荷。
 
@@ -157,6 +164,12 @@ class _Panel:
     stream: list[str] = field(default_factory=list)
     stream_kind: str = ""
 
+
+
+def _trim_history(panel: _Panel) -> None:
+    """面板历史只留最近 ``MAX_PANEL_LINES`` 行——折叠面板展开时看到的是最近输出，不是全部。"""
+    if len(panel.history) > MAX_PANEL_LINES:
+        del panel.history[: len(panel.history) - MAX_PANEL_LINES]
 
 def _status_text(status: AgentStatus | str) -> str:
     return _STATUS_TEXT.get(status, status)
@@ -412,7 +425,14 @@ class MeteorApp(App[None]):
         tree_changed = False
         for event in message.events:
             self.received.append(event)
-            self.by_agent.setdefault(event.agent_id, []).append(event)
+            if len(self.received) > MAX_RETAINED_EVENTS:
+                # 只保留最近一段：面板显示的是当前状态，不是全部历史；长会话（几万条
+                # 流式增量）不该让内存与每次刷新的耗时随会话长度线性增长。
+                del self.received[: len(self.received) - MAX_RETAINED_EVENTS]
+            per_agent = self.by_agent.setdefault(event.agent_id, [])
+            per_agent.append(event)
+            if len(per_agent) > MAX_RETAINED_EVENTS:
+                del per_agent[: len(per_agent) - MAX_RETAINED_EVENTS]
             if isinstance(event, TurnStartedEvent):
                 self.open_turns[event.agent_id] = event.turn_id
                 tree_changed = True
@@ -511,6 +531,7 @@ class MeteorApp(App[None]):
     def _write(self, panel: _Panel, line: str) -> None:
         """追加一行到面板历史并刷新显示（折叠时也记，展开即可见）。"""
         panel.history.append(line)
+        _trim_history(panel)
         panel.last_is_stream = False
         panel.log.update("\n".join(panel.history))
 
@@ -521,6 +542,7 @@ class MeteorApp(App[None]):
         else:
             panel.history.append(text)
             panel.last_is_stream = True
+        _trim_history(panel)
         panel.log.update("\n".join(panel.history))
 
     def _buffer_stream(self, panel: _Panel, text: str, kind: str) -> None:
@@ -688,6 +710,10 @@ class MeteorApp(App[None]):
         await self.query_one("#agents", VerticalScroll).remove_children()
         self.snapshot_text = render_tree_snapshot(tree_snapshot(self.root).nodes)
         self.query_one("#tree", Static).update(self.snapshot_text)
+        # 预算仪表与待批准队列也要按新分支重画：它们不是树的派生物，要各自刷新一次，
+        # 否则切分支后到下一条事件之前显示的都是旧分支的数字与队列。
+        self.refresh_budget()
+        self.refresh_approvals()
         self.pump.start()
 
     async def _run_turn(self, text: str) -> None:

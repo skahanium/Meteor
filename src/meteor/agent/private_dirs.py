@@ -23,6 +23,7 @@ from __future__ import annotations
 import os
 import shutil
 import sys
+import unicodedata
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +31,7 @@ from meteor.permission.paths import is_within, normalize
 
 __all__ = [
     "EXCLUDED_DIR_NAMES",
+    "fold_name",
     "PRIVATE_AGENTS_DIR",
     "PrivateDirError",
     "private_dir_for",
@@ -59,6 +61,11 @@ _PRIVATE_MODE = 0o700
 
 class PrivateDirError(ValueError):
     """私有目录无法安全创建或清理（非法 id / 容器被符号链接占用等）。"""
+
+
+def fold_name(name: str) -> str:
+    """文件系统眼的"同名"（NFC 规范化 + 大小写折叠）——与 ``worktrees.fold_name`` 同口径。"""
+    return unicodedata.normalize("NFC", name).casefold()
 
 
 def _validate_agent_component(agent_id: str) -> str:
@@ -126,10 +133,20 @@ def prepare_private_dir(workspace: Path, agent_id: str) -> Path:
     try:
         if not meteor_dir.exists():
             meteor_dir.mkdir(mode=_PRIVATE_MODE)
-            _secure_dir(meteor_dir)
+        # 已存在的容器同样收紧到 0o700：权限不取决于目录是不是本次会话创建的。
+        _secure_dir(meteor_dir)
         if not agents_dir.exists():
             agents_dir.mkdir(mode=_PRIVATE_MODE)
         _secure_dir(agents_dir)
+        # "同名残留"只指名字逐字节相同的目录：容器里若有折叠后同名、实际名字不同的
+        # 目录（``Writer`` vs ``writer``——文件系统眼里是同一个），那是另一个子智能体的
+        # 私有目录，清掉它就是抹掉别人的产物。
+        for sibling in agents_dir.iterdir():
+            if sibling.name != path.name and fold_name(sibling.name) == fold_name(path.name):
+                raise PrivateDirError(
+                    f"私有目录容器里已有与 {agent_id!r} 仅大小写 / Unicode 规范化不同的目录 "
+                    + f"{sibling.name!r}——文件系统会把它们当成同一个目录，拒绝创建。"
+                )
         if path.exists() or path.is_symlink():
             _remove_path(path)
         path.mkdir(mode=_PRIVATE_MODE)
@@ -229,7 +246,9 @@ def scan_private_dir(workspace: Path, agent_id: str) -> tuple[str, ...]:
             entry = root_path / name
             # 私有目录里的符号链接文件也不进清单：它可能指向工作区外，
             # 清单只应描述子智能体真正写出的产物（父按清单合并时不会跟着链接跑）。
-            if entry.is_symlink():
+            # 非普通文件（FIFO / 套接字 / 设备）也不进清单：父按清单去读一个 FIFO 会
+            # 一直阻塞到有写入者出现——清单只描述子智能体真正写出的**文件**。
+            if entry.is_symlink() or not entry.is_file():
                 continue
             try:
                 relative = entry.relative_to(workspace_path).as_posix()

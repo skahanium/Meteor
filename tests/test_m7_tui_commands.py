@@ -543,8 +543,12 @@ class TestNoTty:
         finally:
             sys.stdin = original
         assert code == 2
-        assert "无法启动 TUI" in out.getvalue()
-        assert "-p" in out.getvalue() and "--json" in out.getvalue()
+        # 启动错误一律走 stderr；而且必须在**建会话之前**就报出来——不能留下一个空会话
+        assert "无法启动 TUI" in err.getvalue()
+        assert "-p" in err.getvalue() and "--json" in err.getvalue()
+        assert not (tmp_path / "state" / "sessions").exists() or not any(
+            (tmp_path / "state" / "sessions").iterdir()
+        ), "无 TTY 的失败运行不能在磁盘上留下空会话"
 
 
 class TestTuiNotices:
@@ -562,6 +566,7 @@ class TestTuiNotices:
             return 0
 
         monkeypatch.setattr("meteor.app.cli.run_tui", _fake_run_tui)
+        monkeypatch.setattr("meteor.app.cli.require_tty", lambda: None)
         out, err = io.StringIO(), io.StringIO()
         with FakeModel([]) as fake:
             code = await async_main(

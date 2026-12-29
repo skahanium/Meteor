@@ -393,6 +393,7 @@ class TestReviewRegressions:
             return 0
 
         monkeypatch.setattr("meteor.app.cli.run_tui", _fake_run_tui)
+        monkeypatch.setattr("meteor.app.cli.require_tty", lambda: None)
         with FakeModel([]) as fake:
             code = await async_main(
                 [*_argv(tmp_path, fake)],

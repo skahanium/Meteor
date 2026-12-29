@@ -71,7 +71,9 @@ def build_access_request(tool: Tool, args: dict[str, Any]) -> AccessRequest:
     # 这里把申请值**原样**交给判定器——不解析命令、不猜它会碰什么。
     grant_paths, grant_hosts = _extract_grants(args)
     return AccessRequest(
-        tool_name=tool.name,
+        # 自造工具（L2）是 ``bash`` 的孪生：规则文件里针对 ``bash`` 的 allow / deny 必须同样
+        # 约束它，否则一条"禁止 bash 写某目录"的规则对自造工具就失效了。
+        tool_name="bash" if tool.runtime_registered else tool.name,
         action=access.action,
         paths=paths + grant_paths,
         hosts=grant_hosts,
@@ -479,7 +481,7 @@ async def _approve(
             ctx,
             ApprovalRequestedEvent(
                 agent_id=ctx.agent_id, parent_id=ctx.parent_id,
-                tool_call_id=ctx.tool_call_id, tool_name=request.tool_name,
+                tool_call_id=call.id, tool_name=request.tool_name,
                 action=request.action, targets=decision.targets, reason=decision.reason,
             ),
         )
@@ -498,7 +500,7 @@ async def _approve(
             ctx,
             ApprovalResolvedEvent(
                 agent_id=ctx.agent_id, parent_id=ctx.parent_id,
-                tool_call_id=ctx.tool_call_id, tool_name=request.tool_name,
+                tool_call_id=call.id, tool_name=request.tool_name,
                 approved=approved, approver=approver,
             ),
         )
@@ -535,7 +537,7 @@ async def _approve(
         ctx,
         ApprovalResolvedEvent(
             agent_id=ctx.agent_id, parent_id=ctx.parent_id,
-            tool_call_id=ctx.tool_call_id, tool_name=request.tool_name,
+            tool_call_id=call.id, tool_name=request.tool_name,
             approved=bool(getattr(response, "approved", False)),
             targets=tuple(getattr(response, "targets", ()) or ()),
             approver=str(getattr(response, "approver", "") or ""),
@@ -571,6 +573,16 @@ async def _approve(
 
     # 批准的值必须是请求的子集：批准了别的东西等于没批准。
     granted = tuple(response.targets)
+    if decision.targets and not granted:
+        # "批准了，但一个具体值都没批"不是批准：空集是任何集合的子集，只查子集会把
+        # 它当成"全批"——审批器返回 ``approved=True, targets=()``（dataclass 默认值）时
+        # 必须按拒绝收尾，不能带着全部路径去执行。
+        return _reject(
+            call, ctx, request, verdict="ask",
+            reason="审批器批准了请求却没有批准任何具体值（空集）——按拒绝处理，操作未执行。",
+            decide_ms=decide_ms, approve_ms=approve_ms, targets=decision.targets,
+            approver=response.approver,
+        ), (), ()
     if not set(granted).issubset(set(decision.targets)):
         return _reject(
             call, ctx, request, verdict="ask",
@@ -609,6 +621,7 @@ async def _acquire_lock_or_cancel(lock: Any, cancel: CancelToken) -> None:
     cancel.raise_if_cancelled()
     acquire = asyncio.ensure_future(lock.acquire())
     cancel_task = asyncio.ensure_future(cancel.wait())
+    acquired = False
     try:
         done, _pending = await asyncio.wait(
             {acquire, cancel_task}, return_when=asyncio.FIRST_COMPLETED
@@ -616,11 +629,22 @@ async def _acquire_lock_or_cancel(lock: Any, cancel: CancelToken) -> None:
         if cancel_task in done and acquire not in done:
             raise CancelError(cancel_task.result() or "cancelled")
         await acquire
+        acquired = True
     finally:
         for task in (acquire, cancel_task):
             if not task.done():
                 task.cancel()
                 await _silence(task)
+        # 锁刚交接、本任务却被外部强制取消（第二次 Ctrl-C / 退出）时，``acquire`` 已完成
+        # 而我们还没把它记成"已持有"——不补这一步锁就永远没有主人，之后整棵树的每个
+        # ``ask`` 都会挂在取锁上。
+        if (
+            not acquired
+            and acquire.done()
+            and not acquire.cancelled()
+            and acquire.exception() is None
+        ):
+            lock.release()
 
 
 async def _ask_approver(
@@ -647,6 +671,11 @@ async def _ask_approver(
         if not cancel_task.done():
             cancel_task.cancel()
             await _silence(cancel_task)
+        if not ask_task.done():
+            # 外部强制取消（CancelledError 打穿这里）时审批器还在等回答：不收掉它，
+            # 队列式审批器里就留下一个"僵尸请求"——面板还在显示、F1 还会"批准"它。
+            ask_task.cancel()
+            await _silence(ask_task)
 
 
 async def _silence(task: asyncio.Task[Any]) -> None:

@@ -27,7 +27,13 @@ from typing import Any
 from meteor.cancel import CancelToken
 from meteor.tools.base import Tool, ToolAccess, ToolContext, ToolResult
 from meteor.tools.snapshot import SnapshotError, SnapshotStore
-from meteor.tools.write_file import MAX_WRITE_BYTES, resolve_write_target
+from meteor.tools.write_file import (
+    MAX_WRITE_BYTES,
+    PathSwappedError,
+    create_temp_in_dir,
+    open_dir_chain,
+    resolve_write_target,
+)
 
 __all__ = ["EDIT_FILE_SCHEMA", "make_edit_file_tool"]
 
@@ -85,8 +91,12 @@ def _apply_edit(
     snapshot_store: SnapshotStore | None = None,
     tool_call_id: str = "",
     cancel: CancelToken | None = None,
+    strict: bool = True,
 ) -> tuple[str, dict[str, Any]]:
     """读 → 匹配 → 算新内容 → 写前快照 → 原子替换。任何失败都不写文件。
+
+    ``strict`` 的含义同 ``write_file._write_atomically``：判定已接线（``target`` 是
+    判定检查过的真实路径）时不跟随任何符号链接；判定未接线时按路径写入。
 
     Returns:
         ``(可读结果文案, metadata)``。
@@ -149,32 +159,53 @@ def _apply_edit(
             )
 
     # 原子替换：失败时目标文件不变（写临时文件 → os.replace）。
+    # 判定已接线时逐级 ``O_NOFOLLOW`` 打开父目录、在 ``dir_fd`` 上创建 / 替换——
+    # 判定之后目录链被换成符号链接就拒绝（与 ``write_file`` 同一口径）。
     before = snapshot.bytes_before if snapshot is not None else target.stat().st_size
-    tmp_path: Path | None = None
+    tmp_name: str | None = None
+    directory_fd = -1
     try:
+        # 打开目录链也放在 try 里：被替换时同样要回滚刚拍的写前快照。
+        if strict:
+            directory_fd = open_dir_chain(target.parent, create=False)
         if cancel is not None:
             cancel.raise_if_cancelled()
-        fd, tmp_name = tempfile.mkstemp(
-            prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent)
-        )
-        tmp_path = Path(tmp_name)
+        if strict:
+            fd, tmp_name = create_temp_in_dir(directory_fd, target.name)
+        else:
+            fd, raw_tmp = tempfile.mkstemp(
+                prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent)
+            )
+            tmp_name = raw_tmp
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
             fh.write(new_content)
             fh.flush()
             os.fsync(fh.fileno())
         if cancel is not None:
             cancel.raise_if_cancelled()
-        os.replace(tmp_path, target)
-        tmp_path = None
+        if strict:
+            os.replace(tmp_name, target.name, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
+        else:
+            os.replace(tmp_name, target)
+        tmp_name = None
     except BaseException:
-        if tmp_path is not None:
-            tmp_path.unlink(missing_ok=True)
+        if tmp_name is not None:
+            try:
+                if strict:
+                    os.unlink(tmp_name, dir_fd=directory_fd)
+                else:
+                    Path(tmp_name).unlink(missing_ok=True)
+            except OSError:
+                pass
         if snapshot is not None and snapshot_store is not None:
             try:
                 snapshot_store.discard(snapshot.ref)
             except SnapshotError:
                 pass
         raise
+    finally:
+        if directory_fd != -1:
+            os.close(directory_fd)
 
     replaced = len(matches) if replace_all else 1
     metadata: dict[str, Any] = {
@@ -218,6 +249,15 @@ async def _execute(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
             snapshot_store=ctx.snapshot_store,
             tool_call_id=ctx.tool_call_id,
             cancel=ctx.cancel,
+            strict=bool(ctx.resolved_paths),
+        )
+    except PathSwappedError as exc:
+        return ToolResult(
+            content=(
+                f"错误：拒绝编辑 {raw_path}：{exc}。路径在判定之后被改动，请重新发起编辑。"
+            ),
+            is_error=True,
+            metadata={"path": target, "path_swapped": True},
         )
     except OSError as exc:
         return ToolResult(

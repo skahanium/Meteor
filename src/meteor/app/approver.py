@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 from typing import Any
 
 from rich.console import Console
@@ -117,7 +118,33 @@ class TerminalApprover:
     async def _prompt(self) -> str:
         if self._session is not None:
             return await self._session.prompt_async("批准这一次？[y/N] ")
-        return await asyncio.to_thread(input, "批准这一次？[y/N] ")
+        # ``input()`` 跑在**独立的守护线程**上，而不是默认执行器：取消之后那个线程仍会
+        # 阻塞在 ``input()`` 里等人回车，而 ``asyncio.run`` 退出时会等默认执行器的线程
+        # 全部结束——``meteor -p`` 在审批提示上按 Ctrl-C 就会"已取消"却一直不退出，
+        # 直到人再按一次回车。守护线程不参与退出等待，进程可以立刻结束。
+        loop = asyncio.get_running_loop()
+        future: asyncio.Future[str] = loop.create_future()
+
+        def _read() -> None:
+            try:
+                answer = input("批准这一次？[y/N] ")
+            except BaseException as exc:  # noqa: BLE001 - EOF / 流关闭都当作"没有回答"
+                if not future.done():
+                    loop.call_soon_threadsafe(_fail, exc)
+                return
+            if not future.done():
+                loop.call_soon_threadsafe(_resolve, answer)
+
+        def _resolve(answer: str) -> None:
+            if not future.done():
+                future.set_result(answer)
+
+        def _fail(exc: BaseException) -> None:
+            if not future.done():
+                future.set_exception(exc)
+
+        threading.Thread(target=_read, name="meteor-approval-prompt", daemon=True).start()
+        return await future
 
 
 async def _silence(task: asyncio.Task[Any]) -> None:

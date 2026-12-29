@@ -54,7 +54,7 @@ from meteor.session import (
 )
 from meteor.tools.base import ToolRegistry
 from meteor.tools.snapshot import SnapshotStore
-from meteor.types import AgentSpec, Boundary, Budget, LogEvent, PriceTable
+from meteor.types import AgentSpec, Boundary, Budget, LogEvent, PriceTable, SnapshotEvent
 
 __all__ = ["ForkedAgent", "fork_agent"]
 
@@ -245,12 +245,20 @@ def fork_agent(
         log = FileSessionLog(info.events_path)
         _copy_prefix(log, prefix, base=base, fork_point=fork_point)
         # 复制完按新日志里的血缘重建整棵树（M7-9）：失败同样回滚，不留半成品会话目录。
+        store = SnapshotStore(info.snapshot_dir)
         handles = build(
             log,
             log.all_events(),
             full_output_dir=session_temp_dir(info),
-            snapshot_store=SnapshotStore(info.snapshot_dir),
+            snapshot_store=store,
         )
+        # 分叉点之前的可撤销写入，它们的前像在**源会话**的快照目录里：一并复制过来，
+        # 否则分叉会话的日志说"可撤销"、撤销时却报快照缺失（M7 审查发现）。
+        snapshot_refs = [
+            event.ref for event in log.all_events() if isinstance(event, SnapshotEvent)
+        ]
+        if snapshot_refs:
+            store.import_refs(SnapshotStore(base.snapshot_dir), snapshot_refs)
     except BaseException:
         # 建日志、复制前缀或重建句柄树失败都不能留下半成品会话目录（含 M5-8 的 tmp/ 与 snapshots/）：
         # 那会被 list_sessions 当成有效会话，或留下无主的临时/快照目录。

@@ -18,7 +18,6 @@ ADR-0004 的五条硬约束之一：**子边界 = 父边界 ∩ 子规格，永�
 
 from __future__ import annotations
 
-from pathlib import Path
 
 from meteor.permission.paths import is_within, normalize
 from meteor.types import Boundary, SandboxMode
@@ -40,16 +39,6 @@ MODE_RANK: dict[SandboxMode, int] = {
 
 class BoundaryWidenError(ValueError):
     """试图创建一个边界比父更宽的子智能体（永远禁止）。"""
-
-
-def _is_private_dir_in(workspace: Path, candidate: Path) -> bool:
-    """``candidate`` 是否是 ``workspace`` 下的 ``.meteor/agents/<一段目录名>``。"""
-    try:
-        relative = normalize(candidate).relative_to(normalize(workspace))
-    except ValueError:
-        return False
-    parts = relative.parts
-    return len(parts) == 3 and parts[0] == ".meteor" and parts[1] == "agents"
 
 
 def narrow_boundary(parent: Boundary, child: Boundary) -> Boundary:
@@ -103,10 +92,18 @@ def narrow_boundary(parent: Boundary, child: Boundary) -> Boundary:
             and parent_container.parent.name == ".meteor"
         )
         inside_parent = is_within(child_write_root, parent_root)
-        own_private_dir = _is_private_dir_in(child_ws, child_write_root)
-        if child_write_root == parent_container or not (
-            is_private_sibling or inside_parent or own_private_dir
-        ):
+        # 只认两种收窄：与父同属 ``.meteor/agents`` 容器的兄弟目录（默认档，每个子智能体
+        # 一份），或落在父写目录之内。"子智能体自己的私有目录"本身不算——它只看子工作区，
+        # 不看父的写目录；父的 write_root 不在 ``.meteor/agents`` 下时（程序化设置），
+        # 它会让子写到父被拒绝的位置。
+        if child_write_root == parent_container or not (is_private_sibling or inside_parent):
+            if parent.write_isolation == "git-worktree":
+                raise BoundaryWidenError(
+                    f"子智能体的写目录 {child_write_root} 不在父（工程档 git worktree）的写目录 "
+                    + f"{parent_root} 之内——工程档子智能体的世界是它的 worktree：它不能再派"
+                    + "会写文件的后代（默认档孙智能体的私有目录在主工作区的 .meteor/agents 下，"
+                    + "落在 worktree 之外）。只读后代可以；要嵌套委派请用默认档。"
+                )
             raise BoundaryWidenError(
                 f"子智能体的写目录 {child_write_root} 不在父写目录的私有容器之内——"
                 + "子边界不能比父更宽（写目录只能收窄，不能换到别处或更外层）。"

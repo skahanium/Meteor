@@ -14,14 +14,20 @@ M7-14 起多一层**第 3 级（隔离环境）**：接口在 ``sandbox/isolatio
 
 from __future__ import annotations
 
+import subprocess
+import sys
+import tempfile
 from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
 
 from meteor.sandbox.base import NullSandboxProvider, SandboxLevel, SandboxProvider
+from meteor.types import SandboxPolicy
 from meteor.sandbox.detect import SandboxProbe, probe_sandbox
 from meteor.sandbox.isolation import IsolationProbe, IsolationProvider, probe_isolation
 from meteor.sandbox.seatbelt import SeatbeltProvider
 
-__all__ = ["SandboxStatus", "resolve_sandbox"]
+__all__ = ["SandboxStatus", "coerce_level", "resolve_sandbox"]
 
 #: 防御性文案：``resolve_sandbox`` 不会造出"探测可用却第 1 级"的状态，
 #: 但 ``SandboxStatus`` 是公开构造的——有人显式塞一个降级提供者进来时，
@@ -39,10 +45,49 @@ def _describe(provider: SandboxProvider) -> str:
         return f"{getattr(provider, 'name', '未知提供者')}（自述失败：{type(exc).__name__}: {exc}）"
 
 
+def coerce_level(value: Any) -> SandboxLevel:
+    """把提供者自报的 ``level`` 规范成 ``1 / 2 / 3``；拿不准的一律按第 1 级。
+
+    横幅、判定（``readonly_enforced``）与降级判断都读这个值——三处各算各的就会出现
+    "横幅说第 3 级生效、判定却按第 1 级放行"的分裂；字符串 ``"3"`` 也不该让启动崩掉。
+    """
+    if isinstance(value, bool) or not isinstance(value, int) or value not in (1, 2, 3):
+        return 1
+    return value
+
+
+def _passes_self_check(provider: IsolationProvider) -> bool:
+    """第 3 级提供者必须**证明**它真的隔离：在它 wrap 出来的进程里写一个文件，必须写不成。
+
+    ``available()`` 与 ``level`` 都是提供者的自述——一个什么都不包、只把 ``level``
+    报成 3 的提供者，会让只读档位"由操作系统强制"的判定成立、横幅写"隔离环境生效"，
+    而实际上什么都没拦（Seatbelt 在 ``detect.py`` 里有同款启动自检）。提供者可以用
+    ``self_check()`` 自己证明；没有这个方法就跑一次通用探测。
+    """
+    checker = getattr(provider, "self_check", None)
+    if callable(checker):
+        return bool(checker())
+    with tempfile.TemporaryDirectory(prefix="meteor-isolation-check-") as temp_dir:
+        probe = Path(temp_dir) / "probe"
+        argv = provider.wrap(
+            [sys.executable, "-c", f"open({str(probe)!r}, 'w').write('x')"],
+            policy=SandboxPolicy(),
+        )
+        try:
+            subprocess.run(list(argv), timeout=5, capture_output=True, check=False)
+        except Exception:  # noqa: BLE001 —— 探测失败按"未通过"处理
+            return False
+        return not probe.exists()
+
+
 def _isolation_usable(provider: IsolationProvider) -> bool:
     """注入的第 3 级提供者现在能不能用——**它自己坏了也不能掀翻启动**。"""
     try:
-        return bool(provider.available()) and int(provider.level) == 3
+        return (
+            bool(provider.available())
+            and coerce_level(provider.level) == 3
+            and _passes_self_check(provider)
+        )
     except Exception:  # noqa: BLE001 —— 提供者自检失败按不可用处理（降级不是错误）
         return False
 
@@ -66,7 +111,8 @@ class SandboxStatus:
 
     @property
     def level(self) -> SandboxLevel:
-        return self.provider.level
+        """实际生效的级别（规范化过：只会是 1 / 2 / 3）。"""
+        return coerce_level(self.provider.level)
 
     @property
     def reason(self) -> str:

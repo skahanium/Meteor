@@ -79,6 +79,10 @@ class _FakeIsolation:
     def describe(self) -> str:
         return "假隔离环境（测试用）已生效"
 
+    def self_check(self) -> bool:
+        # 测试桩不真的隔离：用自述式自检声明"可信"，真实提供者要靠 wrap 住一次写入来证明。
+        return not getattr(self, "_fails_self_check", False)
+
 
 def _agent(tmp_path: Path) -> AgentHandle:
     spec = AgentSpec(name="root", model="deepseek-chat", boundary=Boundary(workspace=tmp_path))

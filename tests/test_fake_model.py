@@ -194,7 +194,8 @@ class TestPrefixCacheSimulation:
         with FakeModel(parse_replies([{"text": "ok"}])) as fake:
             usage = post(fake, [{"role": "user", "content": "你好"}]).json()["usage"]
         assert usage["prompt_tokens_details"]["cached_tokens"] == 0
-        assert usage["cache_creation_input_tokens"] == usage["prompt_tokens"]
+        # 生产口径：未命中不是缓存写入——首次请求全未命中，但 cache_creation 仍为 0。
+        assert usage["cache_creation_input_tokens"] == 0
 
     def test_appended_history_hits_prefix_cache(self) -> None:
         script = parse_replies([{"text": "一"}, {"text": "二"}])
@@ -206,7 +207,7 @@ class TestPrefixCacheSimulation:
             u2 = post(fake, m2, tools=tools).json()["usage"]
         assert u1["prompt_tokens_details"]["cached_tokens"] == 0
         assert 0 < u2["prompt_tokens_details"]["cached_tokens"] < u2["prompt_tokens"]
-        assert u2["cache_creation_input_tokens"] == u2["prompt_tokens"] - u2["prompt_tokens_details"]["cached_tokens"]
+        assert u2["cache_creation_input_tokens"] == 0, "未命中不是缓存创建（与生产适配器同口径）"
 
     def test_changed_tools_invalidates_cache(self) -> None:
         script = parse_replies([{"text": "一"}, {"text": "二"}])

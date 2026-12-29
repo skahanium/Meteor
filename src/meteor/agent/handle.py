@@ -155,6 +155,13 @@ class AgentHandle:
     #: 上次被调用是哪一轮。由 ``agent/self_built.py`` 惰性创建；``None`` = 本会话还没有
     #: 注册过任何自造工具。**不进日志、不随恢复 / 分叉重建**——恢复出来的会话要重新注册。
     self_built: Any | None = field(default=None, repr=False, compare=False)
+    #: 已被父回收、但自己的 turn 还没结束时要补记的 ``AgentFinishedEvent`` 原因
+    #: （M7 审查：取消一个正在跑的子智能体时，结束事件必须排在它自己的收尾事件**之后**，
+    #: 不能先宣告"结束了"再冒出三条它的事件）。turn 收尾时由 ``agent/cleanup.py`` 补记。
+    pending_finish_reason: str | None = field(default=None, repr=False, compare=False)
+    #: 恢复时被接回树上、但上次会话没跑完的子节点（``agent/recovery.py``）：
+    #: 根的下一轮正常结束时由 ``agent/cleanup.py`` 按"父结束则子必须结束"收尾。
+    recovered_incomplete: bool = field(default=False, repr=False, compare=False)
 
     status: AgentStatus = field(default="idle", init=False)
     step: int = field(default=0, init=False)

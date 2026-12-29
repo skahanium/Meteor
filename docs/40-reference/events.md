@@ -340,6 +340,10 @@
 | `depth` | `int` | 子在树里的深度（根为 0，子 = 父 + 1） |
 | `max_depth` | `int` | **生效的**深度上限（= 子 spec 的 `max_depth`） |
 | `model` | `str` | 子用的模型名 |
+| `allowed_tools` | `tuple[str, ...]` 或 `null` | 派生那一刻子智能体**实际可用**的工具名；恢复按它重建子的白名单（旧日志为 `null`，沿用父的） |
+| `budget_max_steps` | `int` 或 `null` | 派生那一刻子智能体生效的每轮步数上限 |
+| `budget_max_tokens` | `int` 或 `null` | 同上，会话累计 token 上限 |
+| `budget_max_cost_cents` | `int` 或 `null` | 同上，成本上限（按"分"记整数） |
 
 ### `AgentFinishedEvent`（M7-3）
 

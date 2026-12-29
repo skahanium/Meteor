@@ -290,9 +290,12 @@ class FileSessionLog:
             if self._handle is None:
                 raise SessionLogError(f"会话日志已关闭，无法追加：{self._path}")
 
-            self._seq += 1
-            stamped = replace(event, seq=self._seq)
+            # 先序列化、再分配序号：序列化失败（事件里有不可 JSON 化的值）时如果已经
+            # ``+1``，下一条事件就会拿到跳过的序号，日志从此"seq 不连续"——严格恢复与
+            # 分叉自检都会拒绝这个会话，而原因只是一次失败的追加。
+            stamped = replace(event, seq=self._seq + 1)
             line = json.dumps(stamped.to_dict(), ensure_ascii=False)
+            self._seq += 1
             self._handle.write(line + "\n")
             # 每行都 flush：进程内异常不丢已写数据；fsync 很贵，只在 turn 边界做。
             self._handle.flush()

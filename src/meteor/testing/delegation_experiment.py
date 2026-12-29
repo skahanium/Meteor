@@ -554,6 +554,8 @@ async def _run_once(
         result.parent_messages_last = len(last.messages)
         result.parent_context_chars_last = len(_request_text(last))
 
+    failed_returns: list[ToolResultEvent] = []
+    child_ids: set[str] = set()
     if config.delegate:
         returns = [
             event
@@ -564,6 +566,10 @@ async def _run_once(
         result.return_kind = "delegate_return"
         result.returns = len(contents)
         result.return_bytes = sum(len(content.encode("utf-8")) for content in contents)
+        failed_returns = [event for event in returns if event.result.is_error]
+        child_ids = {
+            event.child_id for event in parent_events if isinstance(event, AgentSpawnedEvent)
+        }
         result.return_tokens = estimate_tokens("\n".join(contents)) if contents else 0
         result.return_three_part = bool(contents) and all(
             "evidence:" in content and "changes:" in content for content in contents
@@ -601,6 +607,13 @@ async def _run_once(
         result.notes.append("⚠ 子智能体没有发出任何模型请求——剧本或派生有问题")
     if config.delegate and result.returns == 0:
         result.notes.append("⚠ 父没有拿到任何 delegate 工具结果")
+    if config.delegate and failed_returns:
+        result.notes.append(
+            f"⚠ 有 {len(failed_returns)} 次委派以失败收尾（子智能体出错或被取消）——"
+            + "这一格的数字不代表成功的委派"
+        )
+    if config.delegate and result.spawned != len(child_ids):
+        result.notes.append("⚠ 派生次数与被派生的子智能体数不一致——剧本或派生有问题")
     if config.delegate and result.isolation_ok is False:
         result.notes.append("⚠ 父的请求里出现了子读到的材料内容——上下文隔离没有成立")
     if task == "T2" and not result.changes:

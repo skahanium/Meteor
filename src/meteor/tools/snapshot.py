@@ -29,6 +29,7 @@ import os
 import sys
 import tempfile
 import threading
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -212,6 +213,34 @@ class SnapshotStore:
                 return self._load_manifest()[ref].prev_ref
             except (KeyError, SnapshotError):
                 return None
+
+    def import_refs(self, source: SnapshotStore, refs: Iterable[str]) -> int:
+        """把别的会话里的快照（清单条目 + 前像文件）复制进本存储，返回复制了几条。
+
+        分叉出来的会话带着分叉点之前的全部 ``SideEffectEvent`` / ``SnapshotEvent``，
+        却没有那些事件指向的前像——不复制的话，分叉会话里"撤销分叉点之前的写入"必然
+        失败（快照缺失），而日志明明说它可撤销。ref 保持不变（事件里的引用才对得上）。
+        已经存在的 ref 跳过（幂等）。
+        """
+        copied = 0
+        with self._lock:
+            existing = self._load_manifest()
+            for ref in refs:
+                if ref in existing or not _is_safe_ref(ref):
+                    continue
+                entry = source._lookup(ref)
+                source_path = source._resolve_snapshot_path(ref)
+                if entry.existed:
+                    if not source_path.is_file():
+                        raise SnapshotError(f"源会话的快照文件缺失：{source_path}")
+                    data = source_path.read_bytes()
+                    self._ensure_root()
+                    self._write_snapshot_file(self._resolve_snapshot_path(ref), data)
+                self._ensure_root()
+                self._append_manifest(entry)
+                existing[ref] = entry
+                copied += 1
+        return copied
 
     def discard(self, ref: str) -> bool:
         """丢弃一条尚未真正生效的快照（写入失败/取消后的清理）。

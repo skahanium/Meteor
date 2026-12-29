@@ -506,7 +506,13 @@ class TestWritePrimitivesWithSnapshot:
         store = SnapshotStore(tmp_path / "snapshots")
         token = CancelToken()
 
-        def fake_write(target_arg: Path, content: str, *, cancel: CancelToken | None = None) -> tuple[int, int]:
+        def fake_write(
+            target_arg: Path,
+            content: str,
+            *,
+            cancel: CancelToken | None = None,
+            strict: bool = True,
+        ) -> tuple[int, int]:
             assert cancel is not None
             cancel.cancel("测试取消")
             raise CancelError("测试取消")

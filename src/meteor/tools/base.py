@@ -134,9 +134,10 @@ class Tool:
     parameters: dict[str, Any]
     execute: ToolExecute
     access: ToolAccess | None = None
-    #: 运行期注册的自造工具（L2，M7-13）。**不受 ``allowed_tools`` 名单限制**——
-    #: 名单在注册之前就冻结了（子智能体的名单是派生那一刻父工具名的元组），
-    #: 而自造工具是之后才存在的；作用域由树决定（拥有者 + 后代），不靠名单。
+    #: 运行期注册的自造工具（L2，M7-13）。**不按 ``allowed_tools`` 的名字过滤**——
+    #: 名单在注册之前就冻结了（子智能体的名单是派生那一刻父工具名的元组），而自造
+    #: 工具是之后才存在的；作用域由树决定（拥有者 + 后代）。收窄时只看一件事：
+    #: 该智能体的名单里有没有 ``bash``（自造工具按 bash 路径执行）。
     runtime_registered: bool = False
     #: 成功后要不要记 ``SideEffectEvent``（默认要）。**如实声明**：注册类元工具
     #: 不碰工作区、不起进程，声明 ``False``——否则管道会按 ``exec`` 记一条
@@ -219,18 +220,21 @@ class ToolRegistry:
     def narrow(self, allowed: Iterable[str] | None) -> ToolRegistry:
         """按允许名单收窄工具表（返回新注册表，保留原注册顺序）。
 
-        **运行期注册的自造工具（L2）不参与名单过滤**：名单是注册之前冻结的，
-        而自造工具是之后才存在的；它的作用域由树决定（拥有者 + 后代），
-        不靠名单（M7-13：否则 ``delegate`` 派生的子智能体永远用不上自造工具）。
+        **运行期注册的自造工具（L2）不按名字过滤，但按"能不能用 bash"过滤**：名单是
+        注册之前冻结的，自造工具是之后才存在的，所以不能要求名字在名单里（M7-13：
+        否则 ``delegate`` 派生的子智能体永远用不上自造工具）；但自造工具按 bash 路径
+        执行，一个被父明确收窄掉 ``bash`` 的子智能体不能借它拿回 shell——
+        名单里有 ``bash``（或没有名单）时自造工具可见，否则不可见。
         """
         if allowed is None:
             return ToolRegistry(tuple(self._tools.values()))
         allowed_set = set(allowed)
+        bash_visible = "bash" in allowed_set
         return ToolRegistry(
             tuple(
                 tool
                 for name, tool in self._tools.items()
-                if name in allowed_set or tool.runtime_registered
+                if name in allowed_set or (bash_visible and tool.runtime_registered)
             )
         )
 

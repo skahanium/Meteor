@@ -164,6 +164,24 @@ class PermissionEngine:
                     targets=(str(readonly_hit),),
                 )
 
+        # 1b-2. Git 元数据（M7 审查补）：工作区里任何一级 ``.git`` 都不可写——包括
+        #     工程档 worktree 里那个 ``.git`` **指针文件**。把它改写成主仓库的 ``.git``，
+        #     harness 之后在 worktree 里跑的 ``git add -N`` 就会把意图添加写进**主仓库的
+        #     索引**：主工作区从此显示为脏、后续工程档委派全部被拒，而沙箱本应禁止这次写。
+        #     与只读根同款：所有档位 deny，规则文件与人批准都救不回来。
+        if resolved.action in ("write", "exec"):
+            git_hit = next((path for path in resolved.paths if ".git" in path.parts), None)
+            if git_hit is not None:
+                return Decision(
+                    verdict="deny",
+                    reason=(
+                        f"{display_path(git_hit, self.boundary.workspace)} 属于 Git 元数据（.git）——"
+                        "版本库元数据不可写，改写它等于改写判定所依赖的仓库状态；"
+                        "即使你申请授权也不会放行。"
+                    ),
+                    targets=(str(git_hit),),
+                )
+
         # 1c. 写收窄（M7-7）：默认档写隔离下子智能体只能写自己的私有目录
         #     （``Boundary.write_root``），读工作区照旧。主工作区在此引擎看来只读：
         #     写原语与申请写主工作区的 grant 都 deny（不是 ask），规则文件与批准都救不回来。

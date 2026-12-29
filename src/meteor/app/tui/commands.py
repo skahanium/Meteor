@@ -19,6 +19,7 @@ from meteor.app.approver import TerminalApprover
 from meteor.app.permissions import wire_permissions
 from meteor.app.sandbox_wiring import wire_sandbox
 from meteor.app.session_wiring import (
+    wire_recovered_children,
     SessionStartup,
     SessionWiringError,
     describe_sessions,
@@ -149,6 +150,7 @@ def fork_branch(
         # M6-8：只读根（技能目录）跟着分支走，不能因为换了判定器就把"技能不可写"丢掉。
         readonly_roots=tuple(getattr(agent.engine, "readonly_roots", ()) or ()),
     )
+    wire_recovered_children(forked.agent)
     lines = [f"注意：{warning}" for warning in warnings]
     lines += [f"权限配置错误：{error}" for error in errors]
     lines.append(

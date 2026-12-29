@@ -236,7 +236,7 @@ M7 的四张行为矩阵：**每格一个独立用例**——同一张矩阵内�
 | D8 | 子返回进父 inbox | 已是 `delegate` 工具结果时不重复插消息 | `tests/test_m7_delegate.py::TestDelegateEndToEnd::test_child_return_is_delivered_to_parent_inbox_without_duplicate_message` |
 | D9 | 嵌套委派（子再派孙） | 孙的改动浮到父的回传 | `tests/test_m7_delegate.py::TestNestedDelegation::test_grandchild_changes_surface_in_parent_return` |
 | D10 | 并行委派两个子 | 互不污染 | `tests/test_m7_delegate.py::TestParallelDelegation::test_two_parallel_delegations_do_not_pollute_each_other` |
-| D11 | 子模型失败 | 父拿到错误回传、循环继续 | `tests/test_m7_delegate.py::TestErrorPaths::test_child_model_failure_returns_error_but_parent_continues` |
+| D11 | 子智能体的模型侧失败（剧本缺失 → `ScriptedAgentMissing`） | 父拿到错误回传、循环继续 | `tests/test_m7_delegate.py::TestErrorPaths::test_child_model_failure_returns_error_but_parent_continues` |
 | D12 | 缺 `task` 参数 | schema 拦下 | `tests/test_m7_delegate.py::TestErrorPaths::test_missing_task_is_rejected_by_schema` |
 | D13 | 父在子运行中取消 | 子停并被回收 | `tests/test_m7_delegate.py::TestCancelAndModelStack::test_parent_cancel_stops_running_child_and_reaps_it` |
 | D14 | 空回传 | 三段恒存在（"（无）"/"（无改动）"） | `tests/test_m7_delegate.py::TestReturnFormat::test_three_sections_always_present_even_when_empty` |
@@ -537,6 +537,7 @@ tree.child("a1", parent="a")                   # parent_id="a"，max_depth=1
 | `tests/test_m7_delegation_experiment.py` | M7-15 委派成本实验的契约：四格接线（A/B 真的委派、C/D 真的直做；A/D 三段、B/C 只结果）、每个任务都真的派生（`reader` / `fixer` / `worker-a` + `worker-b`）、T2 改动清单非空（子写私有目录、父写工作区）与依据里有退出码 0 的 bash、上下文隔离成立（父末次请求 3 条 vs 直做 11 条；**直做格的 `isolation_ok` 是 `None`**）、每格独立目录、同一格重跑逐字段相同（含并行委派与 D 格干跑）、"先跑 B 再跑 A"与"只跑 A"同数（缓存不跨格泄漏）、同根重跑无残留、**结论方向**（父输入更小、树总量更大、未命中相对多付更多、三段 < 20%）、**守卫不是死代码**（没真委派 / 改动清单为空 / 子内容泄漏都记 ⚠，CLI 返回 1）、未知格与未知任务给可读错误、B 格临时替换的 `format_return` 跑完原样恢复、`--cell` / `--task` / `--all` / `--json` 与未知格被拒 |
 | `tests/test_m7_matrices.py` | M7-16 四张矩阵的元测试：解析 `docs/30-guide/testing.md` 的「M7 四张矩阵」表格，核对四张矩阵都在、每张至少 10 格、每格都写了场景与期望、格子编号不重复、**同一矩阵内用例不重复**（跨矩阵允许复用）、每个用例在对应测试文件里真实存在（AST 核对类名与函数名，不导入测试模块）、每张矩阵至少覆盖一条跨智能体 / 队列格子 |
 | `tests/test_m7_review_fixes.py` | **M7-16 收尾审视**（只装这一轮新发现的）：事件字典逐个核对 `types.py` 的 `event_type` 都在 `events.md` 里（收尾时漏了 `worktree`）、四篇 M7 ADR 都是「已定稿」且 `decisions/README.md` 的状态列与文件头逐篇一致、七篇被 M7 修订的 ADR 标题下有修订留痕、原理 09 已定稿且 concepts README 无草稿注记、调试指南有委派 / L2 / TUI 三节、配置项参考写明「M7 没有新增配置项」、测试指南有四张矩阵、设计总览的目录树含 M7 模块、docs 里没有指向已删除 `notes/m7/` 的链接 |
+| `tests/test_m7_deep_review.py` | **M7 结项后复审**（只装这一轮新发现的）：写原语拒绝判定后被替换的目录链、自造工具的参数值只是数据、可见性以 `bash` 为准与按拥有者淘汰、大小写折叠的同名 id、合并可撤销与非 ASCII 文件名、`.git` 不可写、审批锁不泄漏与无僵尸请求、恢复按派生记录重建子规格、日志伪造检测、第 3 级提供者自证隔离 |
 | `tests/test_m6_skills.py` | M6-8 技能：格式逐项报错（缺验证一节 / 缺 summary / 头没闭合 / 大小写重名）、目录必须在工作区外（含符号链接与大小写变体）与 `0o700`、索引段**抓包确认**进请求且不含全文、`load_skill` 在真实 `run_agent` 里返回全文并可被标记 / 清扫、不可写三条路（`write_file` / `edit_file` / `bash`，其中 `bash` 那格用 `/tmp` 下的技能目录——pytest 的 `tmp_path` 在可写临时根里会假通过）、**装载之后目录被换成指向工作区的符号链接 / 权限被放宽，运行时仍要拦住**、`[skills]` 配置解析、恢复 / 分叉索引一致、装载失败退出码 2 |
 
 ## 前端监听器崩溃不会影响核心
