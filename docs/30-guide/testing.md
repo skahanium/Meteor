@@ -187,6 +187,33 @@ pdm run python -m meteor.testing.skills_experiment --cell A --task T3 --json
 活锁命中；末尾检查生产装载器是否拒绝"缺验证一节"的技能。
 实验数字与结论见 [ADR-0021](../20-design/decisions/0021-extension-points.md)。
 
+## 复跑 M7-15 的委派成本实验
+
+```bash
+pdm run python -m meteor.testing.delegation_experiment --all          # 3 个任务 × 4 格
+pdm run python -m meteor.testing.delegation_experiment --cell A --task T3 --json
+```
+
+矩阵是 2×2 + 直做基线：**A** = 委派 + 三段回传、**B** = 委派 + 只回结果、
+**C** = 直做 + 只写结果、**D** = 直做 + 父自己写三段；任务 **T1** 读 8 份材料写总结、
+**T2** 改文件并自跑测试、**T3** 两件独立的事并行。每格**独立目录 + 独立模型桩**
+（`ScriptedProvider`，按 agent 分配剧本），跑前清掉该格目录残留，缓存状态不跨格泄漏；
+四格共用同一张工具表（含 `delegate`），所以直做格只是剧本里不调它。
+
+输出每格的父 / 子输入输出 token、父末次请求的消息数与字符数、回传（或最后一句回复，
+看 `return_kind`）的字节与 token、依据条数、改动清单条数、上下文隔离是否成立
+（**直做格是 `None` = 不适用**）；不成立时脚本自己记 ⚠ 注记（没真委派 / 改动清单为空 /
+父请求里出现子读到的材料），并且 `main()` 返回 **1**——复跑与 CI 不会静默通过。
+
+**口径**：token **全部是估算**——模型桩的 usage 是按前缀模拟的账本，而它本身就是
+`estimate_tokens`（4 字符 1 token）算出来的，只用于比较；实测的只有字节数、消息条数、
+请求次数、派生次数与隔离是否成立。**换 `--root` 会让数字整体平移**（工作区路径进系统提示的
+environment 段），ADR 里的表格用默认根 `/tmp/meteor-m7-delegation` 复现。
+
+**它回答不了完成率 / 遵循率 / 路由准确率**——模型桩按剧本回话，用它测"委派有没有用"
+是循环论证。实验数字与结论见
+[ADR-0023](../20-design/decisions/0023-agent-tree-and-delegation.md) 的「实验回答了什么」。
+
 ## 跑沙箱逃逸矩阵（M6-4）
 
 逃逸矩阵**跑在真实 `sandbox-exec` 上**，不是 mock——它把"拦得住"从一句结论变成可回归的断言：
@@ -379,6 +406,7 @@ tree.child("a1", parent="a")                   # parent_id="a"，max_depth=1
 | `tests/test_m7_tui_pty.py` | 真实伪终端冒烟（**默认跳过**，`METEOR_PTY_SMOKE=1 pdm run pytest -q tests/test_m7_tui_pty.py` 显式执行）：连发两行各自提交、连发含 `/exit` 仍退出、真实一轮 + 输入态 Ctrl-C 清空不退出、运行态 Ctrl-C 协作取消后日志可校验、stdout 不是终端时退出码 2 |
 | `tests/test_m7_self_built_tools_l2.py` | M7-13 自造工具 L2：注册表 `remove` / `copy`（移除保序、副本互不影响）、注册期校验（名字形状 / 重名 / 会话内重名 / 不支持的 Schema 关键字 / 未声明占位符 / 非 object Schema / 空说明书 / 上限 20）、两条反向用例（注册不执行命令、多塞 `python` 字段被参数校验挡下）、命令模板渲染（值经 shell 引用、注入不成第二条命令、单花括号字面量、缺省参数空串、非标量可读报错）、作用域沿树（后代可见、兄弟与父不可见）、淘汰（连续 6 轮在 turn 边界摘除 + 事件 + 顺序稳定 + 用过不摘 + 沿子树摘除）、真实 `run_agent` 端到端（注册后的下一次请求就带上新工具并真的执行）、同一条管道（判定 `action=exec`、副作用 `process_spawn`、参数校验拦截）、恢复 / 分叉不带回自造工具；审查后补的回归用例：冻结名单不挡自造工具（真实 `spawn_inherited_child` 端到端）、引号内占位符拒绝与 `$(...)` 反向用例、注册不记副作用、记账看到渲染后的命令、后代同名工具冲突、摘除按对象身份、重建的树共用注册表（wiring 能传播）而作用域仍成立、闸门型钩子仍能拒绝、输出照常截断、取消令牌在执行前拦下 |
 | `tests/test_m7_isolation_level3.py` | M7-14 拦截第 3 级**接口**：`SandboxLevel` 含 3、既有提供者级别不变；`probe_isolation`（无候选 / 检测到候选只报告不启用 / `which` 抛异常 / 候选表坏掉都不抛）；降级链 3 → 2 → 1 逐级用例（含提供者不可用、自检炸了、级别不是 3 的提供者都不掀翻启动）；降级留痕（第 1 级照旧、要求第 3 级而拿不到记 `level=2`、第 3 级可用与默认第 2 级都不记）；`readonly_enforced` 在第 3 级与第 2 级一致为真、降级与未接线都为假（降级绝不放宽判定）；横幅如实说明第 3 级尚未实装 / 候选后端点名 / 第 3 级生效文案；`apply_sandbox` 与 `bash` 对第 3 级提供者零特殊分支（包装接缝 + 越界提示照常）、真实 `run_agent` 端到端（接上第 3 级提供者跑一轮 bash，日志可校验、不记降级）；审查后补的回归用例：`KeyboardInterrupt` 照常透传、提供者 `level` / `describe()` 抛异常只降级不掀翻、候选文案随注入的候选表渲染、`wire_sandbox(status, require_isolation=True)` 不再静默忽略、3→1 留痕与 3→2 不放宽判定、未探测与未接线两种文案分得清、`bash` 提示不谎报 Seatbelt |
+| `tests/test_m7_delegation_experiment.py` | M7-15 委派成本实验的契约：四格接线（A/B 真的委派、C/D 真的直做；A/D 三段、B/C 只结果）、每个任务都真的派生（`reader` / `fixer` / `worker-a` + `worker-b`）、T2 改动清单非空（子写私有目录、父写工作区）与依据里有退出码 0 的 bash、上下文隔离成立（父末次请求 3 条 vs 直做 11 条；**直做格的 `isolation_ok` 是 `None`**）、每格独立目录、同一格重跑逐字段相同（含并行委派与 D 格干跑）、"先跑 B 再跑 A"与"只跑 A"同数（缓存不跨格泄漏）、同根重跑无残留、**结论方向**（父输入更小、树总量更大、未命中相对多付更多、三段 < 20%）、**守卫不是死代码**（没真委派 / 改动清单为空 / 子内容泄漏都记 ⚠，CLI 返回 1）、未知格与未知任务给可读错误、B 格临时替换的 `format_return` 跑完原样恢复、`--cell` / `--task` / `--all` / `--json` 与未知格被拒 |
 | `tests/test_m6_skills.py` | M6-8 技能：格式逐项报错（缺验证一节 / 缺 summary / 头没闭合 / 大小写重名）、目录必须在工作区外（含符号链接与大小写变体）与 `0o700`、索引段**抓包确认**进请求且不含全文、`load_skill` 在真实 `run_agent` 里返回全文并可被标记 / 清扫、不可写三条路（`write_file` / `edit_file` / `bash`，其中 `bash` 那格用 `/tmp` 下的技能目录——pytest 的 `tmp_path` 在可写临时根里会假通过）、**装载之后目录被换成指向工作区的符号链接 / 权限被放宽，运行时仍要拦住**、`[skills]` 配置解析、恢复 / 分叉索引一致、装载失败退出码 2 |
 
 ## 前端监听器崩溃不会影响核心
