@@ -75,7 +75,7 @@ M7 要补的是它没定的三件事：
 - **主动把 `app/tui/**` 纳入两条前端守卫**（不访问核心私有属性、不直接引用 `FileSessionLog`）；
 - 守卫条数同步 `docs/30-guide/development.md`（有元测试守这条）。
 
-**M7-10 落地（2026-12-28）**：TUI 骨架与事件泵落地，REPL 退役仍留给 M7-12——
+**M7-10 落地（2026-12-28）**：TUI 骨架与事件泵落地；REPL 退役当时留给 M7-12（落地记录见下文）——
 
 - **`src/meteor/app/tui/`**（新建）：`pump.py` 事件泵 = `EventStream.add_listener` → 攒批
   （16 条一批；不满一批的在事件循环下一拍投递）→ `app.post_message(EventBatch)`，缓冲区
