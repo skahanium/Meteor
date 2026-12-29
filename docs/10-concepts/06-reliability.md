@@ -204,7 +204,7 @@ M5 要做的，就是把这几类麻烦各给一个明确的处理位置，并�
 | `tools/snapshot.py` | 写前快照：`capture` / `restore` / manifest | M5 |
 | `agent/undo.py` | `plan_undo`（纯函数）+ `apply_undo` + 只追加 `UndoEvent` | M5 |
 | `app/turn.py` | SIGTERM / 二次 Ctrl-C → 协作取消 / 强制中断 | M5（加固） |
-| `agent/loop.py` | 只做编排：`try/finally` 收尾（289 行，M6-6 接两个钩子点、M7-6 接一次 `drain_steering` 后），其余全在循环外 | 原则 1 |
+| `agent/loop.py` | 只做编排：`try/finally` 收尾（290 行，M6-6 接两个钩子点、M7-6 接一次 `drain_steering`、M7-11 换共享审批锁后），其余全在循环外 | 原则 1 |
 
 **一条贯穿始终的纪律**：这些能力的决策都只依赖**日志内容**（不看时间、不看随机数），
 所以重放日志、恢复会话、分叉之后，结论都一样——与 M4 的租金、活锁同源。

@@ -171,6 +171,7 @@ DefaultContextAssembler()                          # 压缩后的请求
 | `max_steps` 超限那一步的工具却执行了 | 预期行为：`max_steps` 是"步"的上限——超限那一步的工具会执行完，然后在下一次模型调用之前停下 |
 | `max_tokens` 为什么首轮没到上限、续写却停了 | `max_tokens` 是**会话累计**（从日志 `Usage` 重算）；`max_steps` 仍是**每轮** |
 | 连续截断为什么熔断 | 连续 3 次 `finish_reason="length"`（**拍的，待实测调整**）；中间任意一次成功会清零；新的一轮重新计数 |
+| 整棵树一起停了 | 树级上限（`tree_max_tokens` / `tree_max_cost`）：`budget_exhausted.limit` 是树级维度时，`finish_budget_stop` 取消**根**令牌，子树级联停止；树级总量**以根为准**（子 spec 更窄的预算不会变成树级上限），`max_steps` 不参与树级判定 |
 | 想调大/关闭预算 | 新会话：`--max-steps` / `--max-tokens` / `--max-cost` 或 `config.toml` 对应项（`max_tokens`/`max_cost` 缺省不启用）。已记录上限的会话：`config.toml` 改不动它，要在恢复时显式传 `--max-*`；解除上限目前只能显式给一个更大的值 |
 
 ## 二·七、查中断清理与目录问题
@@ -607,6 +608,43 @@ command = ["python", "-m", "files_mcp"]
 - 没有第 2 级沙箱时，服务器子进程以你的身份运行（读得到 `~/.ssh`）——与 `bash` 同类；
 - 服务器**中途新增的工具**不会出现在当前会话（启动时一次性 `tools/list` 固定，Q12），要重启；
 - stdout 上的非 JSON 行会被记进客户端的 `stray_lines` 并跳过（不致命）；真没回复由超时兜底。
+
+## 四·八、查委派与子智能体问题
+
+委派在日志里是**父的一次普通工具调用**（`tool_call_started` / `tool_result`，工具名 `delegate`），
+子智能体的事件带自己的 `agent_id` 与 `parent_id=父`，整棵树共用一个日志。
+
+| 现象 | 看哪里 / 怎么办 |
+|---|---|
+| 委派被拒绝 | `delegate` 的工具结果以"错误：委派被拒绝：…"开头、`metadata.delegated=false`：边界更宽（工作区 / 档位 / 主机白名单）、深度额度用尽、子 id 非法都走这条；子**没有**被派生（日志里没有 `agent_spawned`） |
+| 子智能体没跑成 | 父的工具结果里 `metadata.delegated=true` 但 `finish_reason="error"`：看 `metadata.result` 里的异常类型；子模型失败不会掀翻父循环 |
+| 回传只有结论、没有依据 | 依据来自子日志里**成功**的 `read_file`（路径 + 行范围）与**实际执行过**的 `bash`（命令 + 退出码 / 超时），最多 12 条；子既没读文件也没跑命令时 `evidence:` 段写"- （无）" |
+| `changes` 是空的 | 默认档看子的私有目录 `.meteor/agents/<child_id>/` 里有没有文件（清单是**目录扫描**，不靠模型自报；`__pycache__` 之类的缓存目录不算）；工程档看 diff 摘要 |
+| 父的上下文里出现了子的中间过程 | 不该发生：父的投影只取自己那条血缘。用 `--json` 确认子的 `tool_result` 事件的 `agent_id` 是子而不是父；真的出现就是隔离被破坏，请报 issue |
+| 同一份回传被算了两遍 | 子返回既进 `delegate` 工具结果又进 inbox，`drain_steering` 按 `child_id` 认重（回传被截断时也认），不该重复插 `harness_message`；看到两条就查两处的 `child_id` 是否一致 |
+| 子 id 变成 `xxx-2` | 同名子智能体在整棵树与日志历史里查重后追加后缀——不是 bug |
+| 父取消后子还在跑 | 不该发生：父令牌经 `parent.cancel.child()` 级联、父结束还会回收子树，批次取消经 `ctx.cancel` 也接到了子；仍看到子事件说明取消链断了 |
+
+## 四·九、查自造工具（L2）问题
+
+| 现象 | 看哪里 / 怎么办 |
+|---|---|
+| 注册失败 | `register_tool` 的工具结果写明原因：名字形状 / 重名（含本会话注册过的）/ 不支持的 Schema 关键字 / 未声明的占位符 / **引号内占位符**（防 `$(...)` 注入）/ 非 object Schema / 空说明书 / 超过 20 个上限 |
+| 注册成功但模型看不到新工具 | 作用域沿树：只有**拥有者与它的后代**看得到，兄弟与父看不到；`--json` 里看下一次请求的 `tools` 表 |
+| 工具被摘掉了 | 连续 6 轮没被调用，在拥有者自己的 turn 边界摘除（`tool_removed` 事件带 `tool_count`）；用过的不会被摘 |
+| 审批提示里的命令和模板不一样 | 预期：审批 / 钩子 / 副作用记账看的是**渲染后**的命令（`Tool.command_of`），不是模板原文 |
+| 注册本身会不会执行命令 | 不会：元工具声明 `side_effects=False`，一条 `process_spawn` 都不记 |
+
+## 四·十、查 TUI 与待批准队列问题
+
+| 现象 | 看哪里 / 怎么办 |
+|---|---|
+| TUI 起不来 | 无 TTY 时退出码 2 并指向 `-p` / `--json`（Textual 自己不降级，入口自己查 `isatty()`） |
+| 按 Ctrl-C 直接退出了 | 两态：有任务在跑时第一次是协作取消、第二次强制中断；没有任务在跑时只清空输入行。退出用 `/exit` / Ctrl-Q / Ctrl-D |
+| 待批准队列卡住 | 队列式审批器 FIFO、**跨智能体共享一把锁**（任何时刻最多一条在等）；人回答前别的智能体照常推进；退出时 `deny_all()`；`resolve` 的目标与请求无交集按拒绝收尾（fail-closed） |
+| 审批事件对不上 | `approval_requested` / `approval_resolved` 成对；等锁期间被取消**不记任何事件**（请求还没发出）；审批器抛异常记 `approval_resolved(approved=False, approver="error")` |
+| 旧分支的输出画到新分支的面板上 | 切分支后旧分支在途批次按 `epoch` 丢弃，面板 id 用单调序号（同一智能体在不同分支各有一个面板） |
+| 子智能体面板是空的 | 子面板默认折叠（`Ctrl-O` 展开）；折叠期间内容照常记进面板历史 |
 
 ## 五、常见环境问题速查
 

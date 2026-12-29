@@ -204,7 +204,9 @@ class TestWorktreeCreate:
         # .gitignore 没被创建 / 弄脏
         assert not (repo / ".gitignore").exists()
 
-    def test_worktree_based_on_head_excludes_uncommitted_changes(self, tmp_path: Path) -> None:
+    def test_create_refuses_when_main_workspace_has_uncommitted_changes(
+        self, tmp_path: Path
+    ) -> None:
         repo = _make_repo(tmp_path / "repo")
         # 主工作区有未提交改动 → 按 D8 拒绝创建（不自动 stash）
         (repo / "a.txt").write_text("dirty\n", encoding="utf-8")
@@ -631,7 +633,7 @@ class TestInheritedWorktree:
         assert not [e for e in root.log.all_events() if isinstance(e, WorktreeEvent)]
         assert "meteor/coder" not in _git(repo, "branch", "--list").stdout
 
-    def test_read_only_parent_rejects_engineering_child(self, tmp_path: Path) -> None:
+    def test_read_only_child_skips_worktree_and_stays_read_only(self, tmp_path: Path) -> None:
         repo = _make_repo(tmp_path / "repo")
         root = _root(ScriptedProvider({}), repo)
         root.spec = replace(

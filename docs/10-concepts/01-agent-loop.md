@@ -111,7 +111,7 @@ Meteor 的循环遵循三条：
 
 M1 已实现；M5-6 把预算判定外提到 `agent/budget.py`，M5-7 补 `try/finally` 兜底并把
 工具结果落账外提到 `agent/tool_results.py`，M6-6 接两个钩子点（`before_request` 装配后、
-`after_turn` 收尾后；`permission` 点在工具管道里），M7-6 补上 `drain_steering(agent)` 一次调用——`loop.py` 现 289 行，骨架如下：
+`after_turn` 收尾后；`permission` 点在工具管道里），M7-6 补上 `drain_steering(agent)` 一次调用（M7-11 再 +1 行导入）——`loop.py` 现 290 行，骨架如下：
 
 ```python
 async def run_agent(agent: AgentHandle, *, turn_id: str | None = None) -> RunResult:
@@ -152,7 +152,7 @@ async def run_agent(agent: AgentHandle, *, turn_id: str | None = None) -> RunRes
 `agent/steering.py`）——把收件箱里的用户转向与子节点返回插进**当前这一轮**，
 取消优先（令牌已取消时不消费 inbox）。压缩检查 `maybe_compact(agent)` 也在
 `agent/steering.py` 里外提（它只委托 `CompactingAssembler.compact_if_needed`，
-压缩决策仍在装配器里，循环一行压缩逻辑都没有）。`loop.py` 仍只有 289 行
+压缩决策仍在装配器里，循环一行压缩逻辑都没有）。`loop.py` 仍只有 290 行
 （红线 300、`< 291`）。
 
 ## 动手验证

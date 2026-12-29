@@ -1,7 +1,8 @@
 # ADR-0025：TUI 前端、事件泵与待批准队列
 
-> 状态：草稿（M7-10～M7-12 已落地；M7 收尾定稿）
-> 日期：2026-12-26
+> 状态：已定稿（M7-16 收尾定稿）
+> 日期：2026-12-26（2026-12-29 定稿：M7-10～M7-12 的落地与两轮对照检查补修已并入正文；
+> 探路记录与 REPL 用例对照表随 `notes/m7/` 删除，结论保留在本 ADR）
 
 ## 背景
 
@@ -34,7 +35,7 @@ M7 要补的是它没定的三件事：
 
 选 2 + 5。
 
-**探路结论（M7-1 实测，10 条用例，结论见 `notes/m7/spike-surface.md`）**
+**探路结论（M7-1 实测，10 条用例；探路脚本与原始记录随 `notes/m7/` 删除，结论如下）**
 
 - **事件泵** = `EventStream.add_listener` → **攒批** → `app.post_message(EventBatch)`
   → `on_event_batch`（1000 条 `TextDelta`：逐条 post 14.0 ms vs 攒批 1.7 ms，**差 8.4×**——
@@ -91,7 +92,7 @@ M7 要补的是它没定的三件事：
 - **守卫**：两条前端守卫改为按 glob 纳入 `app/tui/**`（`_frontend_renderer_files()`），
   条数不变（31）；守卫按源码文本查 `FileSessionLog`，连 TUI 文档字符串里的提法都会被抓到——
   TUI 源码里不能出现这个字面量；
-- **测试**：`tests/test_m7_tui_skeleton.py`（20 用例）：1000 条增量不丢不乱序且按批投递、
+- **测试**：`tests/test_m7_tui_skeleton.py`（24 用例）：1000 条增量不丢不乱序且按批投递、
   跨线程 emit、审批 FIFO / 取消摘除 / 退出拒绝、审批等待期间泵照常、挂载时快照重放、
   按 `agent_id` 分流、真实 `run_agent` 的 Ctrl-C 协作取消与两态退出、无 TTY 出路、守卫覆盖。
   测试同步原语用计数 + `asyncio.Event`（`MeteorApp.wait_handled` / `wait_for_event_type`），
@@ -149,7 +150,8 @@ M7 要补的是它没定的三件事：
 - `ReplRenderer` 搬到 `app/stream_render.py`（`StreamRenderer`），`-p` 单次非 JSON 模式仍用它；
   `TerminalApprover` 保留（`-p` 模式用）；前端守卫的文件列表 = `json_mode` + `stream_render` + `app/tui/**`；
 - 测试：`tests/test_m7_tui_commands.py`（26 用例，含真实 HTTP 假模型端到端）；REPL 侧被删用例与
-  TUI 侧等价用例的对照表见 `notes/m7/step-12-repl-retirement.md`。
+  REPL 侧被删用例的对照表随 `notes/m7/` 删除——TUI 侧等价用例在
+  `tests/test_m7_tui_commands.py` 与 `tests/test_m7_tui_pty.py`。
 - **对照检查补修（2026-12-28）**：
   - **提交时机**：`enter` 绑定在按键冒泡到屏幕之后才触发，一次读入的多行会被拼成一行
     （`/snapshot/exit`）——输入框自己拦下回车并在 `_on_key` 里提交（先清空再发 `Submitted`），

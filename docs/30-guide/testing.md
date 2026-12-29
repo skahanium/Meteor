@@ -214,6 +214,134 @@ environment 段），ADR 里的表格用默认根 `/tmp/meteor-m7-delegation` �
 是循环论证。实验数字与结论见
 [ADR-0023](../20-design/decisions/0023-agent-tree-and-delegation.md) 的「实验回答了什么」。
 
+## M7 四张矩阵（委派 / 写隔离 / 审批 / 取消）
+
+M7 的四张行为矩阵：**每格一个独立用例**——同一张矩阵内不重复用同一个用例；跨矩阵可以复用
+（同一个用例同时是两条不同性质的证据，例如"委派中父取消"既属委派矩阵也属取消矩阵）。
+`tests/test_m7_matrices.py` 会**解析本节表格**并逐条核对：四张矩阵都在、每格都有用例、
+同一矩阵内用例不重复、每个用例在对应测试文件里**真实存在**（AST 核对类名与函数名）——
+矩阵与代码漂移时测试会变红（与"守卫条数与文档一致"同类）。
+
+### 矩阵一 · 委派（delegate）
+
+| # | 单元格 | 期望 | 用例 |
+|---|---|---|---|
+| D1 | 不给 `boundary`（默认档） | 子写主工作区被拒、只写自己的私有目录（**读工作区零打扰那一半见 W11**） | `tests/test_m7_delegate.py::TestBoundaryAndDepth::test_default_child_boundary_is_write_isolated` |
+| D2 | 显式更宽的档位 | 拒绝并给可读原因，不派子 | `tests/test_m7_delegate.py::TestBoundaryAndDepth::test_wider_mode_is_rejected` |
+| D3 | 显式更宽的工作区 | 同上 | `tests/test_m7_delegate.py::TestBoundaryAndDepth::test_wider_workspace_is_rejected` |
+| D4 | 显式更宽的主机白名单 | 同上 | `tests/test_m7_delegate.py::TestBoundaryAndDepth::test_wider_hosts_are_rejected` |
+| D5 | 深度额度用尽 | `DepthLimitError`，父拿到可读错误 | `tests/test_m7_delegate.py::TestBoundaryAndDepth::test_depth_limit_is_enforced_by_delegate` |
+| D6 | 真实端到端（父委派 → 子跑完） | 父拿到 `result` / `evidence` / `changes` 三段 | `tests/test_m7_delegate.py::TestDelegateEndToEnd::test_parent_delegates_and_receives_three_part_return` |
+| D7 | 子写了文件 | 改动清单出现在回传里 | `tests/test_m7_delegate.py::TestDelegateEndToEnd::test_child_changes_are_listed_in_return` |
+| D8 | 子返回进父 inbox | 已是 `delegate` 工具结果时不重复插消息 | `tests/test_m7_delegate.py::TestDelegateEndToEnd::test_child_return_is_delivered_to_parent_inbox_without_duplicate_message` |
+| D9 | 嵌套委派（子再派孙） | 孙的改动浮到父的回传 | `tests/test_m7_delegate.py::TestNestedDelegation::test_grandchild_changes_surface_in_parent_return` |
+| D10 | 并行委派两个子 | 互不污染 | `tests/test_m7_delegate.py::TestParallelDelegation::test_two_parallel_delegations_do_not_pollute_each_other` |
+| D11 | 子模型失败 | 父拿到错误回传、循环继续 | `tests/test_m7_delegate.py::TestErrorPaths::test_child_model_failure_returns_error_but_parent_continues` |
+| D12 | 缺 `task` 参数 | schema 拦下 | `tests/test_m7_delegate.py::TestErrorPaths::test_missing_task_is_rejected_by_schema` |
+| D13 | 父在子运行中取消 | 子停并被回收 | `tests/test_m7_delegate.py::TestCancelAndModelStack::test_parent_cancel_stops_running_child_and_reaps_it` |
+| D14 | 空回传 | 三段恒存在（"（无）"/"（无改动）"） | `tests/test_m7_delegate.py::TestReturnFormat::test_three_sections_always_present_even_when_empty` |
+| D15 | 依据很多 | 去重且受 12 条上限约束 | `tests/test_m7_delegate.py::TestReturnFormat::test_evidence_is_deduplicated_and_bounded` |
+| D16 | 工具说明书 | 写明"什么时候不该用" | `tests/test_m7_delegate.py::TestDescriptionAndRegistry::test_description_discourages_misuse` |
+| D17 | 工具表顺序 | `delegate` 追加在内置原语之后（不抖前缀） | `tests/test_m7_delegate.py::TestDescriptionAndRegistry::test_delegate_is_appended_after_builtins_in_stable_order` |
+
+### 矩阵二 · 写隔离（默认档私有目录 + 工程档 worktree）
+
+| # | 单元格 | 期望 | 用例 |
+|---|---|---|---|
+| W1 | 私有目录创建 | `0o700` | `tests/test_m7_write_isolation_private.py::TestPrivateDirLifecycle::test_prepare_creates_private_directory_with_0o700_permissions` |
+| W2 | 非法 agent id（`..` / 分隔符 / 空串） | 拒绝 | `tests/test_m7_write_isolation_private.py::TestPrivateDirLifecycle::test_prepare_rejects_unsafe_ids` |
+| W3 | 同名残留目录 | 派生前清掉，不混进本轮清单 | `tests/test_m7_write_isolation_private.py::TestPrivateDirLifecycle::test_prepare_clears_same_name_residual_directory` |
+| W4 | 容器被符号链接占用 | 拒绝（不把写隔离目录指到工作区外） | `tests/test_m7_write_isolation_private.py::TestPrivateDirLifecycle::test_prepare_refuses_symlinked_container` |
+| W5 | 清单扫描 | 相对路径；符号链接文件 / 目录不进 | `tests/test_m7_write_isolation_private.py::TestPrivateDirLifecycle::test_scan_returns_workspace_relative_files_and_ignores_symlinks` |
+| W6 | 清单扫描 | 缓存 / 元数据目录不进（M7-16 补） | `tests/test_m7_write_isolation_private.py::TestPrivateDirLifecycle::test_scan_excludes_cache_and_metadata_dirs` |
+| W7 | 两档排除口径 | 默认档排除名单 = 工程档 − `.meteor`（元测试） | `tests/test_m7_write_isolation_private.py::TestPrivateDirLifecycle::test_excluded_names_match_the_worktree_tier` |
+| W8 | 写私有目录 | allow | `tests/test_m7_write_isolation_private.py::TestEngineWriteIsolation::test_write_inside_private_dir_is_allowed` |
+| W9 | 写主工作区 | deny（`workspace-write` 与 `danger-full-access` 都拦） | `tests/test_m7_write_isolation_private.py::TestEngineWriteIsolation::test_write_to_main_workspace_is_denied` |
+| W10 | 规则 allow | 救不回写隔离 | `tests/test_m7_write_isolation_private.py::TestEngineWriteIsolation::test_write_rule_allow_cannot_bypass_write_isolation` |
+| W11 | 读主工作区 | 零打扰（不 ask） | `tests/test_m7_write_isolation_private.py::TestEngineWriteIsolation::test_read_main_workspace_is_allowed_without_approval` |
+| W12 | 写隔离下的 `bash` | 无第 2 级沙箱 ask、有则 OS 强制 | `tests/test_m7_write_isolation_private.py::TestEngineWriteIsolation::test_bash_is_ask_when_os_sandbox_not_enforced_and_allow_when_enforced` |
+| W13 | 沙箱策略 | 可写根只含私有目录 | `tests/test_m7_write_isolation_private.py::TestSandboxPolicyWriteIsolation::test_policy_writable_roots_only_contain_private_dir` |
+| W14 | 会话关闭 | 清理已登记目录与空容器 | `tests/test_m7_write_isolation_private.py::TestSessionCleanupPolicy::test_session_close_cleans_private_dirs_and_containers` |
+| W15 | 异常中断的孤儿目录 | 会话关闭时一并回收 | `tests/test_m7_write_isolation_private.py::TestSessionCleanupPolicy::test_session_close_cleans_orphan_private_dirs_from_abnormal_session` |
+| W16 | 端到端 | 子写不了主工作区、父能写 | `tests/test_m7_write_isolation_private.py::TestDelegateWriteIsolationE2E::test_child_cannot_write_main_workspace_but_parent_can` |
+| W17 | 端到端 | 回传 `changes` 与私有目录逐条一致 | `tests/test_m7_write_isolation_private.py::TestDelegateWriteIsolationE2E::test_returned_changes_match_private_dir_files_item_by_item` |
+| W18 | 端到端 | 父合并产物后主工作区才变 | `tests/test_m7_write_isolation_private.py::TestDelegateWriteIsolationE2E::test_main_workspace_changes_only_after_parent_merges_artifact` |
+| W19 | 工程档创建 | 基于 `HEAD`、分支 `meteor/<id>`、`.meteor` 被忽略 | `tests/test_m7_write_isolation_worktree.py::TestWorktreeCreate::test_create_uses_head_branch_and_ignores_meteor` |
+| W20 | 主工作区有未提交改动（`create_worktree` 层） | 按 D8 **拒绝创建**：不自动 stash、不留 worktree 与分支 | `tests/test_m7_write_isolation_worktree.py::TestWorktreeCreate::test_create_refuses_when_main_workspace_has_uncommitted_changes` |
+| W21 | 主工作区脏 | 按 D8 拒绝并给可读原因、不留残留 | `tests/test_m7_write_isolation_worktree.py::TestInheritedWorktree::test_dirty_workspace_rejects_spawn_with_readable_reason_and_no_leftovers` |
+| W22 | 非 Git 仓库 | 降级默认档 + 事件告知父 | `tests/test_m7_write_isolation_worktree.py::TestInheritedWorktree::test_non_git_workspace_degrades_to_private_dir_and_notifies_via_event` |
+| W23 | 零 commit 仓库 | 同上 | `tests/test_m7_write_isolation_worktree.py::TestInheritedWorktree::test_zero_commit_repo_degrades_and_notifies` |
+| W24 | 工程档改动清单 | `M/A/D` 摘要且排除缓存 | `tests/test_m7_write_isolation_worktree.py::TestWorktreeChanges::test_changes_include_modified_added_deleted_and_exclude_cache` |
+| W25 | 合并 | 文本 / 新增 / 删除 / 二进制无损，合并后清理 | `tests/test_m7_write_isolation_worktree.py::TestWorktreeMerge::test_merge_applies_text_new_delete_and_binary_then_cleans` |
+| W26 | 合并冲突 | 原子失败、不覆盖主工作区、保留 worktree | `tests/test_m7_write_isolation_worktree.py::TestWorktreeMerge::test_merge_conflict_fails_atomically_and_keeps_main_and_worktree` |
+| W27 | 子自己 commit | 合并时被拒 | `tests/test_m7_write_isolation_worktree.py::TestWorktreeMerge::test_child_commit_is_rejected_by_merge` |
+| W28 | 只读父在 `delegate` 里申请工程档 | 拒绝并给可读原因（工程档要写 worktree，只读边界不能放宽） | `tests/test_m7_write_isolation_worktree.py::TestWorktreeEndToEnd::test_read_only_engineering_request_is_rejected_with_readable_reason` |
+| W29 | 工程档子派孙 | 只能派只读孙 | `tests/test_m7_write_isolation_worktree.py::TestInheritedWorktree::test_engineering_child_can_only_delegate_read_only_grandchildren` |
+| W30 | 父异常退出 | 孤儿 worktree 被回收 | `tests/test_m7_write_isolation_worktree.py::TestWorktreeCleanup::test_orphan_recovery_after_parent_abnormal_exit_leaves_no_orphans` |
+| W31 | 会话关闭 | worktree 与分支清干净 | `tests/test_m7_write_isolation_worktree.py::TestWorktreeCleanup::test_session_close_cleans_worktrees_and_notifies_nothing_left` |
+| W32 | 端到端 | 子改码自测通过、父显式合并后落地 | `tests/test_m7_write_isolation_worktree.py::TestWorktreeEndToEnd::test_child_modifies_code_runs_tests_and_parent_merges_explicitly` |
+| W33 | Seatbelt 下子 `bash` | 只写 worktree、写不了主工作区 | `tests/test_m7_write_isolation_worktree.py::TestWorktreeUnderSeatbelt::test_child_bash_writes_inside_worktree_but_not_main_workspace` |
+| W34 | 继承层直接派生「只读 + 工程档」子规格 | **不拒绝也不建 worktree**：子保持 `read-only`、`write_root is None`、无 `meteor/<id>` 分支 | `tests/test_m7_write_isolation_worktree.py::TestInheritedWorktree::test_read_only_child_skips_worktree_and_stays_read_only` |
+
+### 矩阵三 · 审批（approval）
+
+| # | 单元格 | 期望 | 用例 |
+|---|---|---|---|
+| A1 | 批准一个路径 | 第二个路径要重新批 | `tests/test_approval.py::TestApproveConcreteValues::test_second_path_needs_fresh_approval` |
+| A2 | 批准一个文件 | 不等于批准它的目录 | `tests/test_m6_grants_sandbox.py::TestApproveIsAValueNotARule::test_approving_one_file_does_not_approve_its_directory` |
+| A3 | 批准请求外的目标 | 拒绝 | `tests/test_approval.py::TestApproveConcreteValues::test_approving_outside_request_is_rejected` |
+| A4 | 重试同一调用 | 重新问 | `tests/test_approval.py::TestApproveConcreteValues::test_retry_of_same_call_asks_again` |
+| A5 | grant | 不进上下文 | `tests/test_approval.py::TestApproveConcreteValues::test_grants_do_not_leak_into_context` |
+| A6 | 没有审批器 | 一律拒绝（fail-closed） | `tests/test_approval.py::TestFailClosed::test_no_approver_denies` |
+| A7 | 审批器抛异常 | 拒绝 | `tests/test_approval.py::TestFailClosed::test_approver_exception_denies` |
+| A8 | 审批器返回垃圾 | 拒绝 | `tests/test_approval.py::TestFailClosed::test_garbage_response_denies` |
+| A9 | 用户拒绝 | 提示只说"这一次" | `tests/test_approval.py::TestFailClosed::test_user_rejection_says_only_this_time` |
+| A10 | 审批等待 | 不受判定超时影响 | `tests/test_approval.py::TestFailClosed::test_approval_is_not_subject_to_decision_timeout` |
+| A11 | 并行 ask | 被一把锁串行 | `tests/test_approval.py::TestSerialization::test_parallel_asks_are_serialized_by_lock` |
+| A12 | 审批请求内容 | 带规范化后的具体目标 | `tests/test_approval.py::TestRequestContent::test_request_carries_concrete_normalized_targets` |
+| A13 | `read-only` 下的写 | deny 而不是 ask | `tests/test_approval.py::TestRequestContent::test_read_only_write_is_denied_not_asked` |
+| A14 | 宪法层目标 | 不问人直接 deny | `tests/test_bash_grants.py::TestGrantPaths::test_constitutional_grant_is_denied_without_asking` |
+| A15 | 宪法层 + 规则 allow | 仍然 deny | `tests/test_permission_engine.py::TestEngineConstitutional::test_constitutional_deny_survives_allow_rule` |
+| A16 | 只读根（技能目录）写 | 所有档位都 deny | `tests/test_m6_skills.py::TestSkillsAreNotWritable::test_engine_denies_writes_to_readonly_roots_in_every_mode` |
+| A17 | 无人值守 `DenyAllApprover` | `ask` 立即返回拒绝（`approved=False`、`targets=()`、`approver="deny-all"`） | `tests/test_approval.py::TestProtocol::test_deny_all_returns_rejection_immediately` |
+| A18 | 队列式审批器（跨智能体） | FIFO | `tests/test_m7_tui_skeleton.py::TestQueueApprover::test_concurrent_asks_are_answered_fifo` |
+| A19 | 队列里已取消的等待者 | 被摘除 | `tests/test_m7_tui_skeleton.py::TestQueueApprover::test_cancelled_waiter_is_removed_from_queue` |
+| A20 | resolve 的目标越界 | 按拒绝收尾（fail-closed） | `tests/test_m7_tui_skeleton.py::TestQueueApprover::test_targets_outside_the_request_deny_instead_of_approving_nothing` |
+| A21 | 队头已取消 | 跳过它 | `tests/test_m7_tui_skeleton.py::TestQueueApprover::test_resolve_skips_a_cancelled_head` |
+| A22 | 退出 TUI | 拒绝所有待批准 | `tests/test_m7_tui_skeleton.py::TestMeteorApp::test_quit_denies_pending_approvals` |
+| A23 | 等批准期间 | 别的智能体照常推进 | `tests/test_m7_tui_panels.py::TestApprovalQueue::test_waiting_approval_is_shown_and_does_not_block_other_agents` |
+| A24 | 拒绝 | 记账并继续本轮 | `tests/test_m7_tui_panels.py::TestApprovalQueue::test_denied_approval_is_recorded_and_turn_continues` |
+| A25 | 跨智能体审批 | 共享一把锁（峰值为 1） | `tests/test_m7_tui_panels.py::TestApprovalQueue::test_shared_approval_lock_serializes_asks_across_agents` |
+| A26 | 审批事件 | 异常也要 resolve（不留悬挂） | `tests/test_approval.py::TestApprovalEvents::test_approver_exception_still_resolves_the_request` |
+
+### 矩阵四 · 取消（cancel）
+
+| # | 单元格 | 期望 | 用例 |
+|---|---|---|---|
+| C1 | 父取消 | 级联到子 | `tests/test_m7_agent_tree.py::TestCancelAlongTree::test_parent_cancel_cascades_to_child` |
+| C2 | 子取消 | 不影响父 | `tests/test_m7_agent_tree.py::TestCancelAlongTree::test_child_cancel_does_not_affect_parent` |
+| C3 | 父取消（`run_agent` 内） | 子被回收 | `tests/test_m7_agent_tree.py::TestCancelAlongTree::test_parent_cancel_reaps_children_on_run_agent` |
+| C4 | 父换新令牌 | 仍然回收子 | `tests/test_m7_agent_tree.py::TestCancelAlongTree::test_replace_cancel_still_reaps_children_on_new_token` |
+| C5 | 父抛未捕获异常 | 子被回收 | `tests/test_m7_agent_tree.py::TestCancelAlongTree::test_uncaught_exception_reaps_children` |
+| C6 | 子运行中取消 | 只停子 | `tests/test_m7_agent_tree.py::TestRunAgentEndToEnd::test_child_cancel_mid_run_stops_child_only` |
+| C7 | `discard_subtree` | 取消令牌 | `tests/test_m7_agent_tree.py::TestFinishAndEvents::test_discard_subtree_cancels_tokens` |
+| C8 | `discard_subtree` | 先收叶子再收父 | `tests/test_m7_agent_tree.py::TestFinishAndEvents::test_discard_subtree_finishes_leaves_first` |
+| C9 | 父 run 出错 | 子树结束且不留悬空 `tool_call_id` | `tests/test_m7_inheritance.py::TestCancelCascade::test_parent_run_error_ends_subtree_without_dangling_tool_call` |
+| C10 | 父异常结束 | 丢弃子树 | `tests/test_m7_inheritance.py::TestCancelCascade::test_parent_abnormal_end_discards_subtree` |
+| C11 | 树级预算触顶 | 取消整棵树 | `tests/test_m7_inheritance.py::TestTreeBudget::test_tree_budget_exhaustion_stops_whole_tree` |
+| C12 | 委派中父取消 | 子停并回收（与 D13 同一用例，跨矩阵复用） | `tests/test_m7_delegate.py::TestCancelAndModelStack::test_parent_cancel_stops_running_child_and_reaps_it` |
+| C13 | inbox 已取消 | 不消费、不写事件 | `tests/test_m7_inbox.py::TestInboxAndDrain::test_drain_does_not_consume_when_cancelled` |
+| C14 | 轮次中途取消 + 排队的转向 | 取消优先 | `tests/test_m7_inbox.py::TestSteeringEndToEnd::test_cancel_wins_over_queued_steering_mid_turn` |
+| C15 | TUI 第一次 Ctrl-C | 协作取消；第二次强制 | `tests/test_m7_tui_commands.py::TestTwoStateCtrlC::test_first_ctrl_c_cancels_then_second_forces` |
+| C16 | 模型听话 | 协作取消就够 | `tests/test_m7_tui_commands.py::TestTwoStateCtrlC::test_cooperative_cancel_is_enough_when_model_listens` |
+| C17 | 输入态 Ctrl-C | 清空输入不退出 | `tests/test_m7_tui_commands.py::TestTwoStateCtrlC::test_ctrl_c_in_input_state_clears_input_and_does_not_exit` |
+| C18 | 运行中退出 | 不留悬空 `tool_call_id` | `tests/test_m7_tui_commands.py::TestTwoStateCtrlC::test_quit_during_turn_leaves_no_dangling_tool_call` |
+| C19 | SIGTERM | 协作取消 | `tests/test_m7_tui_skeleton.py::TestCtrlC::test_sigterm_cancels_a_tui_turn_cooperatively` |
+| C20 | TUI 信号处理器 | 不装 SIGINT、只装 SIGTERM | `tests/test_m7_tui_skeleton.py::TestCtrlC::test_tui_installer_skips_sigint_but_keeps_sigterm` |
+| C21 | 审批等待中取消 | 记 cancelled resolution | `tests/test_approval.py::TestApprovalEvents::test_cancel_during_approval_records_cancelled_resolution` |
+| C22 | 等审批锁期间取消 | 协作、不留孤儿 | `tests/test_approval.py::TestApprovalEvents::test_cancel_while_waiting_for_the_lock_is_cooperative_and_leaves_no_orphan` |
+| C23 | 退避期间取消 | 不重试也不降级 | `tests/test_m5_fault_injection.py::TestCancelRacesRetry::test_cancel_during_backoff_neither_retries_nor_falls_back` |
+
 ## 跑沙箱逃逸矩阵（M6-4）
 
 逃逸矩阵**跑在真实 `sandbox-exec` 上**，不是 mock——它把"拦得住"从一句结论变成可回归的断言：
@@ -407,6 +535,8 @@ tree.child("a1", parent="a")                   # parent_id="a"，max_depth=1
 | `tests/test_m7_self_built_tools_l2.py` | M7-13 自造工具 L2：注册表 `remove` / `copy`（移除保序、副本互不影响）、注册期校验（名字形状 / 重名 / 会话内重名 / 不支持的 Schema 关键字 / 未声明占位符 / 非 object Schema / 空说明书 / 上限 20）、两条反向用例（注册不执行命令、多塞 `python` 字段被参数校验挡下）、命令模板渲染（值经 shell 引用、注入不成第二条命令、单花括号字面量、缺省参数空串、非标量可读报错）、作用域沿树（后代可见、兄弟与父不可见）、淘汰（连续 6 轮在 turn 边界摘除 + 事件 + 顺序稳定 + 用过不摘 + 沿子树摘除）、真实 `run_agent` 端到端（注册后的下一次请求就带上新工具并真的执行）、同一条管道（判定 `action=exec`、副作用 `process_spawn`、参数校验拦截）、恢复 / 分叉不带回自造工具；审查后补的回归用例：冻结名单不挡自造工具（真实 `spawn_inherited_child` 端到端）、引号内占位符拒绝与 `$(...)` 反向用例、注册不记副作用、记账看到渲染后的命令、后代同名工具冲突、摘除按对象身份、重建的树共用注册表（wiring 能传播）而作用域仍成立、闸门型钩子仍能拒绝、输出照常截断、取消令牌在执行前拦下 |
 | `tests/test_m7_isolation_level3.py` | M7-14 拦截第 3 级**接口**：`SandboxLevel` 含 3、既有提供者级别不变；`probe_isolation`（无候选 / 检测到候选只报告不启用 / `which` 抛异常 / 候选表坏掉都不抛）；降级链 3 → 2 → 1 逐级用例（含提供者不可用、自检炸了、级别不是 3 的提供者都不掀翻启动）；降级留痕（第 1 级照旧、要求第 3 级而拿不到记 `level=2`、第 3 级可用与默认第 2 级都不记）；`readonly_enforced` 在第 3 级与第 2 级一致为真、降级与未接线都为假（降级绝不放宽判定）；横幅如实说明第 3 级尚未实装 / 候选后端点名 / 第 3 级生效文案；`apply_sandbox` 与 `bash` 对第 3 级提供者零特殊分支（包装接缝 + 越界提示照常）、真实 `run_agent` 端到端（接上第 3 级提供者跑一轮 bash，日志可校验、不记降级）；审查后补的回归用例：`KeyboardInterrupt` 照常透传、提供者 `level` / `describe()` 抛异常只降级不掀翻、候选文案随注入的候选表渲染、`wire_sandbox(status, require_isolation=True)` 不再静默忽略、3→1 留痕与 3→2 不放宽判定、未探测与未接线两种文案分得清、`bash` 提示不谎报 Seatbelt |
 | `tests/test_m7_delegation_experiment.py` | M7-15 委派成本实验的契约：四格接线（A/B 真的委派、C/D 真的直做；A/D 三段、B/C 只结果）、每个任务都真的派生（`reader` / `fixer` / `worker-a` + `worker-b`）、T2 改动清单非空（子写私有目录、父写工作区）与依据里有退出码 0 的 bash、上下文隔离成立（父末次请求 3 条 vs 直做 11 条；**直做格的 `isolation_ok` 是 `None`**）、每格独立目录、同一格重跑逐字段相同（含并行委派与 D 格干跑）、"先跑 B 再跑 A"与"只跑 A"同数（缓存不跨格泄漏）、同根重跑无残留、**结论方向**（父输入更小、树总量更大、未命中相对多付更多、三段 < 20%）、**守卫不是死代码**（没真委派 / 改动清单为空 / 子内容泄漏都记 ⚠，CLI 返回 1）、未知格与未知任务给可读错误、B 格临时替换的 `format_return` 跑完原样恢复、`--cell` / `--task` / `--all` / `--json` 与未知格被拒 |
+| `tests/test_m7_matrices.py` | M7-16 四张矩阵的元测试：解析 `docs/30-guide/testing.md` 的「M7 四张矩阵」表格，核对四张矩阵都在、每张至少 10 格、每格都写了场景与期望、格子编号不重复、**同一矩阵内用例不重复**（跨矩阵允许复用）、每个用例在对应测试文件里真实存在（AST 核对类名与函数名，不导入测试模块）、每张矩阵至少覆盖一条跨智能体 / 队列格子 |
+| `tests/test_m7_review_fixes.py` | **M7-16 收尾审视**（只装这一轮新发现的）：事件字典逐个核对 `types.py` 的 `event_type` 都在 `events.md` 里（收尾时漏了 `worktree`）、四篇 M7 ADR 都是「已定稿」且 `decisions/README.md` 的状态列与文件头逐篇一致、七篇被 M7 修订的 ADR 标题下有修订留痕、原理 09 已定稿且 concepts README 无草稿注记、调试指南有委派 / L2 / TUI 三节、配置项参考写明「M7 没有新增配置项」、测试指南有四张矩阵、设计总览的目录树含 M7 模块、docs 里没有指向已删除 `notes/m7/` 的链接 |
 | `tests/test_m6_skills.py` | M6-8 技能：格式逐项报错（缺验证一节 / 缺 summary / 头没闭合 / 大小写重名）、目录必须在工作区外（含符号链接与大小写变体）与 `0o700`、索引段**抓包确认**进请求且不含全文、`load_skill` 在真实 `run_agent` 里返回全文并可被标记 / 清扫、不可写三条路（`write_file` / `edit_file` / `bash`，其中 `bash` 那格用 `/tmp` 下的技能目录——pytest 的 `tmp_path` 在可写临时根里会假通过）、**装载之后目录被换成指向工作区的符号链接 / 权限被放宽，运行时仍要拦住**、`[skills]` 配置解析、恢复 / 分叉索引一致、装载失败退出码 2 |
 
 ## 前端监听器崩溃不会影响核心

@@ -34,7 +34,7 @@
     <rect x="40" y="444" width="820" height="64" rx="8" fill="#ddf4ff" stroke="#54aeff" stroke-width="1.5"/>
     <text x="60" y="470" font-size="14" font-weight="600" fill="#0969da">② 判定 · 审批 · 沙箱</text>
     <text x="250" y="470" font-size="12.5" fill="#1f2328">对每次操作给结论；沙箱让越界在操作系统层面做不到</text>
-    <text x="60" y="494" font-size="12" fill="#57606a">拦得住越界 · 拦不住边界内做错事、配置错误、内核漏洞 · 第 2 级目前只在 macOS Seatbelt 上实装，其余平台自动降级</text>
+    <text x="60" y="494" font-size="12" fill="#57606a">拦得住越界 · 拦不住边界内做错事、配置错误、内核漏洞 · 第 2 级只在 macOS Seatbelt 上实装，其余平台自动降级；第 3 级只留接口、未实装</text>
 
     <rect x="40" y="520" width="820" height="64" rx="8" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1.5"/>
     <text x="60" y="546" font-size="14" font-weight="600" fill="#57606a">③ 恢复</text>

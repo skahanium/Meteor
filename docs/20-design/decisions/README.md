@@ -62,7 +62,7 @@ ADR 是一篇短文档，记录一个**长期影响代码结构的决定**：
 | [0007](0007-sandbox-stages.md) | 拦截按"谁来强制"分三级，workspace-write 为默认 | 已定稿 |
 | [0008](0008-log-is-source-of-truth.md) | 日志是唯一事实来源，上下文是投影（含格式版本、类型标签、恢复校验） | 已定稿 |
 | [0009](0009-docs-first.md) | 文档驱动开发 | 已定稿 |
-| [0011](0011-frontend-architecture.md) | 前端架构：核心只发事件，REPL 先行、TUI 后补 | 已定稿 |
+| [0011](0011-frontend-architecture.md) | 前端架构：核心只发事件（TUI 为默认前端，REPL 已于 M7-12 退役） | 已定稿 |
 | [0014](0014-context-edit-scheduling.md) | 上下文清理：标记分层、清扫时机与由谁做（**交给模型**，2026-12-24 复盘修订实验证据） | 已定稿 |
 | [0016](0016-core-tool-surface.md) | 核心工具面：最小结构化原语 + Shell 逃生舱 | 已定稿 |
 | [0017](0017-session-storage-and-fork.md) | 会话日志存放位置（工作区之外）与分叉语义（复制前缀） | 已定稿 |
@@ -71,10 +71,10 @@ ADR 是一篇短文档，记录一个**长期影响代码结构的决定**：
 | [0020](0020-snapshot-and-undo.md) | 写前快照与撤销（单文件快照、宪法层、只追加 `UndoEvent`） | 已定稿 |
 | [0021](0021-extension-points.md) | 扩展点：hooks、skills 与 MCP 的边界与失败语义（只能加严、失效即拒绝、显式注册、默认 opaque） | 已定稿 |
 | [0022](0022-sandbox-level-2.md) | 第 2 级沙箱：`SandboxProvider`、Seatbelt、降级语义与 `read-only` 变更 | 已定稿 |
-| [0023](0023-agent-tree-and-delegation.md) | 智能体树、委派、回传格式与 inbox（子边界永不更宽、树级预算、回传三段） | 草稿 |
+| [0023](0023-agent-tree-and-delegation.md) | 智能体树、委派、回传格式与 inbox（子边界永不更宽、树级预算、回传三段、M7-15 实验结论） | 已定稿 |
 | [0024](0024-write-isolation.md) | 两档写隔离：私有目录与 git worktree（父是唯一写主工作区的角色） | 已定稿 |
-| [0025](0025-tui-frontend.md) | TUI 前端、事件泵与待批准队列（替换 REPL、队列式审批） | 草稿 |
-| [0026](0026-self-built-tools-l2.md) | 自造工具 L2：会话内注册、命令模板、数量上限与淘汰 | 草稿 |
+| [0025](0025-tui-frontend.md) | TUI 前端、事件泵与待批准队列（替换 REPL、队列式审批） | 已定稿 |
+| [0026](0026-self-built-tools-l2.md) | 自造工具 L2：会话内注册、命令模板、数量上限与淘汰 | 已定稿 |
 
 编号 0010、0012、0013、0015 曾存在，后被并入其他文档（0010→0003，
 0012 和 0015→0004，0013→0006）。**编号不复用。**

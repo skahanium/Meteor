@@ -51,6 +51,7 @@
 | `McpToolCallEvent` | `mcp_tool_call` | 见下 | MCP 工具适配（M6-12） | **否** |
 | `AgentSpawnedEvent` | `agent_spawned` | 见下 | 树（M7-3） | **否** |
 | `AgentFinishedEvent` | `agent_finished` | 见下 | 树（M7-3） | **否** |
+| `WorktreeEvent` | `worktree` | 见下 | 工程档写隔离（M7-8） | **否** |
 | `ToolRegisteredEvent` | `tool_registered` | 见下 | 自造工具 L2（M7-13） | **否** |
 | `ToolRemovedEvent` | `tool_removed` | 见下 | 自造工具 L2（M7-13） | **否** |
 
@@ -241,6 +242,10 @@
 上下文里还留着"我写过这个文件"的工具结果——不告诉它，它就会基于已经不存在的文件内容
 继续工作。提示追加在末尾，前面的消息仍是"旧（前缀）"，不打掉前缀缓存。
 
+| 字段 | 类型 | 含义 |
+|---|---|---|
+| `message` | `Message` | harness 以第三个身份对模型说的话（压缩提示、活锁提示、撤销提示） |
+
 ### `UndoEvent`（M5-10）
 
 一次撤销操作的记账。**只追加、不改写历史**（原则 4 / ADR-0008）：
@@ -344,6 +349,20 @@
 | 字段 | 类型 | 含义 |
 |---|---|---|
 | `reason` | `str` | 结束原因：`completed` / `cancelled` / `error` |
+
+### `WorktreeEvent`（M7-8）
+
+工程档（git worktree）写隔离的记账事件。**不投影进模型上下文**——模型通过工具结果
+（`delegate` / `merge_worktree`）知道发生了什么；这条事件是给审计与前端看的。
+
+| 字段 | 类型 | 含义 |
+|---|---|---|
+| `action` | `str` | `created`（建了 worktree）/ `degraded`（非 Git / 零 commit 自动降级为默认档）/ `merged`（父显式合并成功）/ `merge_failed`（冲突或失败，主工作区未改）/ `cleaned`（清理 / 放弃） |
+| `child_id` | `str` | 哪个子智能体的 worktree |
+| `path` | `str` | worktree 路径 |
+| `branch` | `str` | 分支名（`meteor/<child_id>`） |
+| `files` | `tuple[str, ...]` | 合并的路径清单（相对工作区） |
+| `reason` | `str` | 可读说明（降级 / 失败原因） |
 
 ### `ToolRegisteredEvent`（M7-13）
 

@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 840" width="880" height="840" role="img" aria-labelledby="t d">
   <title id="t">run_agent 循环</title>
-  <desc id="d">一个智能体的主循环：取消检查、预算检查、从日志投影请求、流式调模型并先记账、判断是否被截断、判断是否有工具调用、并行执行工具并按原序落账、取消收尾，然后回到开头。有三个出口：被取消、预算耗尽、模型不再调工具；被截断时整批工具标记失败后进入下一轮；纯文本截断也不当作正常结束。</desc>
+  <desc id="d">一个智能体的主循环：取消检查、预算检查、排空 inbox（M7-6 的 drain_steering：转向消息与子智能体返回落进当前这一轮）、从日志投影请求、流式调模型并先记账、判断是否被截断、判断是否有工具调用、并行执行工具并按原序落账、取消收尾，然后回到开头。有三个出口：被取消、预算耗尽、模型不再调工具（且 inbox 没有待处理消息，M7-6 的 has_pending）；被截断时整批工具标记失败后进入下一轮；纯文本截断也不当作正常结束。</desc>
   <defs>
     <marker id="dn" viewBox="0 0 10 10" refX="5" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0 L10 5 L0 10z" fill="#57606a"/></marker>
     <marker id="up" viewBox="0 0 10 10" refX="5" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0 L10 5 L0 10z" fill="#1a7f37"/></marker>

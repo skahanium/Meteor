@@ -14,7 +14,7 @@
 | M4 | 上下文装配 + 压缩 | **已完成**（2026-12-23；2026-12-24 复盘收口） |
 | M5 | 可靠性：重试、预算、中断、截断保护、可逆性 | **已完成**（2026-12-26；收尾审视修复后收口） |
 | M6 | hooks → skills → MCP；拦截第 2 级（macOS Seatbelt + 降级验证） | **已完成**（2026-12-26；M6-13 收尾审视修复后收口） |
-| M7 | 多智能体完整；自造工具 L2；拦截第 3 级接口 | 未开始 |
+| M7 | 多智能体完整；自造工具 L2；拦截第 3 级接口；前端换 Textual TUI | **已完成**（2026-12-29；M7-16 收尾审视修复后收口） |
 
 ## 每个阶段做什么、学什么
 
@@ -475,8 +475,8 @@ append-only JSONL 落盘（`FileSessionLog`）、会话身份与目录约定、
 自造工具 L2、拦截第 3 级接口。**前端换 Textual TUI**：智能体树、可折叠的子智能体面板、
 待批准队列、预算仪表。
 
-**学到**：智能体作为循环参数（[ADR-0004](20-design/decisions/0004-multi-agent-first-class.md)）；
-上下文隔离的价值。
+**学到**：智能体作为循环的参数（[ADR-0004](20-design/decisions/0004-multi-agent-first-class.md)）；
+上下文隔离的价值——**以及它的代价**：委派省父上下文，不省总量。
 
 **额外要求**：
 
@@ -486,6 +486,128 @@ append-only JSONL 落盘（`FileSessionLog`）、会话身份与目录约定、
 - **回传格式**：结果 + 关键依据 + 改动清单；
 - **委派工具的描述要劝阻滥用**（[ADR-0004](20-design/decisions/0004-multi-agent-first-class.md) 的"委派的成本"）：
   短任务直接做，只有深任务或需要并行时才委派。
+
+**交付**（2026-12-29 完成）：
+
+- **智能体树与生命周期**（`agent/tree.py`）：派生 / 回收 / 深度上限真正生效 / 树级快照
+  （`TreeSnapshot`，不改 `AgentSnapshot` 的单节点语义）/ `AgentSpawnedEvent` / `AgentFinishedEvent`；
+  整棵树共用一个日志，取消走 `parent.cancel.child()`；
+- **边界与预算沿树继承**（`permission/boundary.py` + `PermissionEngine.derive_child` +
+  `agent/inheritance.py`）：子边界 = 父 ∩ 子（**永不更宽**，试图放宽直接拒绝）；
+  树级预算以根为准、触顶取消整棵树；`budget.py` 继续只依赖 `types`；MCP 工具默认不给子；
+- **委派工具与三段回传**（`agent/delegate.py`）：`delegate(spec, task)` 是**第四个核心原语**；
+  回传 `result` / `evidence` / `changes` 缺一不可；工具说明书写明"什么时候不该用"；
+  子 id 确定性分配（重名追加 `-2`）；子返回进父 inbox 且不重复计费；
+- **inbox 与转向**（`agent/steering.py`）：`drain_steering` / `maybe_compact` 外提，
+  循环只留一次调用（`loop.py` 290 行）；
+- **两档写隔离**：默认档私有目录（`0o700`、清单从目录扫描、**缓存目录不进清单**）、
+  工程档 git worktree（父用 `merge_worktree` 显式合并、非 Git / 零 commit 自动降级并告知、
+  孤儿回收）；
+- **恢复与分叉的多智能体正确性**（`agent/recovery.py`）：按血缘重建整棵句柄树并沿父链装配、
+  `validate_log` 四条加强不变量、子树 `ForkPoint`、恢复出的子由父链托管 turn；
+- **TUI 前端**（`app/tui/`，Textual）：事件泵（攒批、跨线程保序）、智能体树 / 可折叠子面板 /
+  待批准队列 / 预算仪表四件套、斜杠命令迁入、两态 Ctrl-C、**REPL 退役**（`prompt-toolkit` 移除）；
+  队列式审批器是 `ask` 协议的第三个实现，跨智能体共享一把审批锁；
+- **自造工具 L2**（`agent/self_built.py`）：元工具 `register_tool`（注册期校验、**注册不执行命令**）、
+  作用域沿树、每会话 20 个、连续 6 轮未调用在拥有者 turn 边界摘除；
+- **拦截第 3 级接口**（`sandbox/isolation.py`）：`SandboxLevel` 加 3、provider 协议与永不抛异常的探测、
+  降级链 3 → 2 → 1、横幅如实写明"尚未实装"——**不实现容器 / 微虚拟机**；
+- **委派成本实验**（`testing/delegation_experiment.py`）：四格 × 三任务、可复跑，
+  结论与推翻条件回写 [ADR-0023](20-design/decisions/0023-agent-tree-and-delegation.md)；
+- **四张行为矩阵**（委派 17 格 / 写隔离 34 格 / 审批 26 格 / 取消 23 格，共 100 格，**每格一个独立用例**）
+  写进[测试指南](30-guide/testing.md)，由 `tests/test_m7_matrices.py` 逐条核对（用例必须真实存在、
+  必须指向 `test_` 函数、同一矩阵内不得两格共用一个用例——参数化别名按同一函数算）；
+  收尾的两套元测试都用**反例自检**过：参数化别名、指向类、删字段表、留痕无日期、目录树删行、
+  docstring 断链、区间与表格不一致——七种漂移都会变红；
+- 2626 个自动化测试（+ 8 个默认跳过的用例，含真实伪终端冒烟），`basedpyright` 0 error / 0 warning，
+  架构守卫 31 条全过，`loop.py` 290 行（红线 300）；
+- 长期文档：原理 09 定稿、ADR-0023 / 0024 / 0025 / 0026 定稿、
+  ADR-0004 / 0005 / 0007 / 0011 / 0016 / 0018 / 0019 修订留痕、事件字典（补 `worktree`）、
+  配置项参考（写明 M7 没有新增键）、调试指南（委派 / L2 / TUI 三节 + 树级预算一行）、
+  测试指南（四张矩阵 + 复跑实验）、设计总览（模块表 / 目录树 / 四张 SVG）、
+  解耦地图（两条新接缝）、术语表（七个新词条）。
+
+**M7 复盘修复**（各步自查轮 + 收尾审视；每条都有回归测试，位置见右列）：
+
+| 问题 | 修复 | 回归测试 |
+|---|---|---|
+| **【M7-13】生产 `delegate` 路径下自造工具被冻结的 `allowed_tools` 挡在请求外**（派生时冻结名单，模型注册的工具永远用不上） | `Tool.runtime_registered` + `narrow` 不按冻结名单过滤；补真实 `spawn_inherited_child` 端到端 | `test_m7_self_built_tools_l2.py` |
+| **【M7-13】命令模板引号内的占位符可注入 `$(...)`** | 注册期拒绝引号内占位符 + 反向用例 | `test_m7_self_built_tools_l2.py` |
+| **【M7-13】元工具伪造 `process_spawn` 副作用**（注册本身不执行命令却记副作用） | `side_effects=False` 如实声明 | `test_m7_self_built_tools_l2.py` |
+| **【M7-13】恢复 / 分叉后 wiring 不再传播；淘汰跨智能体抽走工具；摘除误删同名工具** | 注册表对象共享 + 注册时拆开树外句柄；淘汰只在拥有者 turn 边界、按对象身份移除；注册期报同名冲突 | `test_m7_self_built_tools_l2.py` |
+| **【M7-13】审批 / 钩子 / 记账看不到渲染后的命令** | `Tool.command_of` 给出渲染后的命令 | `test_m7_self_built_tools_l2.py` |
+| **【M7-14】`bash` 越界提示写死"macOS Seatbelt"**（第 3 级时谎报后端） | 按实际级别与后端生成 | `test_m7_isolation_level3.py` |
+| **【M7-14】`require_isolation=True` 被静默忽略；要求第 3 级只拿到第 1 级时事件缺信息；`>= 2` 比较可能抛异常** | 按要求重建状态并留痕；原因同时写明两条；拿不到级别按第 1 级 | `test_m7_isolation_level3.py` |
+| **【M7-10】跨线程 emit 的满批就地投递会排到已排队批次之后**（乱序） | 排进有序队列，由循环线程按序送出 | `test_m7_tui_skeleton.py::TestEventPump` |
+| **【M7-10】队列式审批器可能"批准了空集"**（目标与请求无交集） | fail-closed 按拒绝收尾；跳过已取消的队头 | `test_m7_tui_skeleton.py::TestQueueApprover` |
+| **【M7-10】TUI 装了 SIGINT 处理器**（Ctrl-C 是按键事件，不是信号） | 只装 SIGTERM | `test_m7_tui_skeleton.py::TestCtrlC` |
+| **【M7-11】审批事件成对边界**：等锁期间被取消 / 审批器抛异常时的记账 | 等锁期间取消不记事件；异常记 `approval_resolved(approved=False, approver="error")`；等锁可协作取消 | `test_m7_tui_panels.py`、`test_approval.py::TestApprovalEvents` |
+| **【M7-11】树面板"等待批准"依赖别的批次顺带刷新；预算仪表每次事件都重算；孤儿句柄显示树级上限** | 按审批事件自身的批次刷新；只在账本会变的事件重算；树级上限与判定同口径 | `test_m7_tui_panels.py` |
+| **【M7-12】回车提交时机**：`enter` 绑定在冒泡之后，一次读入的多行被拼成一行（`/snapshot/exit`，`/exit` 失效） | 输入框自己拦回车逐行提交；多行粘贴保留每一行 | `test_m7_tui_commands.py`、`test_m7_tui_pty.py` |
+| **【M7-12】轮次运行中 `/undo` / `/fork` 会改正在跑的状态；命令异常静默失败；切分支后旧批次画到新分支** | 运行中拒绝；错误写进通知区；`epoch` 丢弃旧分支在途批次 + 单调面板 id | `test_m7_tui_commands.py` |
+| **【M7-9】恢复出的非根智能体直接续写时没有祖先 turn 打开**（违反"子 turn 嵌在父 turn 内"） | `tree.open_turn` 补 `host-…` 边界、`cleanup.close_host_turns` 逆序收尾 | `test_m7_recovery_fork.py` |
+| **【M7-9】`parent=` 传入时返回的 `handles` 覆盖调用方已有的句柄表；恢复的子丢了会话预算与父的提示段；`undo_session(agent_id=非根)` 事件缺父指针** | 不覆盖、沿用、带父指针 | `test_m7_recovery_fork.py` |
+| **【M7-15】把模型桩的 usage 标成"实测"**（它本身就是 `estimate_tokens` 算的） | 一律标估算；实测只留给字节数 / 条数 / 次数 | `test_m7_delegation_experiment.py` |
+| **【M7-15】`isolation_ok` 在直做格恒真**（文档还写成"12 格全部成立"） | 直做格记 `None`（不适用）；文档改成"6 个委派格" | `test_m7_delegation_experiment.py` |
+| **【M7-15】结论缺未命中口径；因果归因写成"父侧固定开销重复"；表格换根目录就复现不出来** | 补 `cache_creation` 口径；归因改成"子侧全部输入 − 父侧省下的输入"；表格用默认根并写进抖动源 | `test_m7_delegation_experiment.py` |
+| **【M7-16】事件字典漏了 `worktree`**（M7-8 就有了） | 补总表一行 + 小节；加元测试逐个核对 `event_type` | `test_m7_review_fixes.py::TestEventDictionaryCoversEveryEventType` |
+| **【M7-16】默认档 `scan_private_dir` 把子智能体跑测试留下的 `__pycache__` 算进改动清单**（工程档排除缓存目录，两档口径不一致） | `EXCLUDED_DIR_NAMES` 与工程档对齐；元测试锁住两档口径 | `test_m7_write_isolation_private.py`（含锁两档口径的元测试） |
+| **【M7-16】四篇 ADR 仍标草稿 / 索引状态列漂移 / 原理 09 挂草稿注记 / 三处 ADR 引用会随 `notes/` 删除而断链** | 定稿 + 索引同步 + 去掉指向短期文档的链接 | `test_m7_review_fixes.py` |
+| **【M7-16 复审】矩阵里有三格"声称的期望"与用例不符**：W28 把"放行但不建 worktree"写成"拒绝"、A17 指向只有 `isinstance` 的恒真用例、W20 的期望与断言是两件事 | 拆成 W28（`delegate` 层拒绝）+ W34（继承层不建 worktree、保持只读）；A17 改指真用例；W20 期望改成"脏 → 拒绝创建"；两条误导性用例改名 | `test_m7_matrices.py`（现在还核对"必须指向 `test_` 函数"与参数化归一化） |
+| **【M7-16 复审】未命中区间写成 +51%～+99%，与 ADR 自己的表格（T2 = +101.8%）矛盾**，同一个错数被抄进五篇文档 | 统一改成 +51%～+102%（总量口径 +45%～+69%）；新增"正文区间必须等于表格各行取整后的最小 / 最大值"的元测试 | `test_m7_review_fixes.py::TestDocumentedRangesMatchTheTable` |
+| **【M7-16 复审】四个守卫只核对"存在性"、不核对语义**：事件字典只查 `event_type` 名字（删掉字段表也过）、修订留痕只查 `M7-`（不带日期也过）、断链只扫 `docs/`（docstring 与根 README 漏网）、目录树只查名字在文件里出现过（删掉树里那一行也过） | 四个断言按反例加固，并用反例逐个验证会变红；顺带发现 `HarnessMessageEvent` 一节确实缺 `message` 字段表，已补 | `test_m7_review_fixes.py` |
+
+**必须说清的局限**：
+
+- **委派的收益依赖模型**：较新较强的模型上，多智能体常常打平或输给优化过的单智能体。
+  Meteor 的立场是"提供能力 + 劝阻滥用"，不是"委派一定更好"；
+- **交接税只有框架侧数字**：M7-15 的实验量到"委派把父输入 token 降 34%～56%、整棵树多付
+  +45%～+69%（未命中口径 +51%～+102%）、往返 3 → 5～6 次"（**token 均为估算**：模型桩按前缀模拟
+  + `estimate_tokens`，只用于比较）；**完成率 / 遵循率 / 路由准确率
+  不可测**——用模型桩测"委派有没有用"是循环论证；
+- **依据上限 12 条未校准**：实验里最多 8 条，从没触到上限；
+- **默认档写隔离共享读视图**：子智能体可能读到父智能体正在修改的中间状态；
+- **工程档基于 `HEAD`**：不含主工作区未提交的脏改动（脏时按 D8 拒绝创建）；工程档是**完整检出**——
+  大仓库上每个子智能体一份磁盘与检出时间（不做复用 / 缓存）；
+- **第 3 级未实装**：只留协议、探测与降级；目前没有生产入口会要求第 3 级；
+- **REPL 退役后无 TTY 的出路变窄**：只剩 `-p` 与 `--json`；
+- **L2 的上限 20 与"连续 6 轮"是拍的**；自造工具的效果同样未经真实后端验证；
+- **恢复不重放日志没记的边界细节**：子智能体的预算、工具白名单与只读档位不在日志里，
+  恢复时沿用父的；直接恢复子智能体并显式传判定器时，只有该子树有判定器；
+- **树级预算只能自上而下分配 + 自下而上汇总**，不能共享一个账本；`max_steps` 不参与树级判定；
+- **跨会话委派不做**；TMerge 式的合并重放留待后续；
+- **私有目录按会话保留、异常中断的孤儿由下次会话回收**——不要在同一工作区并发跑多个会话；
+- **真实非 macOS 机器未验证**（第 2 级沙箱与 TUI 都在 macOS 上验的）；
+  真实伪终端冒烟默认跳过（`METEOR_PTY_SMOKE=1` 才跑）。
+
+**它验证了吗**：用假模型 + 真实 CLI + X 光片渲染器跑过**两场真实会话**，另加一次真实伪终端 TUI：
+
+- **委派与三段回传 + 上下文隔离**（`meteor -p … --json` 对 `python -m meteor.testing.fake_model`）：
+  日志里 `agent_spawned(child_id=researcher, depth=1, max_depth=2)`；父拿到的 `delegate` 工具结果是
+  完整三段（`result` / `evidence: read_file notes.md（行 1-5 / 共 5 行）` /
+  `changes: .meteor/agents/researcher/summary.md`）；X 光片显示**父的第二次请求只有 4 条消息**
+  （系统 + 用户 + `delegate` 调用 + 三段回传），子读到的文件正文与 `write_file` 调用**不在**父的请求里；
+  父那次请求缓存命中 91.8%，子的三次请求命中 95.4%～95.8%（**这两个数字来自本节这一次手工会话**，
+  抓包在 `/tmp` 下、脚本未固化；`delegation_experiment.py` 的 `--all` 是另一套会话，数字不同）；
+- **两档写隔离**：默认档会话里子把产物写进 `.meteor/agents/researcher/`、主工作区未被改，
+  会话关闭时私有目录按策略清理；**工程档**在真实 git 仓库里跑通——
+  `worktree(created, branch=meteor/fixer, 基于 HEAD)` → 子改 `calc.py` 并自测（`bash` 退出码 0）
+  → 回传带 `[工程档 worktree]` 说明与 `changes: M calc.py` → 父调 `merge_worktree` →
+  `worktree(merged, files=['calc.py'])`，主工作区 `calc.py` 变成修好的版本，worktree 目录与
+  `meteor/fixer` 分支都被清掉；另用真实文件核对过**默认档清单排除缓存目录**
+  （私有目录里有 `calc.py` + `__pycache__/*.pyc` + `.pytest_cache/CACHEDIR.TAG`，
+  `collect_private_changes` 只返回 `calc.py`）；
+- **孤儿 worktree 回收**：手工造一个 `meteor/orphan` worktree 模拟异常中断，
+  下一次会话启动后 `git worktree list` 只剩主工作区、分支消失、`.meteor` 容器被回收；
+- **降级路径**：非 Git 工作区里申请工程档 → `worktree(degraded)` 事件 + 回传写明降级原因，
+  子改写私有目录；无 TTY 时 `meteor`（不带 `-p`）退出码 2 并指向 `-p` / `--json`；
+  第 3 级如实报告「第 3 级（隔离环境）：尚未实装——本次会话没有隔离环境（检测到候选后端 docker（接口已留、尚未实装，本次会话不启用））」，
+  默认会话不记降级事件；
+- **待批准队列**（真实伪终端 TUI）：让模型写**工作区外**的 `../outside.txt` →
+  屏幕上出现「待批准（F1 批准队头 / F2 拒绝队头）」→ 按 F1 → 日志里
+  `approval_requested(write_file)` / `approval_resolved(approved=True, approver="tui")` 成对，
+  文件真的写出来；`/exit` 退出码 0，会话日志 `validate_log` 零问题；
+  `METEOR_PTY_SMOKE=1 pdm run pytest -q tests/test_m7_tui_pty.py` 5 个用例全过。
 
 ## 阶段之间的依赖
 

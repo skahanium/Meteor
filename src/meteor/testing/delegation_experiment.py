@@ -221,8 +221,8 @@ def _self_check_command(module_dir: str | None) -> str:
     if module_dir is not None:
         prelude = f"import sys; sys.path.insert(0, {module_dir!r}); "
     code = prelude + "import calc; assert calc.add(1, 2) == 3; print('tests-passed')"
-    # ``-B``：不写 ``__pycache__``——否则 import 留下的 .pyc 会进改动清单，
-    # 把"任务自己的改动"和"跑测试的副产物"混在一起（见 step-15 的发现记录）。
+    # ``-B``：不写 ``__pycache__``。M7-16 起生产侧 ``scan_private_dir`` 已经排除缓存目录
+    # （见 ADR-0024），这里保留 ``-B`` 只是让改动清单在任何版本上都只剩任务自己的产物。
     return f"{shlex.quote(sys.executable)} -B -c {shlex.quote(code)}"
 
 

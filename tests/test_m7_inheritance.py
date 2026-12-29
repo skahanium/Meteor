@@ -715,7 +715,6 @@ class TestCancelCascade:
             e for e in root.log.all_events() if isinstance(e, AgentFinishedEvent)
         ]
         assert {e.agent_id for e in finished} == {"child", "grandchild"}
-        assert root.log.events_for("grandchild") or True  # 事件在共享日志里
         assert validate_log(root.log.all_events()) == []
 
 

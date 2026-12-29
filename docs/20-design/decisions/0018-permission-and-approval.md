@@ -18,7 +18,12 @@
 > 2026-12-27 修订：M7-7 写收窄——`Boundary.write_root`（默认档子智能体只写私有目录，
 > 判定 deny + 沙箱收窄可写根，见"M7-7 修订：写收窄"一节）；
 > 2026-12-27 修订：M7-8 工程档写隔离——`write_root`/`workspace` 收窄到 `.meteor/worktrees/<id>/`
-> 并沿用同一写收窄判定（见"M7-7 修订：写收窄"末尾补充））
+> 并沿用同一写收窄判定（见"M7-7 修订：写收窄"末尾补充）；
+> 2026-12-28 修订：M7-11 待批准队列定形——`waiting_approval` 语义、第三个审批器（队列式）与
+> `approval_requested` / `approval_resolved` 事件（见"M7-11 修订"一节）；
+> 2026-12-28 修订：M7-13 自造工具的记账口径——审批 / 钩子 / 副作用记账看**渲染后**的命令
+> （`Tool.command_of`），元工具 `register_tool` 声明 `side_effects=False` 不伪造 `process_spawn`
+> （见"M7-13 修订"一节））
 
 ## 背景
 
@@ -374,6 +379,20 @@ TUI 待批准队列（ADR-0025）落地时，决定六搁置的那个状态有�
 - **第三个审批器 `QueueApprover`**（`app/tui/approver.py`，自报 `who="tui"`）：FIFO，`ask`
   挂进队列直到 `resolve()`；等待者被取消时从队列摘除；退出时 `deny_all()`。`Approver.ask`
   协议不变；`DenyAllApprover`（JSON / CI）与 `TerminalApprover`（`-p` 单次模式）照旧。
+
+## M7-13 修订：自造工具的记账口径（2026-12-28）
+
+L2 自造工具（[ADR-0026](0026-self-built-tools-l2.md)）走**同一条管道**，判定与记账因此有两处
+跟着改（都不新增分支）：
+
+- **审批 / 钩子 / 副作用记账看到的是渲染后的命令**：`Tool.command_of(args)` 给出把 `{{name}}`
+  占位符替换并经 `shlex.quote` 之后的命令文本——审批提示、闸门型钩子与 `SideEffectEvent`
+  记的都是它，不是模板原文（引号内的占位符在**注册期**就被拒绝，防 `$(...)` 注入）；
+- **元工具不伪造副作用**：`register_tool` 声明 `side_effects=False`——注册本身不执行命令，
+  一条 `process_spawn` 都不记；被注册出来的工具自己执行时才记。
+
+自造工具标 `runtime_registered`，`ToolRegistry.narrow` 不按冻结的 `allowed_tools` 过滤它
+（否则委派派生的子智能体永远用不上）；判定照旧按 `action="exec"` 走，无特殊分支。
 
 ## 记账事件（M3-1 的字段依据）
 

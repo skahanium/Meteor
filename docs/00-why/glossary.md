@@ -31,6 +31,17 @@ Meteor 的 ADR 放在 [`20-design/decisions/`](../20-design/decisions/)。
 一个智能体在某一时刻的状态全貌：身份、运行状态、已执行步数、累计用量、进行中的工具调用。
 前端启动或重连时靠它拿到完整状态，而不是只靠增量事件（见 [ADR-0011](../20-design/decisions/0011-frontend-architecture.md)）。
 
+**Agent tree（智能体树）**
+智能体之间的父子关系：根智能体通过 `delegate` 派生子智能体，子可以再派孙（受 `AgentSpec.max_depth` 限制）。
+整棵树共用一个日志（事件带 `agent_id` / `parent_id`）；边界、预算、取消沿树继承——子边界 = 父 ∩ 子
+（**永不更宽**），树级预算以根为准，取消向下级联、向上不影响。见 `agent/tree.py` 与
+[ADR-0023](../20-design/decisions/0023-agent-tree-and-delegation.md)。
+
+**Approval queue（待批准队列）**
+TUI 里的待批准请求队列（M7-10/11）。队列式 `Approver` 是 `ask` 协议的**第三个实现**：FIFO 排队、
+跨智能体共享一把锁（任何时刻最多一条在等）、等待者被取消时从队列摘除、退出时 `deny_all()`；
+`resolve` 的目标与请求毫无交集时按拒绝收尾（fail-closed）。等批准期间别的智能体照常推进。
+
 ---
 
 ## B
@@ -137,6 +148,11 @@ Meteor 的对策：清扫后 2 个用户轮次内同一路径被重读 → 发�
 M1 用内存实现 `InMemoryLog`，M2 换成落盘 JSONL 时，循环与上下文投影一行都不用改。
 **序号 `seq` 只能由日志分配**：调用方传入的 `seq` 一律被覆盖——这是重放、恢复与分叉的前提。
 
+**Event pump（事件泵）**
+TUI 侧把事件流搬进 Textual 消息循环的那一层（M7-10）：`EventStream.add_listener` → 攒批 →
+`app.post_message(EventBatch)`。攒批是实测结论（1000 条增量逐条 post 14.0 ms vs 攒批 1.7 ms）；
+跨线程 emit 也保序（满批排进有序队列，由循环线程按序送出）。
+
 ---
 
 ## F
@@ -164,6 +180,13 @@ harness 进程内跑（不做 shell 钩子），失效即拒绝：闸门型抛�
 都按拒绝处理，会话继续。钩子在 `config.toml` 的 `[[hooks]]` 里声明，配置文件与入口模块
 都必须放在工作区之外。
 
+**Handover tax（交接税）**
+委派时信息压缩 / 转移的损失：子智能体的完整上下文不回传，父只拿到"结果 + 关键依据 + 改动清单"，
+判断成本就落在父身上。M7-15 的实验量到框架侧那一半：委派把**父**的输入 token 降 34%～56%，
+但**整棵树**多付 +45%～+69%（未命中口径 +51%～+102%），模型往返 3 → 5～6 次。
+**完成率 / 遵循率不可测**（模型桩按剧本回话）——见
+[ADR-0023](../20-design/decisions/0023-agent-tree-and-delegation.md) 的「实验回答了什么」。
+
 ---
 
 ## I
@@ -190,6 +213,13 @@ harness 进程内跑（不做 shell 钩子），失效即拒绝：闸门型抛�
 
 **Log（日志）**
 见 Session log。
+
+**L2 self-built tool（自造工具 L2）**
+模型在会话内自己注册的工具（M7-13）：调元工具 `register_tool` 交"名字 + JSON Schema + 命令模板"，
+注册期逐项校验（名字形状 / 重名 / Schema 关键字 / 未声明占位符 / **引号内占位符** / 上限 20），
+**注册本身不执行任何命令**；作用域沿树（拥有者 + 后代），连续 6 轮没被调用在拥有者自己的 turn 边界摘除。
+走与内置工具完全相同的管道（判定 `action="exec"`、审批与钩子看**渲染后**的命令）。见
+[ADR-0026](../20-design/decisions/0026-self-built-tools-l2.md)。
 
 ---
 
@@ -375,12 +405,25 @@ M7-12 起是 `meteor` 不带 `-p` 时的默认交互前端（REPL 已退役）�
 用户的一次输入 → 智能体干完所有相关工作 → 给出回复。
 一轮中间可能包含很多次模型调用。
 
+**Tree budget（树级预算）**
+整棵智能体树的累计用量上限（`tree_max_tokens` / `tree_max_cost`，M7-4）：树级总量 = 根的会话累计账本，
+每节点上限 = 节点自己的 `spec.budget`；触顶时取消**根**令牌，整棵树一起停。`max_steps` 不参与树级判定
+（每节点每轮）。见 [ADR-0019](../20-design/decisions/0019-retry-fallback-budget.md) 的 M7-4 修订。
+
 ---
 
 ## W
 
 **Workspace（工作区）**
 智能体默认可以读写的目录（通常是当前项目目录）。边界的主要组成部分。
+
+**Write isolation（写隔离，两档）**
+子智能体不能直接写主工作区，父是唯一能写主工作区的角色（M7-7 / M7-8，见
+[ADR-0024](../20-design/decisions/0024-write-isolation.md)）：**默认档**读工作区、只写
+`.meteor/agents/<agent_id>/`（私有目录，`0o700`；产物清单从目录扫描得出，缓存目录如
+`__pycache__` 不算）；**工程档**在父显式申请 `write_isolation="git-worktree"` 时用
+`.meteor/worktrees/<agent_id>/`（基于 `HEAD` 的完整副本，能独立改码自跑测试；子不提交，
+父用 `merge_worktree` 显式合并；非 Git / 零 commit 自动降级为默认档并告知父；主工作区脏时拒绝创建）。
 
 ---
 

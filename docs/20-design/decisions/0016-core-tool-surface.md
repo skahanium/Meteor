@@ -2,7 +2,9 @@
 
 > 状态：已定稿
 > 日期：2026-12-21（2026-12-27 修订：M7-5 `delegate` 落地为第四个核心原语；
-> 2026-12-27 修订：M7-8 父智能体的 `merge_worktree` 作为工程档显式合并入口追加在 `delegate` 之后）
+> 2026-12-27 修订：M7-8 父智能体的 `merge_worktree` 作为工程档显式合并入口追加在 `delegate` 之后；
+> 2026-12-28 修订：M7-13 元工具 `register_tool` 追加在 `merge_worktree` 之后——它**不是**第五个
+> 核心原语，而是"模型自己造工具"的入口（ADR-0005 的 L2，实现决定见 ADR-0026））
 
 ## 背景
 
@@ -55,6 +57,13 @@ Meteor 的愿景提出"通用：让模型自己造工具"，不预置几十个�
 工程档子智能体在 `spec.boundary.write_isolation="git-worktree"` 下改码自测，子不提交；
 父审查后显式调用 `merge_worktree` 走 `git add -N` → `git diff --binary HEAD` → 主工作区
 `git apply`，冲突不覆盖、worktree 保留；合并 / 失败 / 放弃记 `WorktreeEvent`。
+
+**M7-13 落地**：元工具 `register_tool`（`agent/self_built.py`，由 `app/tool_wiring.py`
+装配在 `merge_worktree` 之后，说明书顺序稳定）——**不是**第五个核心原语，而是 ADR-0005 的
+L2 入口（实现决定见 [ADR-0026](0026-self-built-tools-l2.md)）：模型给名字 + JSON Schema +
+命令模板，**注册本身不执行任何命令**；注册出来的工具走与内置工具**同一条管道**
+（判定 `action="exec"`、审批与钩子看**渲染后**的命令、副作用记账照旧），作用域沿树
+（拥有者 + 后代），每会话 20 个上限、连续 6 轮未调用在 turn 边界摘除。
 
 ### 2. `bash` 的越界审批走"二段式显式授权"
 

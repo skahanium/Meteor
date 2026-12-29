@@ -158,6 +158,10 @@ pdm run pytest -v tests/test_architecture_guard.py
 不得出现 cherry-pick / 朴素拷贝；回收顺序 `unlock` → `prune` → `branch -D`；
 容器被符号链接占用时拒绝）。
 
+**M7-13 / M7-14 没有新增守卫**：`agent/self_built.py` 落在 `agent/` 层（不依赖 `app/`）、
+`sandbox/isolation.py` 落在 `sandbox/` 层（实际只 import `meteor.sandbox.base` 与 `meteor.types`），
+都被既有的层规则覆盖——M7-16 收尾时逐条核对过，没有为它们开新规则（条数仍是 31）。
+
 
 ## 代码风格
 

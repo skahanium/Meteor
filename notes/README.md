@@ -19,22 +19,7 @@
 
 ## 当前内容
 
-M7（多智能体完整）的施工计划与分步施工单，每篇开头都写明生命周期：
-
-- [m7-plan.md](m7-plan.md) —— M7 总计划：目标与最高验收标准、开工前现状（已逐项核对代码）、
-  明确不做什么、开工前要拍板的决定（17 条）、分步施工单与体量配平规则、施工中已知的坑、结项三问；
-- `m7/` —— 17 份分步施工单（`step-00` … `step-16`）与
-  [experiment-design.md](m7/experiment-design.md)（委派 vs 直做的成本实验设计）。
-  四条线：**树与委派**（step-02…06、09）· **写隔离**（step-07…08）·
-  **TUI 前端**（step-10…12）· **L2 与第 3 级接口**（step-13…14），收尾在 step-16；
-  step-01 是探路步（git worktree 与 Textual 事件泵），不写进 `src/`。
-
-M7 的长期文档草稿已按惯例写在 `docs/` 下（[原理 09](../docs/10-concepts/09-multi-agent.md)、
-[ADR-0023](../docs/20-design/decisions/0023-agent-tree-and-delegation.md) /
-[0024](../docs/20-design/decisions/0024-write-isolation.md) /
-[0025](../docs/20-design/decisions/0025-tui-frontend.md) /
-[0026](../docs/20-design/decisions/0026-self-built-tools-l2.md)），
-阶段结束时定稿，不随 `notes/` 一起删。
+（空）——M7 已结项，短期文档（`m7-plan.md` 与整个 `m7/`）已按规则删除，结论去向见下面「已结项」。
 
 ## 已结项
 
@@ -60,3 +45,28 @@ M2、M3、M4、M5、M6 的短期文档均已删除，结论见 `docs/` 与 git �
   M6-1 的探路脚本（`spike_seatbelt.py`，14 条用例）与逃逸面清单（`escape-surface.md`）
   随阶段删除——它们的结论在原理 08 第二节与 ADR-0022，**证据现由
   `tests/test_m6_sandbox_escape.py` 的 32 格逃逸矩阵维持**。
+- M7 → [原理 09 · 多智能体](../docs/10-concepts/09-multi-agent.md)（已定稿）、
+  [ADR-0023](../docs/20-design/decisions/0023-agent-tree-and-delegation.md) /
+  [ADR-0024](../docs/20-design/decisions/0024-write-isolation.md) /
+  [ADR-0025](../docs/20-design/decisions/0025-tui-frontend.md) /
+  [ADR-0026](../docs/20-design/decisions/0026-self-built-tools-l2.md)（均已定稿）、
+  [ADR-0004](../docs/20-design/decisions/0004-multi-agent-first-class.md) /
+  [ADR-0005](../docs/20-design/decisions/0005-self-built-tools.md) /
+  [ADR-0007](../docs/20-design/decisions/0007-sandbox-stages.md) /
+  [ADR-0011](../docs/20-design/decisions/0011-frontend-architecture.md) /
+  [ADR-0016](../docs/20-design/decisions/0016-core-tool-surface.md) /
+  [ADR-0018](../docs/20-design/decisions/0018-permission-and-approval.md)（修订留痕）、
+  [事件字典](../docs/40-reference/events.md)（补 `worktree`）、
+  [配置项参考](../docs/40-reference/config.md)（写明 M7 没有新增键）、
+  [调试指南](../docs/30-guide/debugging.md)（委派 / L2 / TUI 三节）、
+  [测试指南](../docs/30-guide/testing.md)（四张矩阵 + 复跑委派成本实验）、
+  [设计总览](../docs/20-design/overview.md) / [解耦地图](../docs/20-design/decoupling.md) /
+  [术语表](../docs/00-why/glossary.md)、
+  [路线图的 M7 一节](../docs/90-roadmap.md)（交付、复盘修复表、局限与验证记录）。
+  M7-1 的探路脚本与记录（`spike_tui.py` / `spike_worktree.py` / `spike-surface.md`）随阶段删除——
+  它们的结论在 ADR-0024 / ADR-0025 正文，**证据现由两档写隔离的真实 git 用例、
+  `tests/test_m7_tui_skeleton.py`（事件泵 / 队列式审批 / 跨线程 emit / 退出 `deny_all`）与
+  `tests/test_m7_tui_panels.py`（四件套与共享审批锁）维持，真实伪终端冒烟另见
+  `tests/test_m7_tui_pty.py`（`METEOR_PTY_SMOKE=1`）**；M7-15 的实验设计（`experiment-design.md`）
+  也随阶段删除——设计与结论在 ADR-0023 的「实验回答了什么」，**可复跑脚本是
+  `src/meteor/testing/delegation_experiment.py`**。

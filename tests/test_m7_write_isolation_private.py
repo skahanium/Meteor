@@ -24,6 +24,7 @@ import pytest
 from meteor.agent import AgentHandle, run_agent
 from meteor.agent.delegate import make_delegate_tool
 from meteor.agent.private_dirs import (
+    EXCLUDED_DIR_NAMES,
     PRIVATE_AGENTS_DIR,
     PrivateDirError,
     cleanup_private_dirs,
@@ -188,6 +189,38 @@ class TestPrivateDirLifecycle:
             ".meteor/agents/worker/a.txt",
             ".meteor/agents/worker/sub/b.txt",
         )
+
+    def test_scan_excludes_cache_and_metadata_dirs(self, tmp_path: Path) -> None:
+        """子智能体自跑测试的副产物不进改动清单（与工程档 ``EXCLUDED_DIRS`` 同口径）。
+
+        M7-15 的实验先撞到这条：子智能体在私有目录里 ``import`` 自己写的模块会留下
+        ``__pycache__``，原先会被算进 ``changes``，父按清单合并时会把缓存带回主工作区。
+        """
+        private = prepare_private_dir(tmp_path, "worker")
+        (private / "calc.py").write_text("x = 1\n", encoding="utf-8")
+        for cache in EXCLUDED_DIR_NAMES:
+            directory = private / cache
+            directory.mkdir()
+            (directory / "junk.bin").write_text("junk", encoding="utf-8")
+        (private / "sub").mkdir()
+        (private / "sub" / "__pycache__").mkdir()
+        (private / "sub" / "__pycache__" / "deep.pyc").write_text("deep", encoding="utf-8")
+        (private / "sub" / "keep.txt").write_text("keep", encoding="utf-8")
+
+        assert scan_private_dir(tmp_path, "worker") == (
+            ".meteor/agents/worker/calc.py",
+            ".meteor/agents/worker/sub/keep.txt",
+        )
+        assert collect_private_changes(tmp_path, ("worker",)) == (
+            ".meteor/agents/worker/calc.py",
+            ".meteor/agents/worker/sub/keep.txt",
+        )
+
+    def test_excluded_names_match_the_worktree_tier(self) -> None:
+        """两档写隔离的排除口径必须一致——默认档只是不能排除 ``.meteor``（目录就在里面）。"""
+        from meteor.agent.worktrees import EXCLUDED_DIRS
+
+        assert set(EXCLUDED_DIR_NAMES) == set(EXCLUDED_DIRS) - {".meteor"}
 
     def test_scan_returns_empty_for_missing_private_dir(self, tmp_path: Path) -> None:
         assert scan_private_dir(tmp_path, "missing") == ()

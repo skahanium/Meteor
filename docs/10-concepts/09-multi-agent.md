@@ -1,6 +1,6 @@
 # 09 · 多智能体：智能体是循环的参数
 
-> 状态：草稿（M7 开工时写；M7 收尾定稿）
+> 状态：已定稿（M7-16 收尾定稿，2026-12-29）
 
 ## 先讲问题
 
@@ -147,7 +147,12 @@ pdm run pytest -q tests/test_m7_write_isolation_private.py    # 默认档写隔�
 pdm run pytest -q tests/test_m7_write_isolation_worktree.py   # 工程档（真实 git 仓库）
 pdm run pytest -q tests/test_m7_tui_panels.py       # 四件套：树 / 折叠 / 待批准队列 / 预算仪表
 pdm run python -m meteor.testing.delegation_experiment --all  # 交接税与上下文隔离实验
+pdm run pytest -q tests/test_m7_matrices.py        # 四张矩阵与代码不漂移（元测试）
 ```
+
+委派 / 写隔离 / 审批 / 取消**四张行为矩阵**（每格一个独立用例）写在
+[测试指南](../30-guide/testing.md) 的「M7 四张矩阵」一节，由 `tests/test_m7_matrices.py`
+逐条核对——矩阵里引用的用例必须真实存在、同一张矩阵内不得两格共用一个用例。
 
 实验能回答的是**框架侧**（交接税的 token 成本、上下文隔离是否真的省 token、
 回传格式的开销）；**完成率、遵循率、"委派是否更有效"需要真实模型**——
@@ -158,7 +163,7 @@ pdm run python -m meteor.testing.delegation_experiment --all  # 交接税与上�
 **token 一律是估算**——模型桩的 usage 本身就是 `estimate_tokens` 算的，只用于比较）**：
 
 - **交接税**：委派把**父**的输入 token 降了 34%～56%，但**整棵树**多付 3997～4866 tok
-  （总量口径 +45%～+68%；**未命中口径 +51%～+99%**），模型往返从 3 次变成 5～6 次——
+  （总量口径 +45%～+69%；**未命中口径 +51%～+102%**），模型往返从 3 次变成 5～6 次——
   委派买的是父上下文与并行，代价是总量；多出来的 = 子侧全部输入 − 父侧省下的输入
   （父的固定前缀在直做格反而付得更多次）；
 - **上下文隔离**：父末次请求从 11 条 / 7.1k 字降到 3～4 条 / 0.3～0.5k 字，**6 个委派格**的

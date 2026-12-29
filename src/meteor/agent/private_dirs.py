@@ -11,7 +11,9 @@
   ``cleanup_private_dirs`` 删除并回收空的 ``.meteor/agents`` / ``.meteor``；
   会话异常中断来不及跑关闭清理时，下次派生同名子智能体前会清掉残留；
 * **产物清单**：``scan_private_dir`` 从目录扫描得出（不靠模型自报），路径相对工作区
-  （形如 ``.meteor/agents/<id>/out.md``），供回传的 ``changes`` 使用。
+  （形如 ``.meteor/agents/<id>/out.md``），供回传的 ``changes`` 使用；
+  **缓存 / 元数据目录不进清单**（``__pycache__`` / ``.pytest_cache`` 等，与工程档
+  ``worktrees.EXCLUDED_DIRS`` 同口径——子智能体自跑测试的副产物不该被父合并回主工作区）。
 
 本模块只依赖标准库与 ``permission.paths``（路径包含判定与 M3/M5 同口径）。
 """
@@ -27,6 +29,7 @@ from typing import Any
 from meteor.permission.paths import is_within, normalize
 
 __all__ = [
+    "EXCLUDED_DIR_NAMES",
     "PRIVATE_AGENTS_DIR",
     "PrivateDirError",
     "private_dir_for",
@@ -39,6 +42,16 @@ __all__ = [
 
 #: 工作区内的私有目录容器的相对路径（``.meteor/agents``）。
 PRIVATE_AGENTS_DIR = Path(".meteor") / "agents"
+
+#: 不进改动清单的缓存 / 元数据目录名（与工程档 ``agent/worktrees.py::EXCLUDED_DIRS``
+#: 同口径）。**这里不能排除 ``.meteor``**——私有目录本身就在 ``.meteor/agents/<id>/`` 里。
+EXCLUDED_DIR_NAMES: tuple[str, ...] = (
+    ".git",
+    ".pytest_cache",
+    "__pycache__",
+    ".mypy_cache",
+    ".ruff_cache",
+)
 
 #: POSIX 上私有目录的权限：仅本人可读写执行。
 _PRIVATE_MODE = 0o700
@@ -194,7 +207,12 @@ def cleanup_private_dirs(root: Any, *, reason: str = "session_close") -> list[st
 
 
 def scan_private_dir(workspace: Path, agent_id: str) -> tuple[str, ...]:
-    """扫描私有目录里的实际文件，返回相对工作区的 POSIX 路径（排序、确定性）。"""
+    """扫描私有目录里的实际文件，返回相对工作区的 POSIX 路径（排序、确定性）。
+
+    **缓存 / 元数据目录不进清单**（与工程档 ``worktrees.EXCLUDED_DIRS`` 同口径）：
+    子智能体自跑测试留下的 ``__pycache__`` / ``.pytest_cache`` 等是"跑测试的副产物"，
+    不是"任务写出的产物"——父按清单合并时不该把它们带回主工作区。
+    """
     try:
         path = private_dir_for(workspace, agent_id)
     except PrivateDirError:
@@ -218,8 +236,14 @@ def scan_private_dir(workspace: Path, agent_id: str) -> tuple[str, ...]:
             except ValueError:  # pragma: no cover - path 由 workspace 拼出
                 relative = entry.as_posix()
             found.append(relative)
-        # 符号链接目录不跟随、也不当作文件列出（防止清单把工作区外内容带进来）。
-        dirs[:] = [name for name in dirs if not (root_path / name).is_symlink()]
+        # 目录剪枝（一次赋值同时管两件事）：
+        # * 符号链接目录不跟随、也不当作文件列出（防止清单把工作区外内容带进来）；
+        # * 缓存 / 元数据目录整个跳过（``EXCLUDED_DIR_NAMES``）。
+        dirs[:] = [
+            name
+            for name in dirs
+            if name not in EXCLUDED_DIR_NAMES and not (root_path / name).is_symlink()
+        ]
     return tuple(sorted(found))
 
 

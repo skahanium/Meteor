@@ -153,7 +153,7 @@ def call(path: str) -> ToolCallBlock:
 
 
 class TestProtocol:
-    def test_deny_all_approver_never_waits(self) -> None:
+    def test_deny_all_approver_satisfies_the_approver_protocol(self) -> None:
         approver = DenyAllApprover()
         assert isinstance(approver, Approver)
 
