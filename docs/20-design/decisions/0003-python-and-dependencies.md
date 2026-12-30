@@ -43,6 +43,7 @@
 | 终端界面（TUI） | `textual`（M7-10 起；基于 rich，不是 AI 框架——ADR-0011 / ADR-0025） |
 | 测试 | `pytest` + `pytest-asyncio` |
 | 配置 | `tomllib`（标准库） |
+| API Key 存储（ADR-0027） | `keyring`（系统钥匙串；macOS 用系统 `/usr/bin/security` CLI，不可用时回退 0600 文件） |
 | 项目管理 | `pdm`（声明依赖）+ `uv`（作后端，建虚拟环境和装包） |
 
 **参数校验手写**（约 150 行），不用 pydantic：它是理解工具管道的第一课，

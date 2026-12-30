@@ -42,6 +42,7 @@ __all__ = [
 
 #: 命令名 → 一句话说明（``/help`` 与补全提示共用）。
 COMMANDS: dict[str, str] = {
+    "/keys": "管理 API Key 配置档案：list / set / use / remove（密钥不回显）",
     "/snapshot": "打印整棵树的状态快照（每个智能体的状态 / 步数 / 用量）",
     "/sessions": "列出全部会话（按时间倒序）",
     "/fork <N>": "从第 N 条用户消息之前分叉，原会话不动",

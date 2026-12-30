@@ -33,7 +33,8 @@ Meteor 让一个大语言模型（LLM）真正"动起来"：
 ```bash
 pdm install        # 建虚拟环境并安装依赖
 pdm run pytest     # 跑测试
-pdm run meteor     # 启动终端 TUI（需要 TTY 与 DEEPSEEK_API_KEY；无终端用 -p "任务"）
+pdm run meteor keys set default   # 把 API Key 存进系统钥匙串（不回显；ADR-0027）
+pdm run meteor     # 启动终端 TUI（需要 TTY；无终端用 -p "任务"）
 ```
 
 详细说明见 [docs/30-guide/development.md](docs/30-guide/development.md)。
@@ -43,9 +44,10 @@ pdm run meteor     # 启动终端 TUI（需要 TTY 与 DEEPSEEK_API_KEY；无终
 ```
 src/meteor/        源码（M0 测试台、M1 最小 harness、M2 会话日志、M3 工具管道与权限、
                    M4 上下文装配与压缩、M5 可靠性——重试/降级、预算、中断清理、写前快照与撤销，
-                   M6 扩展与沙箱——第 2 级沙箱、hooks、skills、MCP：
+                   M6 扩展与沙箱——第 2 级沙箱、hooks、skills、MCP，
+                   M7 多智能体完整 / TUI，ADR-0027 密钥档案：
                    model / permission / tools / context / agent / app / session / testing
-                   + sandbox / hooks / skills / mcp）
+                   + sandbox / hooks / skills / mcp + credentials.py）
 tests/             测试
 docs/              文档体系
 pyproject.toml     项目与依赖声明

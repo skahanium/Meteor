@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from meteor.agent.handle import AgentHandle
+from meteor.credentials import default_keys_path
 from meteor.permission import PermissionEngine, RuleSet, load_rules
 from meteor.permission.approval import Approver, DenyAllApprover
 from meteor.session import SessionInfo
@@ -121,10 +122,14 @@ def wire_permissions(
         extra_list.append(session.temp_dir)
     # 宪法层（M5-8）：会话日志目录 + 写前快照目录。位置取决于会话身份，只能在
     # 装配时传入；判定顺序里宪法层在档位与规则之前，所以 danger-full-access 也拦。
+    # ADR-0027：配置档案文件（可能含回退的明文 API Key）也进宪法层——实际路径
+    # 可能被 METEOR_KEYS_PATH 改到别处，所以每次装配都按实际路径追加；派生给
+    # 子智能体的引擎会继承它，沙箱策略也读 engine.constitutional_extra 同步拒绝。
     constitutional_extra: list[tuple[Path, str]] = []
     if session is not None:
         constitutional_extra.append((session.path, "会话日志"))
         constitutional_extra.append((session.snapshot_dir, "写前快照"))
+    constitutional_extra.append((default_keys_path(), "API Key 配置档案"))
     agent.engine = PermissionEngine(
         boundary=boundary,
         rules=rules,

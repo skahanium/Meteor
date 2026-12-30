@@ -58,6 +58,7 @@ CONSTITUTIONAL_TARGETS: tuple[tuple[Path, str], ...] = (
     (Path.home() / ".gnupg", "GPG 私钥"),
     (Path.home() / ".config" / "meteor" / "permissions.toml", "权限规则文件本身"),
     (Path.home() / ".config" / "meteor" / "config.toml", "harness 配置（含凭证）"),
+    (Path.home() / ".config" / "meteor" / "keys.toml", "API Key 与配置档案"),
     (Path.home() / ".netrc", "网络凭证"),
 )
 

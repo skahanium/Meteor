@@ -28,6 +28,12 @@ from meteor.app.tui.entry import (
     run_tui_turn,
     tui_signal_installer,
 )
+from meteor.app.tui.keys_commands import (
+    KEYS_USAGE,
+    KeysSetRequest,
+    keys_list_lines,
+    parse_keys_set,
+)
 from meteor.app.tui.pump import DEFAULT_BATCH_SIZE, EventBatch, EventPump
 
 __all__ = [
@@ -35,13 +41,17 @@ __all__ = [
     "DEFAULT_BATCH_SIZE",
     "EventBatch",
     "EventPump",
+    "KEYS_USAGE",
+    "KeysSetRequest",
     "MeteorApp",
     "NoTtyError",
     "PendingApproval",
     "QueueApprover",
     "fork_branch",
     "help_lines",
+    "keys_list_lines",
     "parse_command",
+    "parse_keys_set",
     "render_approvals",
     "render_budget",
     "render_tree_snapshot",

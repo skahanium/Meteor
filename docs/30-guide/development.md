@@ -34,10 +34,13 @@ pdm install          # 建虚拟环境 + 装依赖（uv 负责实际安装，很
 pdm run pytest       # 跑测试
 
 # 跑起来（M1 起可用；需要先设置 API Key）
-export DEEPSEEK_API_KEY=sk-...
+pdm run meteor keys set default             # 把 API Key 存进系统钥匙串（不回显；ADR-0027）
 pdm run meteor                              # 交互式 TUI（需要终端；无终端用 -p / --json）
 pdm run meteor -p "看看目录里有什么"          # 单次任务，输出到终端
 pdm run meteor -p "看看目录里有什么" --json   # 单次任务，输出 JSONL 事件流
+
+# 也可以用环境变量（临时覆盖，优先级高于配置档案）
+export DEEPSEEK_API_KEY=sk-...
 ```
 
 `pdm install` 做了什么：
@@ -62,8 +65,10 @@ pdm run meteor -p "看看目录里有什么" --json   # 单次任务，输出 JS
 | `pdm run basedpyright` | 全项目类型检查（提交前要求 0 errors / 0 warnings） |
 | `pdm run pytest -v tests/test_agent_loop.py` | 只跑一个测试文件 |
 | `pdm run meteor` | 启动终端 TUI（需要 TTY；等价于 `pdm run python -m meteor`） |
+| `pdm run meteor keys list` / `set <名字>` / `use <名字>` / `remove <名字> --yes` | 管理 API Key 配置档案（系统钥匙串为主、0600 文件回退，ADR-0027） |
 | `pdm run meteor -p "任务"` | 单次任务模式 |
 | `pdm run meteor -p "任务" --json` | 单次任务 + JSONL 事件流（脚本与 CI 用） |
+| `pdm run meteor --profile <名字> -p "任务"` | 临时用指定配置档案（不改 active） |
 | `pdm run python docs/30-guide/check_svg.py` | 校验 `docs/20-design/*.svg`（改过架构图后必跑） |
 | `pdm run python -m meteor.testing.capture <抓包.jsonl>` | 把抓包渲染成 X 光片 |
 | `pdm list` | 看装了什么 |
@@ -128,7 +133,7 @@ Meteor/
 pdm run pytest -v tests/test_architecture_guard.py
 ```
 
-它目前有 **31 条**，检查这些事：各层只向下依赖（`types` / `cancel` 不导入任何内部模块，
+它目前有 **32 条**，检查这些事：各层只向下依赖（`types` / `cancel` 不导入任何内部模块，
 `model` / `tools` / `context` 互不越权，`agent` 不依赖 `app`）、
 **`context/` 与 `tools/` 互不依赖**（路径信息从事件 metadata 读，记账走 `ToolContext`）、
 **压缩逻辑不得出现在 `loop.py`**（标记 / 清扫 / 活锁只在装配器里）、
@@ -160,7 +165,10 @@ pdm run pytest -v tests/test_architecture_guard.py
 
 **M7-13 / M7-14 没有新增守卫**：`agent/self_built.py` 落在 `agent/` 层（不依赖 `app/`）、
 `sandbox/isolation.py` 落在 `sandbox/` 层（实际只 import `meteor.sandbox.base` 与 `meteor.types`），
-都被既有的层规则覆盖——M7-16 收尾时逐条核对过，没有为它们开新规则（条数仍是 31）。
+都被既有的层规则覆盖——M7-16 收尾时逐条核对过，没有为它们开新规则。
+
+**ADR-0027 新增一条**（32）：`credentials.py`（API Key 与配置档案存储）不依赖任何
+`meteor.*` 模块——它被配置层、CLI、TUI 与权限层共用，只允许标准库与惰性 `keyring`。
 
 
 ## 代码风格

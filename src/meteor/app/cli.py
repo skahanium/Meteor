@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -31,6 +32,7 @@ from meteor.app.hooks_wiring import (
     wire_hooks,
 )
 from meteor.app.json_mode import run_json_mode
+from meteor.app.keys_cli import run_keys_cli
 from meteor.app.mcp_wiring import close_mcp, wire_mcp
 from meteor.mcp.tools import McpToolRegistrationError
 from meteor.app.permissions import (
@@ -57,6 +59,7 @@ from meteor.app.tool_wiring import default_tool_registry
 from meteor.app.turn import run_turn_with_sigint
 from meteor.config import Config, load_config
 from meteor.context.fork import ForkError, ForkPoint
+from meteor.credentials import CredentialsError, KeysStore, ProfileSettings
 from meteor.context.log import SessionLogError
 from meteor.app.model_wiring import build_model_stack
 from meteor.model.base import ModelError, ModelProvider
@@ -132,6 +135,10 @@ def build_parser() -> argparse.ArgumentParser:
         action="append",
         dest="fallback_models",
         help="备用模型名（可重复；按给定顺序在主模型重试耗尽后降级）",
+    )
+    parser.add_argument(
+        "--profile",
+        help="本次使用的 API Key 配置档案名（不改 active；缺省用 active 档案，见 meteor keys）",
     )
     parser.add_argument("--config", type=Path, help="指定 TOML 配置文件路径")
     parser.add_argument(
@@ -468,9 +475,13 @@ async def async_main(
 ) -> int:
     out_stream = sys.stdout if stdout is None else stdout
     err_stream = sys.stderr if stderr is None else stderr
+    raw_argv = list(argv) if argv is not None else sys.argv[1:]
+    if raw_argv and raw_argv[0] == "keys":
+        # ``meteor keys …`` 在正常参数解析之前路由：不加载配置、不建会话、不碰模型。
+        return run_keys_cli(raw_argv[1:], stdout=out_stream, stderr=err_stream)
 
     parser = build_parser()
-    args = parser.parse_args(list(argv) if argv is not None else None)
+    args = parser.parse_args(raw_argv)
 
     overrides = {
         "model": args.model,
@@ -486,21 +497,22 @@ async def async_main(
         "fallback_models": args.fallback_models,
     }
     try:
-        config = load_config(overrides=overrides, config_path=args.config)
+        base_config = load_config(overrides=overrides, config_path=args.config)
     except (FileNotFoundError, ValueError) as exc:
         err_stream.write(f"配置错误：{exc}\n")
         return 2
 
+    # 早退路径（列会话 / 列钩子 / 离线撤销）不解析密钥、不碰钥匙串与 keys.toml。
     if args.list_sessions:
         out_stream.write(
-            describe_sessions(state_dir=args.state_dir, workspace=config.workspace)
+            describe_sessions(state_dir=args.state_dir, workspace=base_config.workspace)
         )
         return 0
 
     if args.list_hooks:
         # 装载期失败不静默：点名是哪个钩子、为什么装不上，退出码 2。
         try:
-            registry = load_hooks(config)
+            registry = load_hooks(base_config)
         except HookLoadError as exc:
             err_stream.write(f"钩子装载错误：{exc}\n")
             return 2
@@ -508,7 +520,46 @@ async def async_main(
         return 0
 
     if args.undo_last is not None or args.undo_to is not None:
-        return _run_undo_mode(args, config, out_stream, err_stream)
+        return _run_undo_mode(args, base_config, out_stream, err_stream)
+
+    keys_store = KeysStore()
+    profile_settings: ProfileSettings | None = None
+    explicit_key = bool(
+        args.api_key
+        or os.environ.get("METEOR_API_KEY")
+        or os.environ.get("DEEPSEEK_API_KEY")
+    )
+    requested_profile = args.profile or os.environ.get("METEOR_PROFILE", "").strip()
+    try:
+        if requested_profile:
+            meta = keys_store.get_profile(requested_profile)
+            secret = "" if explicit_key else keys_store.get_secret(requested_profile)
+            profile_settings = ProfileSettings(
+                name=meta.name,
+                api_key=secret,
+                base_url=meta.base_url,
+                model=meta.model,
+            )
+        elif not explicit_key:
+            active = keys_store.active
+            if active:
+                meta = keys_store.get_profile(active)
+                profile_settings = ProfileSettings(
+                    name=meta.name,
+                    api_key=keys_store.get_secret(active),
+                    base_url=meta.base_url,
+                    model=meta.model,
+                )
+    except CredentialsError as exc:
+        err_stream.write(f"配置错误：{exc}\n")
+        return 2
+    key_warnings: list[str] = []
+
+    config = (
+        load_config(overrides=overrides, config_path=args.config, profile=profile_settings)
+        if profile_settings is not None
+        else base_config
+    )
 
     if not config.workspace.is_dir():
         err_stream.write(f"配置错误：工作区目录不存在或不是目录：{config.workspace}\n")
@@ -517,9 +568,21 @@ async def async_main(
     if not config.api_key and not is_loopback_url(config.base_url):
         err_stream.write(
             "缺少 API Key：请设置环境变量 DEEPSEEK_API_KEY（或 METEOR_API_KEY），"
+            + "或用 meteor keys set <名字> 保存到系统钥匙串（meteor keys use <名字> 切换），"
             + "或在 ~/.config/meteor/config.toml 中配置 api_key。\n"
         )
         return 2
+
+    if config.api_key_source == "config":
+        key_warnings.append(
+            "config.toml 里的明文 api_key 已不推荐——"
+            + "请用 meteor keys set <名字> 迁移到系统钥匙串，并删除 config.toml 里那一行"
+        )
+    elif config.api_key_source == "cli":
+        key_warnings.append(
+            "--api-key 会出现在进程列表（ps）里——"
+            + "请改用 meteor keys set <名字> 或环境变量 DEEPSEEK_API_KEY"
+        )
 
     prompt = args.prompt
     if args.json_mode and not prompt:
@@ -561,7 +624,16 @@ async def async_main(
             err_stream.write(cost_warning + "\n")
         try:
             return await _run_with_session(
-                startup, args, prompt, out_stream, config, err_stream, cost_warning=cost_warning
+                startup,
+                args,
+                prompt,
+                out_stream,
+                config,
+                err_stream,
+                cost_warning=cost_warning,
+                base_config=base_config,
+                keys=keys_store,
+                warnings=key_warnings,
             )
         except HookLoadError as exc:
             # 装载期失败不静默：点名是哪个钩子、为什么装不上，退出码 2。
@@ -591,6 +663,10 @@ async def _run_with_session(
     config: Config,
     err_stream: TextIO,
     cost_warning: str = "",
+    *,
+    base_config: Config | None = None,
+    keys: KeysStore | None = None,
+    warnings: Sequence[str] = (),
 ) -> int:
     """会话路径：先声明自己在哪条分支上，再跑任务。
 
@@ -641,6 +717,7 @@ async def _run_with_session(
         # TUI 接管整个终端：诊断信息不能打印到 stdout（会被备用屏幕盖住），改为通知区里的行。
         if cost_warning:
             notices.append(cost_warning)
+        notices.extend(f"注意：{warning}" for warning in warnings)
         notices.extend(f"注意：{warning}" for warning in mcp_runtime.warnings)
         notices.extend(f"注意：{warning}" for warning in permission_warnings)
         notices.extend(f"权限配置错误：{error}" for error in permission_errors)
@@ -649,6 +726,8 @@ async def _run_with_session(
         notices.extend(skill_banner_lines(skills, skills_dir))
         notices.extend(mcp_banner_lines(agent.mcp))
     else:
+        for warning in warnings:
+            diagnostics.print(f"[yellow]注意：{escape_markup(warning)}[/yellow]", highlight=False)
         for warning in mcp_runtime.warnings:
             diagnostics.print(f"[yellow]注意：{escape_markup(warning)}[/yellow]", highlight=False)
         for warning in permission_warnings:
@@ -688,7 +767,10 @@ async def _run_with_session(
         notices.extend(f"注意：{warning}" for warning in startup.warnings)
         if startup.budget_note:
             notices.append(startup.budget_note)
-        notices.append("命令：/help 帮助，/snapshot 快照，/sessions 会话，/fork <N> 分叉，/undo [N] 撤销，/exit 退出。")
+        notices.append(
+            "命令：/help 帮助，/keys 密钥档案，/snapshot 快照，/sessions 会话，"
+            + "/fork <N> 分叉，/undo [N] 撤销，/exit 退出。"
+        )
         try:
             return await run_tui(
                 agent,
@@ -696,6 +778,9 @@ async def _run_with_session(
                 session_info=startup.info,
                 state_dir=args.state_dir,
                 notices=tuple(notices),
+                config=config,
+                base_config=base_config if base_config is not None else config,
+                keys=keys,
             )
         except NoTtyError as exc:
             console.print(f"[bold red]错误：{exc}[/bold red]", highlight=False)

@@ -15,6 +15,7 @@
 | M5 | 可靠性：重试、预算、中断、截断保护、可逆性 | **已完成**（2026-12-26；收尾审视修复后收口） |
 | M6 | hooks → skills → MCP；拦截第 2 级（macOS Seatbelt + 降级验证） | **已完成**（2026-12-26；M6-13 收尾审视修复后收口） |
 | M7 | 多智能体完整；自造工具 L2；拦截第 3 级接口；前端换 Textual TUI | **已完成**（2026-12-29；M7-16 收尾审视修复后收口） |
+| 增补 | API Key 配置档案：系统钥匙串为主、0600 文件回退、`meteor keys` 与 TUI `/keys` 热切换（[ADR-0027](20-design/decisions/0027-api-key-storage.md)） | **已完成**（2026-12-30） |
 
 ## 每个阶段做什么、学什么
 
@@ -628,6 +629,12 @@ M7-13 **超限**——`agent/self_built.py` 541 行 + `tests/test_m7_self_built_
   （API Key 的检查在 TTY 检查之前——没配 Key 时先报 Key，两条路都是退出码 2）；
   第 3 级如实报告「第 3 级（隔离环境）：尚未实装——本次会话没有隔离环境（检测到候选后端 docker（接口已留、尚未实装，本次会话不启用））」，
   默认会话不记降级事件；
+- **API Key 配置档案**（ADR-0027，2026-12-30）：`meteor keys set default` / `use` / `list` /
+  `remove` 与 TUI `/keys`（密码输入框不回显；空闲时 `/keys use` 热切换下一条消息生效；
+  运行中拒绝）——存储层单测用假钥匙串后端，文件回退验证 0600 / 0644 拒绝 / 符号链接拒绝 /
+  原子写；密钥不进 `repr`、通知区、错误消息与 `keys.toml` 元信息（只存指纹）；宪法层
+  默认路径与 `METEOR_KEYS_PATH` 自定义路径都被判定器与沙箱拒绝；**真实 macOS 钥匙串的
+  弹窗行为未在自动化测试中验证**（避免触发授权对话框），首次 `meteor keys set` 时人工确认；
 - **待批准队列**（真实伪终端 TUI）：让模型写**工作区外**的 `../outside.txt` →
   屏幕上出现「待批准（F1 批准队头 / F2 拒绝队头）」→ 按 F1 → 日志里
   `approval_requested(write_file)` / `approval_resolved(approved=True, approver="tui")` 成对，

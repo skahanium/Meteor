@@ -6,8 +6,15 @@
    ``METEOR_MODEL``、``METEOR_MAX_STEPS``、``METEOR_MAX_TOKENS``、``METEOR_MAX_COST``、
    ``METEOR_TIMEOUT``、``METEOR_HARNESS_ROLE``、
    ``METEOR_RETRY_MAX_ATTEMPTS``、``METEOR_RETRY_BASE_DELAY``、``METEOR_FALLBACK_MODELS``）
-3. 配置文件（默认 ``~/.config/meteor/config.toml``，不存在时静默跳过）
-4. 默认值（DeepSeek Chat Completions 端点 ``https://api.deepseek.com/v1``、``deepseek-chat``）
+3. 配置档案（``meteor keys`` / TUI ``/keys`` 管理的命名档案；调用方解析后以
+   ``profile`` 传入——本模块不做任何钥匙串或文件 I/O）
+4. 配置文件（默认 ``~/.config/meteor/config.toml``，不存在时静默跳过）
+5. 默认值（DeepSeek Chat Completions 端点 ``https://api.deepseek.com/v1``、``deepseek-chat``）
+
+``api_key`` 的解析顺序：CLI > 环境变量 > 配置档案 > ``config.toml``；实际来源记在
+``Config.api_key_source``（``cli`` / ``env`` / ``profile`` / ``config`` / 空串），
+供启动时给出"明文 api_key 不推荐"之类的提示。``Config.api_key`` 的 ``repr`` 被关掉，
+日志与异常打印配置对象不会带出密钥。
 
 价目表在 ``config.toml`` 的 ``[pricing]`` 表（``input`` / ``cached`` /
 ``cache_creation`` / ``output``，**单位是每百万 token**）；缺省全空 = 不算成本。
@@ -24,10 +31,11 @@ import os
 import re
 import tomllib
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
+from meteor.credentials import ProfileSettings
 from meteor.model.chat_completions import HarnessRoleMode
 from meteor.types import HookKind, HookPoint, PriceTable
 
@@ -43,6 +51,7 @@ __all__ = [
     "HookConfig",
     "McpServerConfig",
     "McpToolOverride",
+    "apply_profile",
     "load_config",
 ]
 
@@ -114,7 +123,8 @@ class HookConfig:
 class Config:
     """运行 Meteor 所需的最小配置集合（只放真正会变的维度）。"""
 
-    api_key: str = ""
+    #: API Key。``repr=False``：打印配置对象（日志、异常、调试）不会带出密钥。
+    api_key: str = field(default="", repr=False)
     base_url: str = DEFAULT_BASE_URL
     model: str = DEFAULT_MODEL
     workspace: Path = Path(".")
@@ -146,6 +156,10 @@ class Config:
     #: 本次实际读取的配置文件（默认路径或 ``--config`` 指定的）；装载钩子时要拿它
     #: 做"配置文件必须在工作区之外"的校验。
     source_path: Path | None = None
+    #: 本次生效的配置档案名（``--profile`` / ``METEOR_PROFILE`` / active 档案）；空串 = 未用档案。
+    profile: str = ""
+    #: ``api_key`` 的实际来源：``cli`` / ``env`` / ``profile`` / ``config`` / 空串（没有 Key）。
+    api_key_source: str = ""
 
 
 def _load_toml(path: Path, *, required: bool) -> dict[str, Any]:
@@ -170,8 +184,12 @@ def load_config(
     overrides: Mapping[str, Any] | None = None,
     env: Mapping[str, str] | None = None,
     config_path: Path | None = None,
+    profile: ProfileSettings | None = None,
 ) -> Config:
-    """按 CLI > 环境变量 > TOML 配置文件 > 默认值 的顺序加载配置。"""
+    """按 CLI > 环境变量 > 配置档案 > TOML 配置文件 > 默认值 的顺序加载配置。
+
+    ``profile`` 由调用方（CLI / TUI）解析后传入——本函数不做任何钥匙串或文件 I/O。
+    """
     environ = os.environ if env is None else env
     source = config_path if config_path is not None else DEFAULT_CONFIG_PATH
     file_cfg = _load_toml(source, required=(config_path is not None))
@@ -183,19 +201,29 @@ def load_config(
                 return item
         return default
 
-    api_key = str(
-        _first(
-            cli.get("api_key"),
-            environ.get("METEOR_API_KEY"),
-            environ.get("DEEPSEEK_API_KEY"),
-            file_cfg.get("api_key"),
-            default="",
-        )
-    )
+    profile_key = profile.api_key if profile is not None else None
+    profile_base_url = profile.base_url if profile is not None else None
+    profile_model = profile.model if profile is not None else None
+
+    api_key_candidates: list[tuple[str, Any]] = [
+        ("cli", cli.get("api_key")),
+        ("env", environ.get("METEOR_API_KEY")),
+        ("env", environ.get("DEEPSEEK_API_KEY")),
+        ("profile", profile_key),
+        ("config", file_cfg.get("api_key")),
+    ]
+    api_key = ""
+    api_key_source = ""
+    for source_name, candidate in api_key_candidates:
+        if candidate is not None and candidate != "":
+            api_key = str(candidate)
+            api_key_source = source_name
+            break
     base_url = str(
         _first(
             cli.get("base_url"),
             environ.get("METEOR_BASE_URL"),
+            profile_base_url,
             file_cfg.get("base_url"),
             default=DEFAULT_BASE_URL,
         )
@@ -204,6 +232,7 @@ def load_config(
         _first(
             cli.get("model"),
             environ.get("METEOR_MODEL"),
+            profile_model,
             file_cfg.get("model"),
             default=DEFAULT_MODEL,
         )
@@ -355,6 +384,25 @@ def load_config(
         source_path=source,
         skills_dir=_parse_skills_dir(file_cfg.get("skills"), source=source),
         mcp=mcp,
+        profile=profile.name if profile is not None else "",
+        api_key_source=api_key_source,
+    )
+
+
+def apply_profile(config: Config, settings: ProfileSettings) -> Config:
+    """把配置档案的显式字段叠加到配置上（TUI 热切换用；纯函数、无 I/O）。
+
+    ``settings`` 给出的 ``base_url`` / ``model`` 覆盖 ``config`` 的对应值；没给
+    （``None``）的保留 ``config`` 原值。``api_key`` 总是取档案的密钥，来源记为
+    ``profile``；档案名记进 ``Config.profile``。其余字段原样保留。
+    """
+    return replace(
+        config,
+        api_key=settings.api_key,
+        api_key_source="profile" if settings.api_key else "",
+        base_url=(settings.base_url.rstrip("/") if settings.base_url is not None else config.base_url),
+        model=settings.model if settings.model is not None else config.model,
+        profile=settings.name,
     )
 
 

@@ -9,6 +9,7 @@ dependencies = [
     "httpx>=0.27",          # HTTP 客户端：同步 + 异步 + 流式
     "rich>=13.7",           # 终端渲染
     "textual>=8.2",        # 终端界面（TUI，M7-10 起；基于 rich）
+    "keyring>=25",
 ]
 
 [dependency-groups]

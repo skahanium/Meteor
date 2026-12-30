@@ -636,7 +636,11 @@ class TestConstitutionalLayer:
         assert decision.verdict == "allow"
 
     def test_wire_without_session_keeps_previous_behavior(self, tmp_path: Path) -> None:
-        """不传 session 时行为与 M3/M4 一致（内存入口无会话身份）。"""
+        """不传 session 时行为与 M3/M4 一致（内存入口无会话身份）。
+
+        ADR-0027 起配置档案文件（``keys.toml``，可能含回退的明文 API Key）始终进
+        宪法层——即使没有会话身份；除此之外没有会话日志 / 快照目录。
+        """
         agent = AgentHandle(
             id="root",
             spec=AgentSpec(
@@ -647,7 +651,11 @@ class TestConstitutionalLayer:
         )
         wire_permissions(agent, rules_path=tmp_path / "none.toml", workspace=_ws(tmp_path))
         assert isinstance(agent.engine, PermissionEngine)
-        assert agent.engine.constitutional_extra == ()
+        from meteor.credentials import default_keys_path
+
+        assert agent.engine.constitutional_extra == (
+            (default_keys_path(), "API Key 配置档案"),
+        )
 
     async def test_cli_wires_session_into_permissions(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

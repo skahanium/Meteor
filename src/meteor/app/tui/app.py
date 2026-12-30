@@ -44,6 +44,15 @@ from meteor.app.tui.commands import (
     snapshot_lines,
     undo_lines,
 )
+from meteor.app.tui.keys_commands import (
+    KEYS_USAGE,
+    KeysSetRequest,
+    keys_list_lines,
+    parse_keys_set,
+)
+from meteor.app.model_wiring import ModelStack, replace_model_stack
+from meteor.config import Config, apply_profile
+from meteor.credentials import CredentialsError, KeysStore, ProfileSettings
 from meteor.app.tui.turn_runner import run_tui_turn
 from meteor.app.tui.pump import EventBatch, EventPump
 from meteor.app.turn import TurnSignals
@@ -285,6 +294,7 @@ class MeteorApp(App[None]):
         Binding("ctrl+q", "quit", "退出", priority=True),
         Binding("ctrl+d", "quit", "退出", priority=True),
         Binding("ctrl+o", "toggle_children", "展开 / 折叠子面板", priority=True),
+        Binding("escape", "cancel_capture", "取消密钥输入", show=False, priority=True),
         # 输入框始终聚焦、可打印字符都会进输入框：批准 / 拒绝用功能键。
         Binding("f1", "approve", "批准队头"),
         Binding("f2", "deny", "拒绝队头"),
@@ -299,6 +309,9 @@ class MeteorApp(App[None]):
         session_info: SessionInfo | None = None,
         state_dir: Path | None = None,
         notices: tuple[str, ...] = (),
+        config: Config | None = None,
+        base_config: Config | None = None,
+        keys_store: KeysStore | None = None,
     ) -> None:
         super().__init__()
         self.root = root
@@ -306,6 +319,16 @@ class MeteorApp(App[None]):
         self.approver = approver
         self.session_info = session_info
         self.state_dir = state_dir
+        #: 当前生效的配置（``/keys use`` 热切换后更新）。
+        self.config = config
+        #: 不含档案叠加的基础配置（热切换时以它为底重新叠加档案）。
+        self.base_config = base_config if base_config is not None else config
+        #: 密钥档案存储（``None`` = 未接线：``/keys`` 提示不可用）。
+        self.keys_store = keys_store
+        #: 正在等待用户输入 API Key 的 ``/keys set`` 请求（``None`` = 不在捕获态）。
+        self._capture: KeysSetRequest | None = None
+        #: 热切换创建、由本界面负责在退出时关闭的模型栈（不含调用方传入的初始栈）。
+        self._owned_stacks: list[ModelStack] = []
         #: 启动时收到的通知（权限横幅、钩子横幅、恢复警告等），挂载时写进通知区。
         self.startup_notices = tuple(notices)
         self.pump = EventPump(self.stream, post=self._post_batch)
@@ -409,6 +432,7 @@ class MeteorApp(App[None]):
             if callable(close):
                 close()
             self._owned_fork = None
+        self._capture = None
 
     # -- 事件泵的落点 -------------------------------------------------------- #
 
@@ -599,6 +623,9 @@ class MeteorApp(App[None]):
             self.root.cancel.cancel("用户按下 Ctrl-C")
             self.notice("已请求取消当前轮。")
             return
+        if self._capture is not None:
+            self.action_cancel_capture()
+            return
         self.query_one("#prompt", Input).value = ""
         self.notice("（已清空当前输入；/exit 或 Ctrl-Q 退出）")
 
@@ -626,6 +653,7 @@ class MeteorApp(App[None]):
         self.pump.stop()
         if self.approver is not None:
             self.approver.deny_all()
+        await self.aclose_owned_stacks()
         self.exit()
 
     # -- 命令行 -------------------------------------------------------------- #
@@ -633,7 +661,11 @@ class MeteorApp(App[None]):
     def on_input_submitted(self, event: Input.Submitted) -> None:
         # 输入框已在提交瞬间清空（``_PromptInput.action_submit``）；这里不能再清，
         # 否则会抹掉用户紧接着敲进来的下一行。
-        task = asyncio.create_task(self.submit_text(event.value))
+        if self._capture is not None:
+            # 密钥捕获态：输入内容只用于保存，绝不进 submit_text / 通知区 / 命令历史。
+            task = asyncio.create_task(self._finish_secret_capture(event.value))
+        else:
+            task = asyncio.create_task(self.submit_text(event.value))
         self._tasks.add(task)
         task.add_done_callback(self._on_submit_done)
 
@@ -674,8 +706,185 @@ class MeteorApp(App[None]):
                 self.notice("当前轮还在运行：等它结束（或按 Ctrl-C 取消）再用 /fork。")
                 return
             await self._fork(argument)
+        elif name == "/keys":
+            await self._keys_command(argument)
         else:
             self.notice(f"未知命令：{name}（/help 查看全部命令）")
+
+    # -- /keys：密钥配置档案 -------------------------------------------------- #
+
+    async def _keys_command(self, argument: str) -> None:
+        """``/keys``：列出 / 设置 / 切换 / 删除 API Key 配置档案（密钥不回显、不进通知区）。"""
+        if self.keys_store is None:
+            self.notice("/keys 不可用：本界面没有接线密钥存储。")
+            return
+        parts = argument.split(maxsplit=1)
+        action = parts[0].lower() if parts else "list"
+        rest = parts[1].strip() if len(parts) == 2 else ""
+        if action == "list":
+            try:
+                lines = keys_list_lines(self.keys_store)
+            except CredentialsError as exc:
+                self.notice(f"读取配置档案失败：{exc}")
+                return
+            self.notice_lines(lines)
+            return
+        if action == "use":
+            if self._busy():
+                self.notice("当前轮还在运行：等它结束（或按 Ctrl-C 取消）再用 /keys use。")
+                return
+            if not rest:
+                self.notice_lines(list(KEYS_USAGE))
+                return
+            await self._keys_use(rest.split()[0])
+            return
+        if action == "set":
+            if self._busy():
+                self.notice("当前轮还在运行：等它结束（或按 Ctrl-C 取消）再用 /keys set。")
+                return
+            request, errors = parse_keys_set(rest)
+            if request is None:
+                self.notice_lines(errors)
+                return
+            self._begin_secret_capture(request)
+            return
+        if action == "remove":
+            if self._busy():
+                self.notice("当前轮还在运行：等它结束（或按 Ctrl-C 取消）再用 /keys remove。")
+                return
+            tokens = rest.split()
+            if len(tokens) != 2 or tokens[1] != "--yes":
+                self.notice_lines(list(KEYS_USAGE))
+                return
+            self._keys_remove(tokens[0])
+            return
+        self.notice_lines(list(KEYS_USAGE))
+
+    def _begin_secret_capture(self, request: KeysSetRequest) -> None:
+        """进入密钥捕获态：输入框切到密码模式（不回显），提交后只用于保存、不进通知区。"""
+        self._capture = request
+        prompt = self.query_one("#prompt", Input)
+        prompt.password = True
+        prompt.value = ""
+        prompt.placeholder = f"输入 {request.name} 的 API Key（不回显；Esc 取消）"
+        prompt.focus()
+        self.notice(f"请输入配置档案 {request.name} 的 API Key（不回显；Esc 取消）：")
+
+    def _end_secret_capture(self) -> None:
+        self._capture = None
+        prompt = self.query_one("#prompt", Input)
+        prompt.password = False
+        prompt.value = ""
+        prompt.placeholder = "输入任务，或 /help 查看命令"
+
+    def action_cancel_capture(self) -> None:
+        """Esc（或捕获态下的 Ctrl-C）：取消密钥输入，恢复普通输入框。"""
+        if self._capture is None:
+            return
+        name = self._capture.name
+        self._end_secret_capture()
+        self.notice(f"已取消配置档案 {name} 的密钥输入。")
+
+    def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
+        if action == "cancel_capture":
+            return self._capture is not None
+        return True
+
+    async def _finish_secret_capture(self, secret: str) -> None:
+        request = self._capture
+        if request is None:
+            return
+        self._end_secret_capture()
+        store = self.keys_store
+        if store is None:
+            return
+        try:
+            result = store.set_profile(
+                request.name,
+                secret,
+                base_url=request.base_url,
+                model=request.model,
+                storage=request.storage,
+                activate=request.activate,
+            )
+        except CredentialsError as exc:
+            self.notice(f"保存配置档案 {request.name} 失败：{exc}")
+            return
+        finally:
+            # 密钥只在局部变量里用一次：尽早丢掉引用。
+            secret = ""
+        profile = result.profile
+        self.notice(
+            f"已保存配置档案 {profile.name}（storage={profile.storage}，"
+            + f"fingerprint={profile.fingerprint}）。"
+        )
+        if result.fallback_reason:
+            self.notice(
+                "注意：系统钥匙串不可用，已回退到 0600 文件（明文存储，不是加密）："
+                + result.fallback_reason
+            )
+        for warning in result.warnings:
+            self.notice(f"注意：{warning}")
+        if store.active == profile.name:
+            await self._keys_use(profile.name)
+
+    async def _keys_use(self, name: str) -> None:
+        """切换到指定配置档案并热替换整棵树的模型栈（空闲时；下一条消息生效）。"""
+        store = self.keys_store
+        if store is None or self.config is None or self.base_config is None:
+            self.notice("/keys use 不可用：本界面没有接线配置。")
+            return
+        try:
+            meta = store.get_profile(name)
+            secret = store.get_secret(name)
+        except CredentialsError as exc:
+            self.notice(f"切换配置档案失败：{exc}")
+            return
+        settings = ProfileSettings(
+            name=meta.name,
+            api_key=secret,
+            base_url=meta.base_url,
+            model=meta.model,
+        )
+        new_config = apply_profile(self.base_config, settings)
+        try:
+            stack = await replace_model_stack(
+                self.root, new_config, model_override=new_config.model
+            )
+        except Exception as exc:  # noqa: BLE001 —— 切换失败保持旧栈与旧配置
+            self.notice(f"切换配置档案失败（已保持原配置）：{type(exc).__name__}: {exc}")
+            return
+        self._owned_stacks.append(stack)
+        self.config = new_config
+        self.notice(
+            f"已切换到配置档案 {meta.name}（base_url={new_config.base_url}，"
+            + f"model={new_config.model}），下一条消息生效。"
+        )
+
+    def _keys_remove(self, name: str) -> None:
+        store = self.keys_store
+        if store is None:
+            return
+        if name == store.active:
+            self.notice(
+                f"配置档案 {name} 是当前 active：请先用 /keys use <其他档案> 切换后再删除。"
+            )
+            return
+        try:
+            result = store.remove_profile(name)
+        except CredentialsError as exc:
+            self.notice(f"删除配置档案失败：{exc}")
+            return
+        self.notice(f"已删除配置档案 {result.name}。")
+        for warning in result.warnings:
+            self.notice(f"注意：{warning}")
+
+    async def aclose_owned_stacks(self) -> None:
+        """关闭热切换创建、由本界面拥有的模型栈（``run_tui`` 退出时调用）。"""
+        stacks = list(self._owned_stacks)
+        self._owned_stacks.clear()
+        for stack in stacks:
+            await stack.aclose()
 
     async def _fork(self, argument: str) -> None:
         forked, lines = fork_branch(self.root, self.session_info, argument, state_dir=self.state_dir)

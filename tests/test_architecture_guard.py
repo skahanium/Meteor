@@ -251,6 +251,16 @@ def test_snapshot_store_has_no_meteor_dependencies() -> None:
     assert _meteor_imports(Path("src/meteor/tools/snapshot.py")) == set()
 
 
+def test_credentials_store_has_no_meteor_dependencies() -> None:
+    """ADR-0027：API Key 与配置档案存储是纯存储——只标准库 + 惰性 keyring。
+
+    它被 ``config.py``、``app/keys_cli.py``、``app/tui/`` 与 ``app/permissions.py``
+    共用；一旦导入任何 ``meteor.*``（哪怕只是 ``types``）就会在配置层与权限层之间
+    制造循环或把"密钥存储"和"谁能用密钥"绑在一起。
+    """
+    assert _meteor_imports(Path("src/meteor/credentials.py")) == set()
+
+
 def test_undo_only_depends_on_types_and_snapshot_store() -> None:
     """M5-10：撤销规划/还原只依赖词汇表与快照存储。
 

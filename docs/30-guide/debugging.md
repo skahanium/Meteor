@@ -646,12 +646,31 @@ command = ["python", "-m", "files_mcp"]
 | 旧分支的输出画到新分支的面板上 | 切分支后旧分支在途批次按 `epoch` 丢弃，面板 id 用单调序号（同一智能体在不同分支各有一个面板） |
 | 子智能体面板是空的 | 子面板默认折叠（`Ctrl-O` 展开）；折叠期间内容照常记进面板历史 |
 
+## 四·十一、查 API Key 与配置档案问题（ADR-0027）
+
+| 现象 | 看哪里 / 怎么办 |
+|---|---|
+| 不知道 Key 存在哪 | `meteor keys list`：每行有 `storage=keyring` / `storage=file`、指纹（sha256 前 8 位，不是密钥）、`base_url` / `model`；`*` 标 active。元信息在 `~/.config/meteor/keys.toml`（`METEOR_KEYS_PATH` 可覆盖） |
+| 怎么设置 / 切换 / 删除 | CLI：`meteor keys set <名字>`（交互不回显）、`meteor keys use <名字>`、`meteor keys remove <名字> --yes`；TUI：`/keys set <名字>`、`/keys use <名字>`、`/keys remove <名字> --yes`；脚本用 `meteor keys set <名字> --from-stdin` |
+| 启动时提示"系统钥匙串不可用，已回退到 0600 文件" | `auto` 模式下钥匙串不可用（无 Secret Service / 无 Credential Manager / 未解锁 / 命令失败）。回退文件是**明文**（`0600`，不是加密）：`ls -l ~/.config/meteor/keys.toml` 确认权限，必要时 `chmod 600` |
+| macOS 首次读取弹授权框 | 写入时已用 `-T <当前解释器>` 与 `-T /usr/bin/security` 信任两者；若仍弹窗点「始终允许」，或重新 `meteor keys set <名字>` 刷新信任。写入不会卡住：先删旧条目再添加 |
+| `keys.toml 权限过宽（0644）…请执行 chmod 600` | 文件含回退明文密钥或指纹，读取时拒绝权限位含 group/other 的文件；`chmod 600 ~/.config/meteor/keys.toml` |
+| 配置档案文件被拒绝读取 | 符号链接、属主不是当前用户、`version` 不受支持、`active` 不在 `profiles` 里或 TOML 损坏——按错误消息修；错误消息不含密钥 |
+| 启动警告"config.toml 里的明文 api_key 已不推荐" | 用 `meteor keys set <名字>` 迁移并删除 `config.toml` 里的 `api_key` 行；优先级仍是 CLI > 环境变量 > 配置档案 > `config.toml` |
+| 启动警告"`--api-key` 会出现在进程列表" | 改用 `meteor keys set <名字>` 或环境变量 `DEEPSEEK_API_KEY` |
+| 指定 `--profile nope` 退出码 2 | 档案不存在；`meteor keys list` 看可选档案；`--profile` 只临时选择、不改 active |
+| `/keys use` 提示"当前轮还在运行" | 热切换只允许在空闲时做（避免运行中的请求换栈）；等轮次结束或 Ctrl-C 取消后再切 |
+| `/keys remove` 提示"是当前 active" | 先 `/keys use <其他档案>` 切走，再删 |
+| 旧明文 `config.toml` 与档案同时存在 | 档案生效（在 `config.toml` 之前）；`Config.api_key_source` 记录实际来源（`cli` / `env` / `profile` / `config`） |
+| 模型读 / 写 `keys.toml` 被拒 | 预期：宪法层（默认路径在 `CONSTITUTIONAL_TARGETS`，实际路径进 `constitutional_extra`）；`danger-full-access` 与规则 allow 也救不回来 |
+| 为什么测试从不弹钥匙串 | `tests/conftest.py` 的 autouse 夹具设了 `METEOR_KEYS_PATH` 到临时目录与 `METEOR_KEY_BACKEND=file`；钥匙串逻辑用注入的假后端测试 |
+
 ## 五、常见环境问题速查
 
 | 症状 | 原因与排查 |
 |---|---|
 | 本机 `FakeModel` 请求超时或报 `ReadTimeout` | 开启了系统代理，且调用方用了 `httpx.post()` 默认 `trust_env=True`。Meteor 的 `ChatCompletionsProvider` 已对回环地址自动关闭代理；自己写脚本测假模型时请用 `httpx.Client(trust_env=False)` |
-| 缺少 API Key 报错（退出码 2） | 远端端点需要 `DEEPSEEK_API_KEY`（或 `METEOR_API_KEY`），或在 `~/.config/meteor/config.toml` 配置 `api_key` |
+| 缺少 API Key 报错（退出码 2） | 远端端点需要 `DEEPSEEK_API_KEY`（或 `METEOR_API_KEY`）、`meteor keys set <名字>` 保存的配置档案（`meteor keys use <名字>` 切换），或在 `~/.config/meteor/config.toml` 配置 `api_key` |
 | TUI 启动即报"…不是终端（TTY），无法启动 TUI"（退出码 2） | stdin 或 stdout 不是 TTY（被管道、CI 或重定向接管）。改用 `meteor -p "任务"` 单次模式，或加 `--json` 输出事件流 |
 | TUI 里看不到子智能体的输出 | 子智能体面板默认折叠（不刷屏）。按 `Ctrl-O` 展开全部子面板，或点标题单独展开；折叠期间的内容照常记在面板里 |
 | TUI 里按 `y` / `n` 没反应 | 输入框始终聚焦，可打印字符都进了输入框。批准按 `F1`、拒绝按 `F2`（作用于队头） |

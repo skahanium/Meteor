@@ -8,21 +8,42 @@
 
 ## 加载顺序与位置
 
-优先级从高到低：**CLI 参数 > 环境变量 > TOML 配置文件 > 默认值**。
+优先级从高到低：**CLI 参数 > 环境变量 > 配置档案 > TOML 配置文件 > 默认值**。
 
 - 默认路径 `~/.config/meteor/config.toml`（`DEFAULT_CONFIG_PATH`）；**不存在就静默跳过**；
 - `--config <路径>` 指定时**文件必须存在**，否则启动报错（退出码 2）；
 - `METEOR_*` / `DEEPSEEK_API_KEY` 环境变量见下表"环境变量"列；
 - 三条注记（**顶层键没有未知字段校验**、三段扩展配置只能从 TOML 读、`Config.source_path`
-  不是配置项）见[第六节](#六三条必须知道的注记)。
+  不是配置项）见[第六节](#六三条必须知道的注记)；
+- **配置档案（ADR-0027）**：`meteor keys` / TUI `/keys` 管理的命名档案（名字 + 密钥 + 可选
+  `base_url` / `model`）只参与 `api_key` / `base_url` / `model` 三项的解析（顺序见下）；
+  `--profile <名字>`（或 `METEOR_PROFILE`）临时选择档案而不改 `active`；实际来源记在
+  `Config.api_key_source`（`cli` / `env` / `profile` / `config` / 空串）。
+
+### 配置档案（`meteor keys` / `/keys`，ADR-0027）
+
+- 档案元信息存在 `~/.config/meteor/keys.toml`（`METEOR_KEYS_PATH` 可覆盖）——**不是
+  `config.toml` 的新顶层键**，`[[profiles]]` 只存名字、`storage`、`base_url`、`model`、
+  指纹与更新时间；`api_key` 的优先级是 **CLI `--api-key` > `METEOR_API_KEY` >
+  `DEEPSEEK_API_KEY` > 配置档案 > `config.toml api_key`**，`base_url` / `model` 同理在
+  环境变量与 `config.toml` 之间插入档案值（档案未给该字段则回落到 `config.toml`）。
+- 密钥默认写系统钥匙串（macOS `/usr/bin/security`，其他平台 `keyring` 库）；钥匙串不可用
+  或 `--storage file` 时回退到 `keys.toml` 的 `[secrets]` 表（`0600`、原子写、拒绝符号
+  链接；权限过宽时拒绝读取并提示 `chmod 600`；**明文、不是加密**）。`METEOR_KEY_BACKEND`
+  （`auto` / `keyring` / `file`）可全局覆盖存储选择。
+- CLI：`meteor keys list` / `set <名字> [--base-url] [--model] [--storage] [--activate]
+  [--from-stdin]` / `use <名字>` / `remove <名字> [--yes]`；TUI：`/keys`、`/keys set`
+  （密码输入框不回显）、`/keys use`（空闲时热切换，下一条消息生效）、`/keys remove`。
+- 宪法层保护：默认 `keys.toml` 在 `CONSTITUTIONAL_TARGETS` 里；`wire_permissions` 还会把
+  实际路径（含 `METEOR_KEYS_PATH` 覆盖值）加进 `constitutional_extra`，模型与沙箱都碰不到。
 
 ## 一、顶层键
 
 | 键 | 类型 | 默认值 | 校验（非法即启动报错） | 环境变量 | CLI |
 |---|---|---|---|---|---|
-| `api_key` | str | `""` | 无（远端端点缺它会在启动时另行报错） | `METEOR_API_KEY` → `DEEPSEEK_API_KEY` | `--api-key` |
-| `base_url` | str | `https://api.deepseek.com/v1` | 结尾 `/` 会被去掉 | `METEOR_BASE_URL` | `--base-url` |
-| `model` | str | `deepseek-chat` | 无 | `METEOR_MODEL` | `--model` |
+| `api_key` | str | `""` | 无（远端端点缺它会在启动时另行报错）；`repr` 不显示；明文或 `--api-key` 生效时启动警告 | `METEOR_API_KEY` → `DEEPSEEK_API_KEY` → 配置档案（ADR-0027） | `--api-key`（不推荐，会进进程列表） |
+| `base_url` | str | `https://api.deepseek.com/v1` | 结尾 `/` 会被去掉 | `METEOR_BASE_URL` → 配置档案 | `--base-url` |
+| `model` | str | `deepseek-chat` | 无 | `METEOR_MODEL` → 配置档案 | `--model` |
 | `workspace` | str → Path | `.` | `expanduser().resolve()`；目录不存在时启动另行报错 | `METEOR_WORKSPACE` | `--workspace` |
 | `max_steps` | int | `30` | 必须 `> 0`（`max_steps 必须大于 0`） | `METEOR_MAX_STEPS` | `--max-steps` |
 | `timeout` | float | `60.0` | 必须是有限且 `> 0` 的秒数（拒绝 `nan` / `inf`） | `METEOR_TIMEOUT` | `--timeout` |
@@ -169,10 +190,18 @@ M7（多智能体、两档写隔离、TUI、自造工具 L2、第 3 级接口）
 `spec.budget`，也就是既有的 `max_tokens` / `max_cost`（`config.toml` 或 `--max-tokens` /
 `--max-cost`）——它不是新键，但确实沿用旧键管着整棵树。
 
+## 九、API Key 配置档案不在 `config.toml` 里（ADR-0027，2026-12-30）
+
+密钥系统**也没有给 `config.toml` 加新顶层键**：命名档案与回退密钥存在独立的
+`~/.config/meteor/keys.toml`（`METEOR_KEYS_PATH` 可覆盖），由 `meteor keys` 子命令与 TUI
+`/keys` 管理，密钥默认进系统钥匙串。`config.toml` 的 `api_key` 仍然兼容（但启动会提示
+迁移），优先级与档案叠加规则见上文「加载顺序与位置」。
+
 ## 相关
 
 - [事件类型字典](events.md)
-- [调试指南](../30-guide/debugging.md)（查 hooks / 技能 / MCP 问题各一节）
+- [调试指南](../30-guide/debugging.md)（查 hooks / 技能 / MCP / API Key 问题各一节）
 - [ADR-0018 · 权限判定、规则文件与审批接缝](../20-design/decisions/0018-permission-and-approval.md)
 - [ADR-0021 · 扩展点](../20-design/decisions/0021-extension-points.md)
 - [ADR-0022 · 第 2 级沙箱](../20-design/decisions/0022-sandbox-level-2.md)
+- [ADR-0027 · API Key 存储与配置档案](../20-design/decisions/0027-api-key-storage.md)

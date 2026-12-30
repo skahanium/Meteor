@@ -31,7 +31,8 @@
 |---|---|---|
 | `types.py` | 词汇表：内容块、消息、模型请求、事件、智能体规格、边界（`Boundary` / `SandboxMode` / `SandboxPolicy`）、预算、价目表；纯数据、零行为，任何层都可依赖 | M1 起（M5 加事件、预算维度与价目表，M6 加钩子与技能事件） |
 | `cancel.py` | 树形协作取消令牌（沿智能体树与工具任务向下传播） | M1 |
-| `config.py` | 配置加载：CLI > 环境变量 > TOML > 默认值（含预算、`[pricing]` 价目表、`[[hooks]]`、`[skills]` 与 `[[mcp]]`） | M1（M5 预算配置，M6-7 钩子、M6-8 技能、M6-12 MCP） |
+| `config.py` | 配置加载：CLI > 环境变量 > 配置档案 > TOML > 默认值（含预算、`[pricing]` 价目表、`[[hooks]]`、`[skills]` 与 `[[mcp]]`）；`api_key` 的 `repr` 不显示 | M1（M5 预算配置，M6-7 钩子、M6-8 技能、M6-12 MCP，ADR-0027 配置档案叠加） |
+| `credentials.py` | API Key 与配置档案存储（ADR-0027）：系统钥匙串为主（macOS `/usr/bin/security` 带 `-T` 信任、pty 输入密码；其他平台 `keyring`）、`0600` 文件回退（原子写、拒绝符号链接、权限过宽即报错）、档案校验与指纹；**零 `meteor.*` 依赖** | ADR-0027 |
 | `session.py` | 会话身份与目录约定（`SessionInfo`、`session.json`、`tmp/<id>` 临时目录与 `snapshots/<id>` 快照目录、旧路径迁移，工作区之外硬约束） | M2（临时目录 M4，M5-8 迁移与快照目录） |
 | `context/log.py` | 只追加的事件日志接缝（`EventLog`）；M1 内存实现，M2 落盘与恢复/分叉 | M1 起（M2 落盘） |
 | `context/assembler.py` | 日志 → 模型消息的确定性投影；系统提示分段；**成对跳过**被扫内容；`CompactingAssembler` 在此触发标记/活锁检测/清扫（循环不感知）；填 `cache_breakpoints` | M1 起（M4 压缩） |
@@ -49,7 +50,7 @@
 | `skills/` | 技能装载与格式校验：目录必须在工作区之外、`0o700`、必须含"怎么验证做对了"；只依赖路径规范化（数据层，不认识工具与循环） | M6-8 |
 | `mcp/` | MCP 客户端（只做 stdio、只做 tools）：JSON-RPC 帧、`server/discover` → `tools/list` → `tools/call`、取消 / 超时 / 崩溃检测、子进程传输（stderr 单独收、进程组清理）、工具适配（`mcp__<server>__<tool>`、默认 opaque、schema 关键字白名单） | M6-11（客户端内核）· M6-12（工具适配） |
 | `agent/` | 智能体句柄（挂 `hooks` 注册表、`inbox` 收件箱）、事件流、状态快照、核心循环（接 `before_request` / `after_turn` 两个钩子点 + `drain_steering`）、恢复（`restore_agent`）、分叉（`fork_agent`）、预算账本（`budget.py`）、中断清理（`cleanup.py`）、撤销（`undo.py`，M5-10）；M7 补齐树（`tree.py`）、继承（`inheritance.py`）、委派（`delegate.py`）、消息（`steering.py`）、写隔离（`private_dirs.py` M7-7、`worktrees.py` + `worktree_tool.py` M7-8）、自造工具 L2（`self_built.py` M7-13） | M1 起（M2 恢复/分叉，M5 预算/清理/撤销，M6-6 钩子点，M7 树/继承/委派/收件箱/写隔离/L2） |
-| `app/` | CLI 入口、会话接线 `session_wiring.py`（新建 / 恢复 / 分叉 / 离线撤销）、JSON 模式、Textual TUI（`tui/`：界面与四件套 / 事件泵 / 队列式审批 / 斜杠命令 / 入口，M7-10～12）、`stream_render.py`（`-p` 单次模式的流式渲染，M7-12）、`approver.py` 终端审批（`-p`）、`banner.py` 启动横幅、共享取消辅助 `turn.py`、`model_wiring.py`（模型栈）、`permissions.py`（宪法层与只读根接线）、`sandbox_wiring.py` / `hooks_wiring.py` / `skills_wiring.py` / `mcp_wiring.py`（扩展点的构造后装配；装载失败一律报错退出，MCP 连接失败不致命）、`tool_wiring.py`（内置原语 + `delegate` + `merge_worktree` + `register_tool` 依次追加在尾部，M7-5/8/13）、`inheritance.py`（继承入口，M7-4/5） | M1 起（M2 接线，M3 审批，M5 模型栈与宪法层，M6 沙箱 / 钩子 / 技能 / MCP 接线，M7 委派工具装配、继承入口与 TUI 前端） |
+| `app/` | CLI 入口、会话接线 `session_wiring.py`（新建 / 恢复 / 分叉 / 离线撤销）、JSON 模式、Textual TUI（`tui/`：界面与四件套 / 事件泵 / 队列式审批 / 斜杠命令 / 入口，M7-10～12；`keys_commands.py` 的 `/keys` 命令，ADR-0027）、`stream_render.py`（`-p` 单次模式的流式渲染，M7-12）、`approver.py` 终端审批（`-p`）、`banner.py` 启动横幅、共享取消辅助 `turn.py`、`keys_cli.py`（`meteor keys` 子命令，ADR-0027）、`model_wiring.py`（模型栈与热切换 `replace_model_stack`）、`permissions.py`（宪法层与只读根接线）、`sandbox_wiring.py` / `hooks_wiring.py` / `skills_wiring.py` / `mcp_wiring.py`（扩展点的构造后装配；装载失败一律报错退出，MCP 连接失败不致命）、`tool_wiring.py`（内置原语 + `delegate` + `merge_worktree` + `register_tool` 依次追加在尾部，M7-5/8/13）、`inheritance.py`（继承入口，M7-4/5） | M1 起（M2 接线，M3 审批，M5 模型栈与宪法层，M6 沙箱 / 钩子 / 技能 / MCP 接线，M7 委派工具装配、继承入口与 TUI 前端，ADR-0027 密钥管理） |
 | `testing/` | 假模型服务器 + 抓包 + 重放；按 agent 分配剧本的进程内模型桩（`scripted.py`）与树夹具（`tree_harness.py`，M7-2）；三个可复跑实验：`compaction_experiment.py`（M4 压缩 2×2）、`skills_experiment.py`（M6-9 skills 2×2）、`delegation_experiment.py`（M7-15 委派成本）；`fake_mcp.py`（M6-10 假 stdio MCP 服务器） | M0（M4 实验，M6-9 / M6-10 补两个基座，M7-2 测试基座、M7-15 实验） |
 
 ## 三、三个关键接口
@@ -220,6 +221,7 @@ src/meteor/
   types.py          词汇表（所有模块共享的类型）
   cancel.py         树形协作取消令牌
   config.py         配置加载
+  credentials.py    API Key 与配置档案存储（系统钥匙串 + 0600 文件回退，ADR-0027）
   session.py        会话身份、元信息与目录约定（工作区之外硬约束）
   context/          事件日志接缝 + 上下文投影 + 审计投影
                     + 标记（marks）+ 清扫（sweep）+ 活锁检测（livelock）
@@ -292,13 +294,15 @@ src/meteor/
     worktree_tool.py 父智能体的 merge_worktree 工具（M7-8）
     self_built.py   自造工具 L2：注册 / 作用域 / 上限与淘汰（M7-13）
   app/              前端
-    cli.py          命令行入口（含 --undo-last / --undo-to 离线撤销）
+    cli.py          命令行入口（含 --undo-last / --undo-to 离线撤销、--profile 选档案）
     session_wiring.py  新建 / 恢复 / 分叉 / 离线撤销的公开接线入口
     turn.py         共享的取消辅助：SIGINT/SIGTERM → 协作取消，二次 Ctrl-C 强制中断
     json_mode.py    JSON 模式消费者
     stream_render.py -p 单次模式：事件流 → 终端文本（M7-12，原 REPL 渲染器）
+    keys_cli.py     meteor keys 子命令：list / set / use / remove（ADR-0027）
     tui/            Textual TUI（M7-10～12）：app.py 界面与四件套、pump.py 事件泵、
-                    approver.py 队列式审批、commands.py 斜杠命令、turn_runner.py / entry.py
+                    approver.py 队列式审批、commands.py 斜杠命令、turn_runner.py / entry.py、
+                    keys_commands.py 的 /keys 解析与列表（ADR-0027）
     banner.py       启动横幅（拦截级别 / 权限 / 钩子 / 技能 / MCP；TUI 通知区与 -p 终端共用）
     approver.py     终端审批器
     permissions.py  宪法层与只读根接线（会话日志、快照目录、技能目录）

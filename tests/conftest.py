@@ -17,3 +17,16 @@ def _isolate_session_state_dir(tmp_path_factory: pytest.TempPathFactory, monkeyp
     isolated = tmp_path_factory.mktemp("meteor-state")
     monkeypatch.setenv("XDG_STATE_HOME", str(isolated))
     monkeypatch.setenv("LOCALAPPDATA", str(isolated))
+
+
+@pytest.fixture(autouse=True)
+def _isolate_api_key_profiles(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch) -> None:
+    """把配置档案文件指到独立临时目录，并禁用真实系统钥匙串（ADR-0027）。
+
+    任何测试都不该读写真实用户的 ``~/.config/meteor/keys.toml``，也不该触发
+    系统钥匙串授权弹窗；需要钥匙串行为的测试用注入的假后端或显式覆盖这两个环境变量。
+    """
+    isolated = tmp_path_factory.mktemp("meteor-keys")
+    monkeypatch.setenv("METEOR_KEYS_PATH", str(isolated / "keys.toml"))
+    monkeypatch.setenv("METEOR_KEY_BACKEND", "file")
+    monkeypatch.delenv("METEOR_PROFILE", raising=False)

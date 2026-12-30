@@ -77,7 +77,7 @@
 - 修改权限规则
 - 读取、修改或删除会话日志（`sessions/<id>/`）
 - 读写写前快照（`snapshots/<id>/`）——它是撤销的依据，可读写就等于可篡改撤销结果
-- 读取 harness 凭证
+- 读取 harness 凭证（含 `~/.config/meteor/keys.toml`：API Key 配置档案与回退的明文密钥，ADR-0027）
 - 创建边界比自己更宽的子智能体
 
 这几条要单独列，是因为它们一旦被突破，整个边界体系就失效了：
@@ -118,6 +118,10 @@ M4-6 曾把 spill 放在 `<session>/tmp/`（会话日志目录内，与 ADR-0018
 M5-8 已迁回 `tmp/<session_id>/`，旧会话恢复时自动迁移（不静默丢文件）。
 会话日志目录与快照目录通过 `constitutional_extra` 接入判定器——即使
 `danger-full-access` 或规则文件写了 `allow` 也仍然 `deny`（ADR-0018 修订）。
+API Key 配置档案文件（`~/.config/meteor/keys.toml`，或其 `METEOR_KEYS_PATH` 覆盖路径，
+ADR-0027）也在宪法层：默认路径硬编码进 `CONSTITUTIONAL_TARGETS`，实际路径由
+`wire_permissions` 每次装配时追加进 `constitutional_extra`（派生子引擎继承、第 2 级沙箱
+策略同步拒绝）。回退文件可能含明文密钥，读或写都不允许。
 这条不靠约定而靠代码执行：`new_session()` 会**主动校验**三处目录都在工作区之外，
 一旦落在工作区之内就抛 `SessionLocationError` 拒绝（典型触发场景是
 `XDG_STATE_HOME` 被指到项目目录里）。

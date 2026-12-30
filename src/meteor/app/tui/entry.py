@@ -15,6 +15,8 @@ from meteor.agent.handle import AgentHandle
 from meteor.app.tui.app import MeteorApp
 from meteor.app.tui.approver import QueueApprover
 from meteor.app.tui.turn_runner import run_tui_turn, tui_signal_installer
+from meteor.config import Config
+from meteor.credentials import KeysStore
 from meteor.session import SessionInfo
 
 __all__ = [
@@ -57,6 +59,9 @@ async def run_tui(
     session_info: SessionInfo | None = None,
     state_dir: Path | None = None,
     notices: tuple[str, ...] = (),
+    config: Config | None = None,
+    base_config: Config | None = None,
+    keys: KeysStore | None = None,
     stdin: TextIO | None = None,
     stdout: TextIO | None = None,
 ) -> int:
@@ -69,6 +74,13 @@ async def run_tui(
         session_info=session_info,
         state_dir=state_dir,
         notices=notices,
+        config=config,
+        base_config=base_config,
+        keys_store=keys,
     )
-    await app.run_async()
+    try:
+        await app.run_async()
+    finally:
+        # 热切换创建、由界面拥有的模型栈在退出时统一关闭（调用方的初始栈不归界面关）。
+        await app.aclose_owned_stacks()
     return 0

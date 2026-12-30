@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field, replace
+from typing import Any
 
 from meteor.agent.handle import AgentHandle
 from meteor.cancel import CancelToken
@@ -31,7 +32,13 @@ from meteor.types import (
     ModelStreamEvent,
 )
 
-__all__ = ["ModelEventRecorder", "ModelStack", "build_model_stack", "with_model_label"]
+__all__ = [
+    "ModelEventRecorder",
+    "ModelStack",
+    "build_model_stack",
+    "replace_model_stack",
+    "with_model_label",
+]
 
 
 @dataclass
@@ -191,6 +198,54 @@ def build_model_stack(config: Config) -> ModelStack:
         owners=tuple(owners),
         _provider_factory=make_provider,
     )
+
+
+async def replace_model_stack(
+    root: AgentHandle,
+    config: Config,
+    *,
+    model_override: str | None = None,
+) -> ModelStack:
+    """按新配置重建整棵树的模型栈并热替换（TUI ``/keys use`` 等空闲切换用）。
+
+    替换范围：根句柄与**原本是 ``ModelStack`` 的全部后代**（保留各自的事件
+    recorder 绑定，用 ``with_agent`` 重建包装链）；自定义 provider（测试桩等）
+    保持不动。``model_override`` 非空时把根与全部后代的 ``spec.model`` 一并更新
+    （``delegate`` 与装配器读 ``spec.model``）。旧栈在切换成功后关闭；构建或
+    替换失败时关闭新栈并保持旧栈不动。
+
+    Returns:
+        新装配好的 ``ModelStack``（调用方持有并负责最终关闭）。
+    """
+    new_stack = build_model_stack(config)
+    try:
+        new_stack.bind_agent(root)
+        old_root_model = root.model
+        root.model = new_stack
+        for node in _iter_descendants(root):
+            if isinstance(node.model, ModelStack):
+                node.model = new_stack.with_agent(node)
+        if model_override:
+            for node in (root, *_iter_descendants(root)):
+                node.spec = replace(node.spec, model=model_override)
+    except BaseException:
+        await new_stack.aclose()
+        raise
+    old_stack = old_root_model if isinstance(old_root_model, ModelStack) else None
+    if old_stack is not None and old_stack is not new_stack:
+        await old_stack.aclose()
+    return new_stack
+
+
+def _iter_descendants(root: AgentHandle) -> list[AgentHandle]:
+    """整棵树的后代句柄（先序，不含根）。"""
+    found: list[AgentHandle] = []
+    stack: list[Any] = list(getattr(root, "children", ()) or ())
+    while stack:
+        node = stack.pop(0)
+        found.append(node)
+        stack.extend(getattr(node, "children", ()) or ())
+    return found
 
 
 def with_model_label(
